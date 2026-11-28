@@ -599,6 +599,35 @@ class DiagnosticLabResultAndReportWorkflowTests(BaseDiagnosticTestCase):
         )
         self.assertEqual(ok_delivery.status_code, status.HTTP_201_CREATED)
 
+    def test_cancelled_order_item_blocks_sample_collection_and_result_entry(self):
+        self.order_item_a.status = TestOrderItem.Status.CANCELLED
+        self.order_item_a.save(update_fields=["status"])
+
+        self.client.force_authenticate(user=self.lab_tech_a)
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+
+        collect_resp = self.client.post(
+            f"/api/diagnostic/test-order-items/{self.order_item_a.id}/collect-sample/",
+            data={},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(collect_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        result_resp = self.client.post(
+            "/api/diagnostic/test-results/",
+            data={
+                "hospital_id": str(self.hospital_a.id),
+                "test_order_item": str(self.order_item_a.id),
+                "parameter_name": "Hemoglobin",
+                "result_value": "13.5",
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(result_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+
     def test_lab_tech_can_collect_sample_and_create_result(self):
         self.client.force_authenticate(user=self.lab_tech_a)
 

@@ -205,6 +205,13 @@ class TestOrderItemViewSet(BaseDiagnosticViewSet):
     def collect_sample(self, request, pk=None):
         item = self.get_object()
         self._ensure_hospital_access(item.hospital_id)
+        if item.status in {
+            TestOrderItem.Status.CANCELLED,
+            TestOrderItem.Status.COMPLETED,
+        }:
+            raise ValidationError({
+                "status": f"Cannot collect sample for an item with status '{item.status}'."
+            })
         item.status = TestOrderItem.Status.SAMPLE_COLLECTED
         item.sample_collected_at = timezone.now()
         item.processed_by_hospital_user_id = get_hospital_user_id(request.user, item.hospital_id)
@@ -229,6 +236,11 @@ class TestResultViewSet(BaseDiagnosticViewSet):
         if not hospital_id:
             raise ValidationError({"hospital_id": "Hospital ID is required."})
         self._ensure_hospital_access(hospital_id)
+        order_item = serializer.validated_data.get("test_order_item")
+        if order_item and order_item.status == TestOrderItem.Status.CANCELLED:
+            raise ValidationError({
+                "test_order_item": "Cannot add test results for a cancelled order item."
+            })
         result = serializer.save(
             entered_by_hospital_user_id=get_hospital_user_id(self.request.user, hospital_id)
         )
