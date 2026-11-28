@@ -1,5 +1,6 @@
 import uuid
 from decimal import Decimal
+from django.utils import timezone
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase
@@ -290,6 +291,38 @@ class DiagnosticPatientAndClinicIntegrationTests(BaseDiagnosticTestCase):
 
 
 class DiagnosticLabResultAndReportWorkflowTests(BaseDiagnosticTestCase):
+    def test_public_report_access_with_valid_token_and_after_revocation(self):
+        report, _ = DiagnosticReport.objects.get_or_create(
+            hospital_id=self.hospital_a.id,
+            test_order=self.order_a,
+        )
+        report.status = DiagnosticReport.Status.VERIFIED
+        report.released_at = timezone.now()
+        report.save(update_fields=["status", "released_at"])
+
+        self.client.force_authenticate(user=self.admin_a)
+        issue_resp = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/issue-access-token/",
+            data={},
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(issue_resp.status_code, status.HTTP_201_CREATED)
+        raw_token = issue_resp.data["access_token"]
+
+        access_resp = self.client.get(f"/api/diagnostic/report-access/{raw_token}/")
+        self.assertEqual(access_resp.status_code, status.HTTP_200_OK)
+
+        revoke_resp = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/revoke-access-tokens/",
+            data={},
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(revoke_resp.status_code, status.HTTP_200_OK)
+
+        after_revoke_resp = self.client.get(f"/api/diagnostic/report-access/{raw_token}/")
+        self.assertEqual(after_revoke_resp.status_code, status.HTTP_400_BAD_REQUEST)
     def test_lab_tech_cannot_revoke_report_access_tokens(self):
         report, _ = DiagnosticReport.objects.get_or_create(
             hospital_id=self.hospital_a.id,
