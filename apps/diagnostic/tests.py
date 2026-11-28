@@ -492,3 +492,27 @@ class DiagnosticLabResultAndReportWorkflowTests(BaseDiagnosticTestCase):
             verify_resp.status_code,
             [status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND],
         )
+class DiagnosticAdminScopingTests(TestCase):
+    def setUp(self):
+        from django.contrib.admin.sites import AdminSite
+        from django.test import RequestFactory
+        from apps.diagnostic.admin import DiagnosticReportAdmin
+
+        self.factory = RequestFactory()
+        self.site = AdminSite()
+        self.report_admin = DiagnosticReportAdmin(DiagnosticReport, self.site)
+
+    def test_queryset_scoping_for_non_superuser_without_active_employee(self):
+        from django.contrib.auth import get_user_model
+
+        User = get_user_model()
+        staff_user = User.objects.create_user(
+            email="diag_admin_staff@example.com",
+            password="StrongPassword123!",
+            is_staff=True,
+        )
+        request = self.factory.get("/admin/diagnostic/diagnosticreport/")
+        request.user = staff_user
+
+        qs = self.report_admin.get_queryset(request)
+        self.assertEqual(qs.count(), 0)
