@@ -290,6 +290,38 @@ class DiagnosticPatientAndClinicIntegrationTests(BaseDiagnosticTestCase):
 
 
 class DiagnosticLabResultAndReportWorkflowTests(BaseDiagnosticTestCase):
+    def test_cannot_collect_sample_for_other_hospital_order_item(self):
+        self.client.force_authenticate(user=self.admin_b)
+        resp = self.client.post(
+            f"/api/diagnostic/test-order-items/{self.order_item_a.id}/collect-sample/",
+            data={},
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_b.id),
+        )
+        self.assertIn(
+            resp.status_code,
+            [status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND],
+        )
+
+    def test_cross_hospital_test_result_creation_is_rejected(self):
+        self.client.force_authenticate(user=self.lab_tech_a)
+        resp = self.client.post(
+            "/api/diagnostic/test-results/",
+            data={
+                "hospital_id": str(self.hospital_b.id),
+                "test_order_item": str(self.order_item_a.id),
+                "parameter_name": "Hemoglobin",
+                "result_value": "14.5",
+                "unit": "g/dL",
+                "reference_range": "13.0-17.0",
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertIn(
+            resp.status_code,
+            [status.HTTP_400_BAD_REQUEST, status.HTTP_403_FORBIDDEN],
+        )
     def test_lab_tech_can_collect_sample_and_create_result(self):
         self.client.force_authenticate(user=self.lab_tech_a)
 
