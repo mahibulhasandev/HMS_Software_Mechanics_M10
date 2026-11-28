@@ -923,3 +923,217 @@ class DiagnosticAdminScopingTests(TestCase):
         self.assertEqual(active_item.status, TestOrderItem.Status.COMPLETED)
         self.assertEqual(cancelled_item.status, TestOrderItem.Status.CANCELLED)
         self.assertEqual(order.status, TestOrder.Status.COMPLETED)
+
+class DiagnosticReportAPIPermissionTests(TestCase):
+    def setUp(self):
+        import uuid
+        from decimal import Decimal
+        from django.apps import apps
+        from django.contrib.auth import get_user_model
+        from django.utils import timezone
+        from rest_framework.test import APIClient
+
+        from apps.accounting.models import (
+            Invoice,
+            InvoiceItem,
+            InvoiceItemStatus,
+            InvoiceStatus,
+        )
+        from apps.diagnostic.models import (
+            DiagnosticReport,
+            DiagnosticTest,
+            TestCategory,
+            TestOrder,
+            TestOrderItem,
+        )
+
+        self.client = APIClient()
+        self.User = get_user_model()
+        from apps.hospitals.models import Hospital
+
+        self.hospital = Hospital.objects.create(
+            name=f"Hospital A {uuid.uuid4().hex[:6]}",
+            address="Dhaka",
+            phone=f"017{uuid.uuid4().int % 100000000:08d}",
+            email=f"ha_{uuid.uuid4().hex[:6]}@example.com",
+        )
+        self.other_hospital = Hospital.objects.create(
+            name=f"Hospital B {uuid.uuid4().hex[:6]}",
+            address="Chattogram",
+            phone=f"018{uuid.uuid4().int % 100000000:08d}",
+            email=f"hb_{uuid.uuid4().hex[:6]}@example.com",
+        )
+        self.hospital_id = self.hospital.id
+        self.other_hospital_id = self.other_hospital.id
+
+        self.doctor = self.User.objects.create_user(
+            email=f"doc_{uuid.uuid4().hex[:6]}@example.com",
+            password="StrongPassword123!",
+        )
+        self.receptionist = self.User.objects.create_user(
+            email=f"rec_{uuid.uuid4().hex[:6]}@example.com",
+            password="StrongPassword123!",
+        )
+        self.other_doctor = self.User.objects.create_user(
+            email=f"other_doc_{uuid.uuid4().hex[:6]}@example.com",
+            password="StrongPassword123!",
+        )
+
+        self.has_employee_model = False
+        try:
+            Employee = apps.get_model("core", "Employee")
+            from apps.core.models import ApprovalStatus, EmployeeRole, EmploymentStatus
+
+            self.EmployeeRole = EmployeeRole
+            Employee.objects.create(
+                user=self.doctor,
+                hospital_id=self.hospital_id,
+                employee_id=f"EMP-{uuid.uuid4().hex[:8]}",
+                role=EmployeeRole.DOCTOR,
+                approval_status=ApprovalStatus.APPROVED,
+                employment_status=EmploymentStatus.ACTIVE,
+            )
+            Employee.objects.create(
+                user=self.receptionist,
+                hospital_id=self.hospital_id,
+                employee_id=f"EMP-{uuid.uuid4().hex[:8]}",
+                role=EmployeeRole.RECEPTIONIST,
+                approval_status=ApprovalStatus.APPROVED,
+                employment_status=EmploymentStatus.ACTIVE,
+            )
+            Employee.objects.create(
+                user=self.other_doctor,
+                hospital_id=self.other_hospital_id,
+                employee_id=f"EMP-{uuid.uuid4().hex[:8]}",
+                role=EmployeeRole.DOCTOR,
+                approval_status=ApprovalStatus.APPROVED,
+                employment_status=EmploymentStatus.ACTIVE,
+            )
+            self.has_employee_model = True
+        except (LookupError, ImportError):
+            pass
+
+        category = TestCategory.objects.create(
+            hospital_id=self.hospital_id,
+            name="API Hematology",
+        )
+        active_test = DiagnosticTest.objects.create(
+            hospital_id=self.hospital_id,
+            category=category,
+            test_code=f"CBC-{uuid.uuid4().hex[:4]}",
+            name="Complete Blood Count",
+            price=Decimal("500.00"),
+            turnaround_hours=6,
+        )
+        cancelled_test = DiagnosticTest.objects.create(
+            hospital_id=self.hospital_id,
+            category=category,
+            test_code=f"ESR-{uuid.uuid4().hex[:4]}",
+            name="ESR Cancelled",
+            price=Decimal("250.00"),
+            turnaround_hours=4,
+        )
+
+        self.order = TestOrder.objects.create(
+            hospital_id=self.hospital_id,
+            status=TestOrder.Status.PROCESSING,
+        )
+        self.active_item = TestOrderItem.objects.create(
+            hospital_id=self.hospital_id,
+            test_order=self.order,
+            diagnostic_test=active_test,
+            price_at_order=Decimal("500.00"),
+            status=TestOrderItem.Status.PROCESSING,
+        )
+        self.cancelled_item = TestOrderItem.objects.create(
+            hospital_id=self.hospital_id,
+            test_order=self.order,
+            diagnostic_test=cancelled_test,
+            price_at_order=Decimal("250.00"),
+            status=TestOrderItem.Status.CANCELLED,
+        )
+
+        self.report = DiagnosticReport.objects.create(
+            hospital_id=self.hospital_id,
+            test_order=self.order,
+            status=DiagnosticReport.Status.READY_FOR_VERIFICATION,
+            summary="CBC ready for verification",
+        )
+
+        invoice = Invoice.objects.create(
+            hospital_id=self.hospital_id,
+            created_by_hospital_user_id=uuid.uuid4(),
+            invoice_number=f"INV-{uuid.uuid4().hex[:8]}",
+            subtotal=Decimal("500.00"),
+            discount=Decimal("0.00"),
+            total=Decimal("500.00"),
+            amount_paid=Decimal("500.00"),
+            status=InvoiceStatus.PAID,
+            issued_at=timezone.now(),
+        )
+        InvoiceItem.objects.create(
+            hospital_id=self.hospital_id,
+            invoice=invoice,
+            department_id=uuid.uuid4(),
+            test_order_item_id=self.active_item.id,
+            description="Complete Blood Count",
+            quantity=1,
+            unit_price=Decimal("500.00"),
+            line_total=Decimal("500.00"),
+            status=InvoiceItemStatus.ACTIVE,
+        )
+
+    def test_verify_endpoint_rbac_hospital_isolation_and_cancelled_exclusion(self):
+        if not self.has_employee_model:
+            self.skipTest("core.Employee model is not available in this test setup")
+
+        verify_url = f"/api/diagnostic/diagnostic-reports/{self.report.id}/verify/"
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_id)}
+
+        # Non-verifier role (RECEPTIONIST) should get 403 Forbidden
+        self.client.force_authenticate(user=self.receptionist)
+        forbidden_resp = self.client.post(verify_url, **headers)
+        self.assertEqual(forbidden_resp.status_code, 403)
+
+        # Cross-hospital doctor should not be able to verify this hospital's report
+        self.client.force_authenticate(user=self.other_doctor)
+        cross_resp = self.client.post(
+            verify_url,
+            HTTP_X_HOSPITAL_ID=str(self.other_hospital_id),
+        )
+        self.assertIn(cross_resp.status_code, (403, 404))
+
+        # Conflicting hospital IDs across header and query should return 400 Bad Request
+        self.client.force_authenticate(user=self.doctor)
+        conflict_resp = self.client.post(
+            f"{verify_url}?hospital_id={self.other_hospital_id}",
+            **headers,
+        )
+        self.assertEqual(conflict_resp.status_code, 400)
+
+        # Authorized DOCTOR in same hospital verifies & releases report; active item & order complete
+        ok_resp = self.client.post(verify_url, **headers)
+        self.assertEqual(ok_resp.status_code, 200)
+
+        self.report.refresh_from_db()
+        self.active_item.refresh_from_db()
+        self.cancelled_item.refresh_from_db()
+        self.order.refresh_from_db()
+
+        self.assertIsNotNone(self.report.released_at)
+        self.assertEqual(self.active_item.status, self.active_item.Status.COMPLETED)
+        self.assertEqual(self.cancelled_item.status, self.cancelled_item.Status.CANCELLED)
+        self.assertEqual(self.order.status, self.order.Status.COMPLETED)
+
+        # Issue access token and verify public report endpoint excludes CANCELLED items
+        token_url = f"/api/diagnostic/diagnostic-reports/{self.report.id}/issue-access-token/"
+        token_resp = self.client.post(token_url, **headers)
+        self.assertEqual(token_resp.status_code, 201)
+        raw_token = token_resp.data["access_token"]
+
+        public_resp = self.client.get(f"/api/diagnostic/report-access/{raw_token}/")
+        self.assertEqual(public_resp.status_code, 200)
+        returned_item_ids = {t["test_order_item_id"] for t in public_resp.data.get("tests", [])}
+        self.assertIn(str(self.active_item.id), returned_item_ids)
+        self.assertNotIn(str(self.cancelled_item.id), returned_item_ids)
+
