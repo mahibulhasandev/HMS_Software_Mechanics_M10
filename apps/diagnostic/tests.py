@@ -498,6 +498,107 @@ class DiagnosticLabResultAndReportWorkflowTests(BaseDiagnosticTestCase):
             resp.status_code,
             [status.HTTP_400_BAD_REQUEST, status.HTTP_403_FORBIDDEN],
         )
+
+    def test_sample_collection_result_entry_and_abnormal_flag_filter(self):
+        self.client.force_authenticate(user=self.lab_tech_a)
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+
+        collect_resp = self.client.post(
+            f"/api/diagnostic/test-order-items/{self.order_item_a.id}/collect-sample/",
+            data={},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(collect_resp.status_code, status.HTTP_200_OK)
+        self.order_item_a.refresh_from_db()
+        self.order_a.refresh_from_db()
+        self.assertEqual(self.order_item_a.status, TestOrderItem.Status.SAMPLE_COLLECTED)
+        self.assertIsNotNone(self.order_item_a.sample_collected_at)
+        self.assertIsNotNone(self.order_item_a.processed_by_hospital_user_id)
+        self.assertEqual(self.order_a.status, TestOrder.Status.SAMPLE_COLLECTED)
+
+        result_resp = self.client.post(
+            "/api/diagnostic/test-results/",
+            data={
+                "hospital_id": str(self.hospital_a.id),
+                "test_order_item": str(self.order_item_a.id),
+                "parameter_name": "WBC",
+                "result_value": "18.5",
+                "unit": "10^9/L",
+                "reference_range": "4.0-11.0",
+                "flag": "abnormal",
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(result_resp.status_code, status.HTTP_201_CREATED)
+        self.order_item_a.refresh_from_db()
+        self.order_a.refresh_from_db()
+        self.assertEqual(self.order_item_a.status, TestOrderItem.Status.PROCESSING)
+        self.assertEqual(self.order_a.status, TestOrder.Status.PROCESSING)
+
+        filter_resp = self.client.get(
+            "/api/diagnostic/test-results/?flag=abnormal",
+            **headers,
+        )
+        self.assertEqual(filter_resp.status_code, status.HTTP_200_OK)
+        rows = self._extract_results(filter_resp)
+        self.assertTrue(len(rows) >= 1)
+        self.assertTrue(all(r.get("flag") == "abnormal" for r in rows))
+
+    def test_submit_for_verification_and_record_delivery_workflow(self):
+        report, _ = DiagnosticReport.objects.get_or_create(
+            hospital_id=self.hospital_a.id,
+            test_order=self.order_a,
+            defaults={"report_number": "RPT-TEST-001"},
+        )
+        headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+
+        self.client.force_authenticate(user=self.lab_tech_a)
+        empty_submit = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/submit-for-verification/",
+            data={},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(empty_submit.status_code, status.HTTP_400_BAD_REQUEST)
+
+        report.summary = "Marked abnormal WBC noted for review."
+        report.save(update_fields=["summary"])
+
+        ok_submit = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/submit-for-verification/",
+            data={},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(ok_submit.status_code, status.HTTP_200_OK)
+        report.refresh_from_db()
+        self.assertEqual(report.status, DiagnosticReport.Status.READY_FOR_VERIFICATION)
+
+        # Cannot deliver before verification and release
+        early_delivery = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/record-delivery/",
+            data={"method": "digital", "delivered_to": "Patient Portal"},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(early_delivery.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Mark verified & released, then record delivery
+        report.status = DiagnosticReport.Status.VERIFIED
+        report.verified_at = timezone.now()
+        report.released_at = timezone.now()
+        report.save(update_fields=["status", "verified_at", "released_at"])
+
+        ok_delivery = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/record-delivery/",
+            data={"method": "digital", "delivered_to": "Patient Portal", "notes": "Sent"},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(ok_delivery.status_code, status.HTTP_201_CREATED)
+
     def test_lab_tech_can_collect_sample_and_create_result(self):
         self.client.force_authenticate(user=self.lab_tech_a)
 
