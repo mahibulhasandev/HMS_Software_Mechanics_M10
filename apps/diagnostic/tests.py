@@ -187,6 +187,119 @@ class DiagnosticHospitalIsolationAndRBACTests(BaseDiagnosticTestCase):
             [status.HTTP_400_BAD_REQUEST, status.HTTP_403_FORBIDDEN],
         )
 
+    def test_internal_prescription_order_infers_visit_and_rejects_mismatched_visit(self):
+        import uuid
+        from django.apps import apps
+        from django.utils import timezone
+
+        PatientVisit = apps.get_model("patients", "PatientVisit")
+        Consultation = apps.get_model("clinic", "Consultation")
+        Prescription = apps.get_model("clinic", "Prescription")
+
+        if not (PatientVisit and Consultation and Prescription):
+            self.skipTest("PatientVisit / Consultation / Prescription models unavailable")
+
+        now_dt = timezone.now()
+        visit_1 = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number=f"V-{uuid.uuid4().hex[:8].upper()}",
+            visit_date=now_dt,
+        )
+        visit_2 = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number=f"V-{uuid.uuid4().hex[:8].upper()}",
+            visit_date=now_dt,
+        )
+
+        def _resolve_fk(model_cls):
+            if model_cls is PatientVisit:
+                return visit_1
+            m_name = model_cls._meta.model_name
+            if m_name == "patient":
+                return self.patient_a
+            if m_name == "hospital":
+                return self.hospital_a
+            if m_name == "user":
+                return self.doctor_a.user if hasattr(self.doctor_a, "user") else self.doctor_a
+            if m_name == "employee":
+                return self.doctor_a if model_cls._meta.label_lower == self.doctor_a._meta.label_lower else model_cls.objects.first()
+            existing = model_cls.objects.first()
+            if existing:
+                return existing
+            rel_kwargs = {}
+            for rf in model_cls._meta.fields:
+                if rf.primary_key or rf.auto_created or rf.has_default() or rf.null or rf.blank:
+                    continue
+                if rf.related_model:
+                    rel_kwargs[rf.name] = _resolve_fk(rf.related_model)
+                elif rf.name == "hospital_id":
+                    rel_kwargs[rf.name] = self.hospital_a.id
+                elif "code" in rf.name or "number" in rf.name:
+                    rel_kwargs[rf.name] = f"DOC-{uuid.uuid4().hex[:6].upper()}"
+                elif "name" in rf.name:
+                    rel_kwargs[rf.name] = "Dr. Test"
+            return model_cls.objects.create(**rel_kwargs)
+
+        cons_kwargs = {}
+        for f in Consultation._meta.fields:
+            if f.primary_key or f.auto_created or f.has_default() or f.null or f.blank:
+                continue
+            if f.related_model:
+                cons_kwargs[f.name] = _resolve_fk(f.related_model)
+            elif f.name == "hospital_id":
+                cons_kwargs[f.name] = self.hospital_a.id
+
+        consultation = Consultation.objects.create(**cons_kwargs)
+
+        rx_kwargs = {}
+        for f in Prescription._meta.fields:
+            if f.primary_key or f.auto_created or f.has_default() or f.null or f.blank:
+                continue
+            if f.related_model == Consultation:
+                rx_kwargs[f.name] = consultation
+            elif f.related_model:
+                rx_kwargs[f.name] = _resolve_fk(f.related_model)
+            elif f.name == "hospital_id":
+                rx_kwargs[f.name] = self.hospital_a.id
+
+        prescription = Prescription.objects.create(**rx_kwargs)
+
+        self.client.force_authenticate(user=self.doctor_a)
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+
+        # Without patient_visit -> should infer visit_1 from prescription
+        ok_resp = self.client.post(
+            "/api/diagnostic/test-orders/",
+            data={
+                "hospital_id": str(self.hospital_a.id),
+                "patient": str(self.patient_a.id),
+                "source_type": TestOrder.SourceType.INTERNAL_PRESCRIPTION,
+                "internal_prescription": str(prescription.id),
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(ok_resp.status_code, status.HTTP_201_CREATED, msg=f"rx order failed: {ok_resp.data}")
+        self.assertEqual(str(ok_resp.data.get("patient_visit")), str(visit_1.id))
+
+        # With mismatched patient_visit (visit_2) -> should return 400
+        bad_resp = self.client.post(
+            "/api/diagnostic/test-orders/",
+            data={
+                "hospital_id": str(self.hospital_a.id),
+                "patient": str(self.patient_a.id),
+                "patient_visit": str(visit_2.id),
+                "source_type": TestOrder.SourceType.INTERNAL_PRESCRIPTION,
+                "internal_prescription": str(prescription.id),
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+
     def test_queryset_only_returns_own_hospital_orders(self):
         self.client.force_authenticate(user=self.admin_a)
         response = self.client.get(
