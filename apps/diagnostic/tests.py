@@ -516,6 +516,234 @@ class DiagnosticAdminScopingTests(TestCase):
 
         qs = self.report_admin.get_queryset(request)
         self.assertEqual(qs.count(), 0)
+        from decimal import Decimal
+        from django.utils import timezone
+
+        from apps.accounting.models import (
+            Invoice,
+            InvoiceItem,
+            InvoiceItemStatus,
+            InvoiceStatus,
+        )
+        from apps.diagnostic.models import (
+            DiagnosticReport,
+            DiagnosticTest,
+            TestCategory,
+            TestOrder,
+            TestOrderItem,
+            TestResult,
+        )
+        from apps.diagnostic.services import sync_report_release_for_order
+
+        hospital_id = uuid.uuid4()
+        other_hospital_id = uuid.uuid4()
+
+        category = TestCategory.objects.create(
+            hospital_id=hospital_id,
+            name="Microbiology Sync",
+        )
+        test_active = DiagnosticTest.objects.create(
+            hospital_id=hospital_id,
+            category=category,
+            test_code="UCS-01",
+            name="Urine Culture Sync",
+            price=Decimal("600.00"),
+            turnaround_hours=24,
+        )
+        test_cancelled = DiagnosticTest.objects.create(
+            hospital_id=hospital_id,
+            category=category,
+            test_code="GSS-02",
+            name="Gram Stain Sync",
+            price=Decimal("300.00"),
+            turnaround_hours=6,
+        )
+
+        order = TestOrder.objects.create(
+            hospital_id=hospital_id,
+            status=TestOrder.Status.PROCESSING,
+        )
+        active_item = TestOrderItem.objects.create(
+            hospital_id=hospital_id,
+            test_order=order,
+            diagnostic_test=test_active,
+            price_at_order=Decimal("600.00"),
+            status=TestOrderItem.Status.PROCESSING,
+        )
+        cancelled_item = TestOrderItem.objects.create(
+            hospital_id=hospital_id,
+            test_order=order,
+            diagnostic_test=test_cancelled,
+            price_at_order=Decimal("300.00"),
+            status=TestOrderItem.Status.CANCELLED,
+        )
+
+        TestResult.objects.create(
+            hospital_id=hospital_id,
+            test_order_item=active_item,
+            parameter_name="Colony Count",
+            result_value="Negative",
+        )
+
+        DiagnosticReport.objects.create(
+            hospital_id=hospital_id,
+            test_order=order,
+            status=DiagnosticReport.Status.VERIFIED,
+            summary="No significant growth",
+        )
+
+        invoice = Invoice.objects.create(
+            hospital_id=hospital_id,
+            created_by_hospital_user_id=uuid.uuid4(),
+            invoice_number=f"INV-{uuid.uuid4().hex[:8]}",
+            subtotal=Decimal("600.00"),
+            discount=Decimal("0.00"),
+            total=Decimal("600.00"),
+            amount_paid=Decimal("600.00"),
+            status=InvoiceStatus.PAID,
+            issued_at=timezone.now(),
+        )
+        InvoiceItem.objects.create(
+            hospital_id=hospital_id,
+            invoice=invoice,
+            department_id=uuid.uuid4(),
+            test_order_item_id=active_item.id,
+            description="Urine Culture Sync",
+            quantity=1,
+            unit_price=Decimal("600.00"),
+            line_total=Decimal("600.00"),
+            status=InvoiceItemStatus.ACTIVE,
+        )
+
+        # ভিন্ন hospital_id দিলে কোনো পরিবর্তন না হয়ে None রিটার্ন করবে
+        cross_hospital_result = sync_report_release_for_order(order.id, other_hospital_id)
+        order.refresh_from_db()
+        active_item.refresh_from_db()
+        cancelled_item.refresh_from_db()
+        self.assertIsNone(cross_hospital_result)
+        self.assertEqual(order.status, TestOrder.Status.PROCESSING)
+
+        # সঠিক hospital_id দিলে সক্রিয় আইটেম ও অর্ডার COMPLETED হবে, আর cancelled_item CANCELLED-ই থাকবে
+        released_report = sync_report_release_for_order(order.id, hospital_id)
+        order.refresh_from_db()
+        active_item.refresh_from_db()
+        cancelled_item.refresh_from_db()
+
+        self.assertIsNotNone(released_report)
+        self.assertEqual(active_item.status, TestOrderItem.Status.COMPLETED)
+        self.assertEqual(cancelled_item.status, TestOrderItem.Status.CANCELLED)
+        self.assertEqual(order.status, TestOrder.Status.COMPLETED)
+
+    def test_order_and_item_status_sync_across_result_and_report_release(self):
+        ...
+
+    def test_paid_invoice_report_release_marks_item_and_order_completed(self):
+        import uuid
+        from decimal import Decimal
+        from django.utils import timezone
+
+        from apps.accounting.models import (
+            Invoice,
+            InvoiceItem,
+            InvoiceItemStatus,
+            InvoiceStatus,
+        )
+        from apps.diagnostic.models import (
+            DiagnosticReport,
+            DiagnosticTest,
+            TestCategory,
+            TestOrder,
+            TestOrderItem,
+            TestResult,
+        )
+        from apps.diagnostic.services import sync_report_release_for_order
+
+        hospital_id = uuid.uuid4()
+        category = TestCategory.objects.create(
+            hospital_id=hospital_id,
+            name="Biochemistry Sync",
+        )
+        test = DiagnosticTest.objects.create(
+            hospital_id=hospital_id,
+            category=category,
+            name="Lipid Panel Sync",
+            price=Decimal("800.00"),
+            turnaround_hours=12,
+        )
+        order = TestOrder.objects.create(
+            hospital_id=hospital_id,
+            status=TestOrder.Status.SAMPLE_COLLECTED,
+        )
+        item = TestOrderItem.objects.create(
+            hospital_id=hospital_id,
+            test_order=order,
+            diagnostic_test=test,
+            price_at_order=Decimal("800.00"),
+            status=TestOrderItem.Status.SAMPLE_COLLECTED,
+        )
+        TestResult.objects.create(
+            hospital_id=hospital_id,
+            test_order_item=item,
+            parameter_name="Total Cholesterol",
+            result_value="180",
+        )
+        item.status = TestOrderItem.Status.PROCESSING
+        item.save(update_fields=["status"])
+        order.status = TestOrder.Status.PROCESSING
+        order.save(update_fields=["status"])
+
+        report = DiagnosticReport.objects.create(
+            hospital_id=hospital_id,
+            test_order=order,
+            status=DiagnosticReport.Status.VERIFIED,
+            summary="Normal Lipid Panel",
+        )
+
+        invoice = Invoice.objects.create(
+            hospital_id=hospital_id,
+            created_by_hospital_user_id=uuid.uuid4(),
+            invoice_number=f"INV-{uuid.uuid4().hex[:8]}",
+            subtotal=Decimal("800.00"),
+            discount=Decimal("0.00"),
+            total=Decimal("800.00"),
+            amount_paid=Decimal("800.00"),
+            status=InvoiceStatus.PAID,
+            issued_at=timezone.now(),
+        )
+        InvoiceItem.objects.create(
+            hospital_id=hospital_id,
+            invoice=invoice,
+            department_id=uuid.uuid4(),
+            test_order_item_id=item.id,
+            description="Lipid Panel Sync",
+            quantity=1,
+            unit_price=Decimal("800.00"),
+            line_total=Decimal("800.00"),
+            status=InvoiceItemStatus.ACTIVE,
+        )
+
+        released_report = sync_report_release_for_order(order.id, hospital_id)
+        order.refresh_from_db()
+        item.refresh_from_db()
+
+        self.assertIsNotNone(released_report)
+        self.assertIsNotNone(released_report.released_at)
+        self.assertEqual(item.status, TestOrderItem.Status.COMPLETED)
+        self.assertEqual(order.status, TestOrder.Status.COMPLETED)
+    def test_queryset_scoping_for_non_superuser_without_active_employee(self):
+        from django.contrib.auth import get_user_model
+
+        User = get_user_model()
+        staff_user = User.objects.create_user(
+            email="diag_admin_staff@example.com",
+            password="StrongPassword123!",
+            is_staff=True,
+        )
+        request = self.factory.get("/admin/diagnostic/diagnosticreport/")
+        request.user = staff_user
+
+        qs = self.report_admin.get_queryset(request)
+        self.assertEqual(qs.count(), 0)
 
     def test_order_and_item_status_sync_across_result_and_report_release(self):
         import uuid
@@ -577,3 +805,121 @@ class DiagnosticAdminScopingTests(TestCase):
         self.assertIsNotNone(released_report)
         self.assertEqual(order.status, TestOrder.Status.PROCESSING)
         self.assertEqual(item.status, TestOrderItem.Status.PROCESSING)
+
+    def test_cancelled_item_stays_cancelled_and_cross_hospital_is_isolated(self):
+        import uuid
+        from decimal import Decimal
+        from django.utils import timezone
+
+        from apps.accounting.models import (
+            Invoice,
+            InvoiceItem,
+            InvoiceItemStatus,
+            InvoiceStatus,
+        )
+        from apps.diagnostic.models import (
+            DiagnosticReport,
+            DiagnosticTest,
+            TestCategory,
+            TestOrder,
+            TestOrderItem,
+            TestResult,
+        )
+        from apps.diagnostic.services import sync_report_release_for_order
+
+        hospital_id = uuid.uuid4()
+        other_hospital_id = uuid.uuid4()
+
+        category = TestCategory.objects.create(
+            hospital_id=hospital_id,
+            name="Microbiology Sync",
+        )
+        test_active = DiagnosticTest.objects.create(
+            hospital_id=hospital_id,
+            category=category,
+            name="Urine Culture Sync",
+            test_code="UCS-01",
+            price=Decimal("600.00"),
+            turnaround_hours=24,
+        )
+        test_cancelled = DiagnosticTest.objects.create(
+            hospital_id=hospital_id,
+            category=category,
+            name="Gram Stain Sync",
+            test_code="GSS-02",
+            price=Decimal("300.00"),
+            turnaround_hours=6,
+        )
+
+        order = TestOrder.objects.create(
+            hospital_id=hospital_id,
+            status=TestOrder.Status.PROCESSING,
+        )
+        active_item = TestOrderItem.objects.create(
+            hospital_id=hospital_id,
+            test_order=order,
+            diagnostic_test=test_active,
+            price_at_order=Decimal("600.00"),
+            status=TestOrderItem.Status.PROCESSING,
+        )
+        cancelled_item = TestOrderItem.objects.create(
+            hospital_id=hospital_id,
+            test_order=order,
+            diagnostic_test=test_cancelled,
+            price_at_order=Decimal("300.00"),
+            status=TestOrderItem.Status.CANCELLED,
+        )
+
+        TestResult.objects.create(
+            hospital_id=hospital_id,
+            test_order_item=active_item,
+            parameter_name="Colony Count",
+            result_value="Negative",
+        )
+
+        DiagnosticReport.objects.create(
+            hospital_id=hospital_id,
+            test_order=order,
+            status=DiagnosticReport.Status.VERIFIED,
+            summary="No significant growth",
+        )
+
+        invoice = Invoice.objects.create(
+            hospital_id=hospital_id,
+            created_by_hospital_user_id=uuid.uuid4(),
+            invoice_number=f"INV-{uuid.uuid4().hex[:8]}",
+            subtotal=Decimal("600.00"),
+            discount=Decimal("0.00"),
+            total=Decimal("600.00"),
+            amount_paid=Decimal("600.00"),
+            status=InvoiceStatus.PAID,
+            issued_at=timezone.now(),
+        )
+        InvoiceItem.objects.create(
+            hospital_id=hospital_id,
+            invoice=invoice,
+            department_id=uuid.uuid4(),
+            test_order_item_id=active_item.id,
+            description="Urine Culture Sync",
+            quantity=1,
+            unit_price=Decimal("600.00"),
+            line_total=Decimal("600.00"),
+            status=InvoiceItemStatus.ACTIVE,
+        )
+
+        cross_hospital_result = sync_report_release_for_order(order.id, other_hospital_id)
+        order.refresh_from_db()
+        active_item.refresh_from_db()
+        cancelled_item.refresh_from_db()
+        self.assertIsNone(cross_hospital_result)
+        self.assertEqual(order.status, TestOrder.Status.PROCESSING)
+
+        released_report = sync_report_release_for_order(order.id, hospital_id)
+        order.refresh_from_db()
+        active_item.refresh_from_db()
+        cancelled_item.refresh_from_db()
+
+        self.assertIsNotNone(released_report)
+        self.assertEqual(active_item.status, TestOrderItem.Status.COMPLETED)
+        self.assertEqual(cancelled_item.status, TestOrderItem.Status.CANCELLED)
+        self.assertEqual(order.status, TestOrder.Status.COMPLETED)
