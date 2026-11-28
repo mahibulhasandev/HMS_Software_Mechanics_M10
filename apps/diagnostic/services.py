@@ -83,6 +83,13 @@ def sync_report_release_for_order(test_order_id, hospital_id):
     if fully_paid and report.released_at is None:
         report.released_at = timezone.now()
         report.save(update_fields=["released_at"])
+        TestOrderItem.objects.filter(
+            id__in=item_ids,
+            hospital_id=hospital_id,
+        ).exclude(status=TestOrderItem.Status.CANCELLED).update(
+            status=TestOrderItem.Status.COMPLETED
+        )
+        sync_test_order_status(test_order_id, hospital_id)
     elif not fully_paid and report.released_at is not None:
         report.released_at = None
         report.save(update_fields=["released_at"])
@@ -93,7 +100,6 @@ def sync_report_release_for_order(test_order_id, hospital_id):
         ).update(revoked_at=timezone.now())
 
     return report
-
 
 @transaction.atomic
 def sync_reports_for_invoice(invoice_id, hospital_id):

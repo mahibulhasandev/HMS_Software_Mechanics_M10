@@ -229,9 +229,18 @@ class TestResultViewSet(BaseDiagnosticViewSet):
         if not hospital_id:
             raise ValidationError({"hospital_id": "Hospital ID is required."})
         self._ensure_hospital_access(hospital_id)
-        serializer.save(
+        result = serializer.save(
             entered_by_hospital_user_id=get_hospital_user_id(self.request.user, hospital_id)
         )
+        order_item = result.test_order_item
+        if order_item and order_item.status in {
+            TestOrderItem.Status.ORDERED,
+            TestOrderItem.Status.SAMPLE_COLLECTED,
+        }:
+            order_item.status = TestOrderItem.Status.PROCESSING
+            order_item.save(update_fields=["status"])
+        if order_item:
+            sync_test_order_status(order_item.test_order_id, order_item.hospital_id)
 
 
 class DiagnosticReportViewSet(BaseDiagnosticViewSet):

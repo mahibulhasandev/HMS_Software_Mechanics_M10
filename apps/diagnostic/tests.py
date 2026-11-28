@@ -516,3 +516,64 @@ class DiagnosticAdminScopingTests(TestCase):
 
         qs = self.report_admin.get_queryset(request)
         self.assertEqual(qs.count(), 0)
+
+    def test_order_and_item_status_sync_across_result_and_report_release(self):
+        import uuid
+
+        from apps.diagnostic.models import (
+            DiagnosticReport,
+            DiagnosticTest,
+            TestCategory,
+            TestOrder,
+            TestOrderItem,
+            TestResult,
+        )
+        from apps.diagnostic.services import sync_report_release_for_order
+
+        hospital_id = uuid.uuid4()
+        category = TestCategory.objects.create(
+            hospital_id=hospital_id,
+            name="Hematology Sync",
+        )
+        test = DiagnosticTest.objects.create(
+            hospital_id=hospital_id,
+            category=category,
+            name="CBC Sync",
+            price="500.00",
+            turnaround_hours=24,
+        )
+        order = TestOrder.objects.create(
+            hospital_id=hospital_id,
+            status=TestOrder.Status.SAMPLE_COLLECTED,
+        )
+        item = TestOrderItem.objects.create(
+            hospital_id=hospital_id,
+            test_order=order,
+            diagnostic_test=test,
+            price_at_order="500.00",
+            status=TestOrderItem.Status.SAMPLE_COLLECTED,
+        )
+        TestResult.objects.create(
+            hospital_id=hospital_id,
+            test_order_item=item,
+            parameter_name="Hemoglobin",
+            result_value="14.2",
+        )
+        item.status = TestOrderItem.Status.PROCESSING
+        item.save(update_fields=["status"])
+        order.status = TestOrder.Status.PROCESSING
+        order.save(update_fields=["status"])
+
+        report = DiagnosticReport.objects.create(
+            hospital_id=hospital_id,
+            test_order=order,
+            status=DiagnosticReport.Status.VERIFIED,
+            summary="Normal CBC",
+        )
+        released_report = sync_report_release_for_order(order.id, hospital_id)
+        order.refresh_from_db()
+        item.refresh_from_db()
+
+        self.assertIsNotNone(released_report)
+        self.assertEqual(order.status, TestOrder.Status.PROCESSING)
+        self.assertEqual(item.status, TestOrderItem.Status.PROCESSING)
