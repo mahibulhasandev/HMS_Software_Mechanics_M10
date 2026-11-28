@@ -17,9 +17,9 @@ from .models import (
     DiagnosticReport,
     ReportAccessToken,
     ReportDelivery,
+    TestOrder,
     TestOrderItem,
 )
-
 
 def _invoice_is_fully_paid(invoice):
     return (
@@ -315,3 +315,49 @@ def attach_test_order_to_invoice(test_order, invoice_id, department_id):
         invoice.save(update_fields=["patient_id", "patient_visit_id"])
 
     return invoice, created_items
+@transaction.atomic
+def sync_test_order_status(test_order_id, hospital_id):
+    """
+    Keep TestOrder.status synchronized with its TestOrderItem statuses
+    within the same hospital.
+    """
+    try:
+        order = (
+            TestOrder.objects.select_for_update()
+            .get(id=test_order_id, hospital_id=hospital_id)
+        )
+    except TestOrder.DoesNotExist:
+        return None
+
+    items = list(
+        TestOrderItem.objects.filter(
+            test_order_id=test_order_id,
+            hospital_id=hospital_id,
+        )
+    )
+    if not items:
+        return order
+
+    if all(item.status == TestOrderItem.Status.CANCELLED for item in items):
+        target_status = TestOrder.Status.CANCELLED
+    else:
+        active_items = [
+            item for item in items if item.status != TestOrderItem.Status.CANCELLED
+        ]
+        statuses = {item.status for item in active_items}
+        if statuses == {TestOrderItem.Status.COMPLETED}:
+            target_status = TestOrder.Status.COMPLETED
+        elif (
+            TestOrderItem.Status.PROCESSING in statuses
+            or TestOrderItem.Status.COMPLETED in statuses
+        ):
+            target_status = TestOrder.Status.PROCESSING
+        elif TestOrderItem.Status.SAMPLE_COLLECTED in statuses:
+            target_status = TestOrder.Status.SAMPLE_COLLECTED
+        else:
+            target_status = TestOrder.Status.PENDING
+
+    if order.status != target_status:
+        order.status = target_status
+        order.save(update_fields=["status"])
+    return order

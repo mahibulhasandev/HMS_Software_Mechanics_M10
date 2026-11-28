@@ -39,6 +39,7 @@ from .services import (
     record_report_delivery,
     resolve_report_access_token,
     submit_report_for_verification,
+    sync_test_order_status,
     verify_report,
 )
 
@@ -211,8 +212,9 @@ class TestOrderItemViewSet(BaseDiagnosticViewSet):
         item.save(update_fields=[
             "status", "sample_collected_at", "processed_by_hospital_user_id"
         ])
+        sync_test_order_status(item.test_order_id, item.hospital_id)
+        item.test_order.refresh_from_db(fields=["status"])
         return Response(self.get_serializer(item).data)
-
 
 class TestResultViewSet(BaseDiagnosticViewSet):
     queryset = TestResult.objects.select_related(
