@@ -1136,4 +1136,155 @@ class DiagnosticReportAPIPermissionTests(TestCase):
         returned_item_ids = {t["test_order_item_id"] for t in public_resp.data.get("tests", [])}
         self.assertIn(str(self.active_item.id), returned_item_ids)
         self.assertNotIn(str(self.cancelled_item.id), returned_item_ids)
+    def test_collect_sample_attach_invoice_and_revoke_token_rbac_and_isolation(self):
+        if not self.has_employee_model:
+            self.skipTest("core.Employee model is not available in this test setup")
+
+        import uuid
+        from decimal import Decimal
+        from django.apps import apps
+        from django.utils import timezone
+        from apps.accounting.models import Invoice, InvoiceStatus
+
+        Employee = apps.get_model("core", "Employee")
+        from apps.core.models import ApprovalStatus, EmployeeRole, EmploymentStatus
+
+        lab_tech_user = self.User.objects.create_user(
+            email=f"lab_{uuid.uuid4().hex[:6]}@example.com",
+            password="StrongPassword123!",
+        )
+        accountant_user = self.User.objects.create_user(
+            email=f"acc_{uuid.uuid4().hex[:6]}@example.com",
+            password="StrongPassword123!",
+        )
+        nurse_user = self.User.objects.create_user(
+            email=f"nur_{uuid.uuid4().hex[:6]}@example.com",
+            password="StrongPassword123!",
+        )
+
+        for usr, role in [
+            (lab_tech_user, EmployeeRole.LAB_TECHNICIAN),
+            (accountant_user, EmployeeRole.ACCOUNTANT),
+            (nurse_user, EmployeeRole.NURSE),
+        ]:
+            Employee.objects.create(
+                user=usr,
+                hospital_id=self.hospital_id,
+                employee_id=f"EMP-{uuid.uuid4().hex[:8]}",
+                role=role,
+                approval_status=ApprovalStatus.APPROVED,
+                employment_status=EmploymentStatus.ACTIVE,
+            )
+
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_id)}
+
+        # collect-sample: ACCOUNTANT forbidden (403), LAB_TECHNICIAN allowed (200)
+        collect_url = f"/api/diagnostic/test-order-items/{self.active_item.id}/collect-sample/"
+        self.client.force_authenticate(user=accountant_user)
+        resp_acc_collect = self.client.post(collect_url, **headers)
+        self.assertEqual(resp_acc_collect.status_code, 403)
+
+        self.client.force_authenticate(user=lab_tech_user)
+        resp_lab_collect = self.client.post(collect_url, **headers)
+        self.assertEqual(resp_lab_collect.status_code, 200)
+        self.active_item.refresh_from_db()
+        self.assertEqual(self.active_item.status, TestOrderItem.Status.SAMPLE_COLLECTED)
+
+        # attach-to-invoice: NURSE forbidden (403), ACCOUNTANT allowed (200)
+        invoice = Invoice.objects.create(
+            hospital_id=self.hospital_id,
+            created_by_hospital_user_id=uuid.uuid4(),
+            invoice_number=f"INV-{uuid.uuid4().hex[:8]}",
+            subtotal=Decimal("0.00"),
+            discount=Decimal("0.00"),
+            total=Decimal("0.00"),
+            amount_paid=Decimal("0.00"),
+            status=InvoiceStatus.ISSUED,
+            issued_at=timezone.now(),
+        )
+        from django.apps import apps
+        Patient = apps.get_model("patients", "Patient")
+        if Patient is not None and getattr(self.order, "patient_id", None) is None:
+            p_kwargs = {"hospital_id": self.hospital_id}
+            for f in Patient._meta.fields:
+                if f.primary_key or f.auto_created or f.has_default() or f.null or f.blank or f.name == "hospital_id":
+                    continue
+                fname = f.name.lower()
+                if "number" in fname or "code" in fname:
+                    p_kwargs[f.name] = f"PT-{uuid.uuid4().hex[:8].upper()}"
+                elif "name" in fname:
+                    p_kwargs[f.name] = "Test Patient"
+                elif "phone" in fname or "mobile" in fname:
+                    p_kwargs[f.name] = f"019{uuid.uuid4().int % 100000000:08d}"
+                elif "gender" in fname or "sex" in fname:
+                    choices = getattr(f, "choices", None)
+                    p_kwargs[f.name] = choices[0][0] if choices else "OTHER"
+                elif "date" in fname or "dob" in fname or "birth" in fname:
+                    p_kwargs[f.name] = "1998-01-01"
+                elif "address" in fname:
+                    p_kwargs[f.name] = "Dhaka"
+            patient_obj = Patient.objects.create(**p_kwargs)
+            self.order.patient = patient_obj
+            self.order.save(update_fields=["patient"])
+
+        unattached_order = TestOrder.objects.create(
+            hospital_id=self.hospital_id,
+            patient=patient_obj,
+            status=TestOrder.Status.PROCESSING,
+        )
+        unattached_item = TestOrderItem.objects.create(
+            hospital_id=self.hospital_id,
+            test_order=unattached_order,
+            diagnostic_test=self.active_item.diagnostic_test,
+            price_at_order=self.active_item.price_at_order,
+            status=TestOrderItem.Status.PROCESSING,
+        )
+
+        attach_url = f"/api/diagnostic/test-orders/{unattached_order.id}/attach-to-invoice/"
+        payload = {"invoice_id": str(invoice.id), "department_id": str(uuid.uuid4())}
+
+        self.client.force_authenticate(user=nurse_user)
+        resp_nurse_attach = self.client.post(attach_url, payload, format="json", **headers)
+        self.assertEqual(resp_nurse_attach.status_code, 403)
+
+        self.client.force_authenticate(user=accountant_user)
+        resp_acc_attach = self.client.post(attach_url, payload, format="json", **headers)
+        self.assertEqual(resp_acc_attach.status_code, 200, msg=f"attach failed: {resp_acc_attach.data}")
+
+        # Verify report, issue token, revoke token, and verify public endpoint rejects revoked token
+        self.report.status = DiagnosticReport.Status.READY_FOR_VERIFICATION
+        self.report.released_at = None
+        self.report.save(update_fields=["status", "released_at"])
+
+        invoice.status = InvoiceStatus.PAID
+        invoice.total = Decimal("500.00")
+        invoice.amount_paid = Decimal("500.00")
+        invoice.save(update_fields=["status", "total", "amount_paid"])
+
+        self.client.force_authenticate(user=self.doctor)
+        verify_resp = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{self.report.id}/verify/",
+            **headers,
+        )
+        self.assertEqual(verify_resp.status_code, 200)
+
+        tok_resp = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{self.report.id}/issue-access-token/",
+            **headers,
+        )
+        self.assertEqual(tok_resp.status_code, 201)
+        raw_token = tok_resp.data["access_token"]
+
+        # Revoke token via DOCTOR
+        revoke_resp = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{self.report.id}/revoke-access-tokens/",
+            **headers,
+        )
+        self.assertEqual(revoke_resp.status_code, 200)
+        self.assertGreaterEqual(revoke_resp.data.get("revoked_tokens", 0), 1)
+
+        # Public access with revoked token should now be rejected (400)
+        self.client.force_authenticate(user=None)
+        revoked_public_resp = self.client.get(f"/api/diagnostic/report-access/{raw_token}/")
+        self.assertEqual(revoked_public_resp.status_code, 400)
 
