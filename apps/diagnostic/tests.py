@@ -352,3 +352,48 @@ class DiagnosticLabResultAndReportWorkflowTests(BaseDiagnosticTestCase):
             verify_resp.status_code,
             [status.HTTP_200_OK, status.HTTP_201_CREATED, status.HTTP_400_BAD_REQUEST],
         )
+
+    def test_lab_tech_cannot_verify_diagnostic_report(self):
+        report, _ = DiagnosticReport.objects.get_or_create(
+            hospital_id=self.hospital_a.id,
+            test_order=self.order_a,
+        )
+        self.client.force_authenticate(user=self.lab_tech_a)
+        verify_resp = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/verify/",
+            data={},
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(verify_resp.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_lab_tech_cannot_issue_report_access_token(self):
+        report, _ = DiagnosticReport.objects.get_or_create(
+            hospital_id=self.hospital_a.id,
+            test_order=self.order_a,
+        )
+        self.client.force_authenticate(user=self.lab_tech_a)
+        token_resp = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/issue-access-token/",
+            data={},
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(token_resp.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_cannot_verify_other_hospital_diagnostic_report(self):
+        report, _ = DiagnosticReport.objects.get_or_create(
+            hospital_id=self.hospital_a.id,
+            test_order=self.order_a,
+        )
+        self.client.force_authenticate(user=self.admin_b)
+        verify_resp = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/verify/",
+            data={},
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_b.id),
+        )
+        self.assertIn(
+            verify_resp.status_code,
+            [status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND],
+        )
