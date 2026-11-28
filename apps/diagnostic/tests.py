@@ -290,6 +290,36 @@ class DiagnosticPatientAndClinicIntegrationTests(BaseDiagnosticTestCase):
 
 
 class DiagnosticLabResultAndReportWorkflowTests(BaseDiagnosticTestCase):
+    def test_lab_tech_cannot_revoke_report_access_tokens(self):
+        report, _ = DiagnosticReport.objects.get_or_create(
+            hospital_id=self.hospital_a.id,
+            test_order=self.order_a,
+        )
+        self.client.force_authenticate(user=self.lab_tech_a)
+        resp = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/revoke-access-tokens/",
+            data={},
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_cannot_record_delivery_for_other_hospital_report(self):
+        report, _ = DiagnosticReport.objects.get_or_create(
+            hospital_id=self.hospital_a.id,
+            test_order=self.order_a,
+        )
+        self.client.force_authenticate(user=self.admin_b)
+        resp = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/record-delivery/",
+            data={"method": "PORTAL", "delivered_to": "Patient"},
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_b.id),
+        )
+        self.assertIn(
+            resp.status_code,
+            [status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND],
+        )
     def test_cannot_collect_sample_for_other_hospital_order_item(self):
         self.client.force_authenticate(user=self.admin_b)
         resp = self.client.post(
