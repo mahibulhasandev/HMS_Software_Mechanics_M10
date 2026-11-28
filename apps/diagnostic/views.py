@@ -1,13 +1,17 @@
-from django.shortcuts import render
 from django.db.models import ProtectedError
-from rest_framework import viewsets
+from django.utils import timezone
+from rest_framework import status, viewsets
 from rest_framework.authentication import SessionAuthentication
+from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from .models import (
     DiagnosticReport,
     DiagnosticTest,
+    ReportAccessToken,
     TestCategory,
     TestOrder,
     TestOrderItem,
@@ -17,89 +21,86 @@ from .permissions import (
     IsHospitalStaffForDiagnostic,
     get_active_employee_for_hospital,
     get_employee_model_and_enums,
+    get_hospital_user_id,
+    resolve_request_hospital_id,
 )
 from .serializers import (
     DiagnosticReportSerializer,
     DiagnosticTestSerializer,
+    ReportDeliverySerializer,
     TestCategorySerializer,
     TestOrderItemSerializer,
     TestOrderSerializer,
     TestResultSerializer,
 )
+from .services import (
+    attach_test_order_to_invoice,
+    issue_report_access_token,
+    record_report_delivery,
+    resolve_report_access_token,
+    submit_report_for_verification,
+    verify_report,
+)
 
 
 class BaseDiagnosticViewSet(viewsets.ModelViewSet):
-    """
-    Base ViewSet enforcing hospital-scoped queryset filtering and RBAC validation
-    for all Diagnostic endpoints, aligned with PatientViewSet architecture.
-    """
-
     authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsHospitalStaffForDiagnostic]
 
-    def _get_requested_hospital_id(self):
-        return (
-            self.request.headers.get("X-Hospital-ID")
-            or self.request.query_params.get("hospital_id")
-            or self.request.query_params.get("hospital")
-        )
+    def _requested_hospital(self):
+        return resolve_request_hospital_id(self.request)
 
     def get_queryset(self):
-        user = self.request.user
         qs = super().get_queryset()
-        requested_hospital_id = self._get_requested_hospital_id()
+        user = self.request.user
+        hospital_id = self._requested_hospital()
 
         if user.is_superuser:
-            if requested_hospital_id:
-                return qs.filter(hospital_id=requested_hospital_id)
-            return qs
+            return qs.filter(hospital_id=hospital_id) if hospital_id else qs
 
         Employee, EmployeeRole, ApprovalStatus, EmploymentStatus = (
             get_employee_model_and_enums()
         )
-        if not Employee:
-            return qs
+        if Employee is None:
+            return qs.none()
 
-        diagnostic_read_roles = {
+        read_roles = {
             EmployeeRole.HOSPITAL_ADMIN,
             EmployeeRole.LAB_TECHNICIAN,
             EmployeeRole.DOCTOR,
             EmployeeRole.NURSE,
             EmployeeRole.RECEPTIONIST,
+            EmployeeRole.ACCOUNTANT,
         }
 
-        if requested_hospital_id:
-            emp = get_active_employee_for_hospital(user, requested_hospital_id)
-            if not emp or emp.role not in diagnostic_read_roles:
+        if hospital_id:
+            employee = get_active_employee_for_hospital(user, hospital_id)
+            if not employee or employee.role not in read_roles:
                 return qs.none()
-            return qs.filter(hospital_id=requested_hospital_id)
+            return qs.filter(hospital_id=hospital_id)
 
-        user_hospitals = Employee.objects.filter(
+        hospital_ids = Employee.objects.filter(
             user=user,
-            role__in=diagnostic_read_roles,
+            role__in=read_roles,
             approval_status=ApprovalStatus.APPROVED,
             employment_status=EmploymentStatus.ACTIVE,
         ).values_list("hospital_id", flat=True)
+        return qs.filter(hospital_id__in=hospital_ids)
 
-        return qs.filter(hospital_id__in=user_hospitals)
-
-    def _verify_staff_for_hospital(self, hospital_id):
+    def _ensure_hospital_access(self, hospital_id):
         user = self.request.user
         if user.is_superuser:
             return
-        Employee, _, _, _ = get_employee_model_and_enums()
-        if Employee:
-            emp = get_active_employee_for_hospital(user, hospital_id)
-            if not emp:
-                raise PermissionDenied(
-                    "You are not an authorized staff member for this hospital."
-                )
+        employee = get_active_employee_for_hospital(user, hospital_id)
+        if employee is None:
+            raise PermissionDenied("You are not an active employee of this hospital.")
+        self.request.active_employee = employee
 
     def perform_create(self, serializer):
         hospital_id = serializer.validated_data.get("hospital_id")
         if not hospital_id:
             raise ValidationError({"hospital_id": "Hospital ID is required."})
-        self._verify_staff_for_hospital(hospital_id)
+        self._ensure_hospital_access(hospital_id)
         serializer.save()
 
     def perform_update(self, serializer):
@@ -107,29 +108,28 @@ class BaseDiagnosticViewSet(viewsets.ModelViewSet):
         target_hospital_id = serializer.validated_data.get(
             "hospital_id", instance.hospital_id
         )
-        if target_hospital_id != instance.hospital_id:
-            raise ValidationError(
-                {"hospital_id": "Changing hospital_id on an existing record is not allowed."}
-            )
-        self._verify_staff_for_hospital(instance.hospital_id)
+        if str(target_hospital_id) != str(instance.hospital_id):
+            raise ValidationError({
+                "hospital_id": "Changing hospital ownership is not allowed."
+            })
+        self._ensure_hospital_access(instance.hospital_id)
         serializer.save()
 
     def perform_destroy(self, instance):
-        user = self.request.user
-        if not user.is_superuser:
+        self._ensure_hospital_access(instance.hospital_id)
+        if not self.request.user.is_superuser:
             Employee, EmployeeRole, _, _ = get_employee_model_and_enums()
-            if Employee:
-                emp = get_active_employee_for_hospital(user, instance.hospital_id)
-                if not emp or emp.role != EmployeeRole.HOSPITAL_ADMIN:
-                    raise PermissionDenied(
-                        "Only a Hospital Administrator can delete diagnostic records."
-                    )
+            employee = get_active_employee_for_hospital(
+                self.request.user, instance.hospital_id
+            )
+            if Employee is None or not employee or employee.role != EmployeeRole.HOSPITAL_ADMIN:
+                raise PermissionDenied("Only a Hospital Administrator can delete records.")
         try:
             instance.delete()
         except ProtectedError:
-            raise ValidationError(
-                {"detail": "Cannot delete this record because related records exist."}
-            )
+            raise ValidationError({
+                "detail": "Cannot delete this record because related records exist."
+            })
 
 
 class TestCategoryViewSet(BaseDiagnosticViewSet):
@@ -147,10 +147,49 @@ class DiagnosticTestViewSet(BaseDiagnosticViewSet):
 
 
 class TestOrderViewSet(BaseDiagnosticViewSet):
-    queryset = TestOrder.objects.prefetch_related("items", "items__diagnostic_test").all()
+    queryset = TestOrder.objects.select_related(
+        "patient", "patient_visit", "internal_prescription"
+    ).prefetch_related("items", "items__diagnostic_test").all()
     serializer_class = TestOrderSerializer
-    filterset_fields = ["hospital_id", "status"]
-    search_fields = ["id", "status"]
+    filterset_fields = ["hospital_id", "patient", "patient_visit", "source_type", "status"]
+    search_fields = ["id", "patient__patient_number", "patient__phone", "status"]
+
+    @action(detail=True, methods=["post"], url_path="attach-to-invoice")
+    def attach_to_invoice(self, request, pk=None):
+        order = self.get_object()
+        self._ensure_hospital_access(order.hospital_id)
+        invoice_id = request.data.get("invoice_id")
+        department_id = request.data.get("department_id")
+        if not invoice_id or not department_id:
+            raise ValidationError({
+                "invoice_id": "Invoice ID is required.",
+                "department_id": "Diagnostic department ID is required.",
+            })
+        try:
+            invoice, created_items = attach_test_order_to_invoice(
+                test_order=order,
+                invoice_id=invoice_id,
+                department_id=department_id,
+            )
+        except Exception as exc:
+            raise ValidationError({"detail": str(exc)})
+        return Response({
+            "invoice_id": str(invoice.id),
+            "invoice_number": invoice.invoice_number,
+            "new_invoice_items": len(created_items),
+            "subtotal": invoice.subtotal,
+            "total": invoice.total,
+            "status": invoice.status,
+        })
+
+    def perform_create(self, serializer):
+        hospital_id = serializer.validated_data.get("hospital_id")
+        if not hospital_id:
+            raise ValidationError({"hospital_id": "Hospital ID is required."})
+        self._ensure_hospital_access(hospital_id)
+        serializer.save(
+            created_by_hospital_user_id=get_hospital_user_id(self.request.user, hospital_id)
+        )
 
 
 class TestOrderItemViewSet(BaseDiagnosticViewSet):
@@ -161,6 +200,19 @@ class TestOrderItemViewSet(BaseDiagnosticViewSet):
     filterset_fields = ["hospital_id", "test_order", "diagnostic_test", "status"]
     search_fields = ["status", "diagnostic_test__name", "diagnostic_test__test_code"]
 
+    @action(detail=True, methods=["post"], url_path="collect-sample")
+    def collect_sample(self, request, pk=None):
+        item = self.get_object()
+        self._ensure_hospital_access(item.hospital_id)
+        item.status = TestOrderItem.Status.SAMPLE_COLLECTED
+        item.sample_collected_at = timezone.now()
+        item.processed_by_hospital_user_id = get_hospital_user_id(request.user, item.hospital_id)
+        item.full_clean()
+        item.save(update_fields=[
+            "status", "sample_collected_at", "processed_by_hospital_user_id"
+        ])
+        return Response(self.get_serializer(item).data)
+
 
 class TestResultViewSet(BaseDiagnosticViewSet):
     queryset = TestResult.objects.select_related(
@@ -170,11 +222,157 @@ class TestResultViewSet(BaseDiagnosticViewSet):
     filterset_fields = ["hospital_id", "test_order_item", "flag"]
     search_fields = ["parameter_name", "result_value"]
 
+    def perform_create(self, serializer):
+        hospital_id = serializer.validated_data.get("hospital_id")
+        if not hospital_id:
+            raise ValidationError({"hospital_id": "Hospital ID is required."})
+        self._ensure_hospital_access(hospital_id)
+        serializer.save(
+            entered_by_hospital_user_id=get_hospital_user_id(self.request.user, hospital_id)
+        )
+
 
 class DiagnosticReportViewSet(BaseDiagnosticViewSet):
-    queryset = DiagnosticReport.objects.select_related("test_order").all()
+    queryset = DiagnosticReport.objects.select_related(
+        "test_order", "test_order__patient"
+    ).all()
     serializer_class = DiagnosticReportSerializer
-    filterset_fields = ["hospital_id", "test_order", "status"]
-    search_fields = ["report_number", "status"]
+    filterset_fields = ["hospital_id", "test_order", "status", "released_at"]
+    search_fields = ["report_number", "status", "test_order__patient__patient_number"]
+
+    def _require_verifier_role(self, hospital_id):
+        if self.request.user.is_superuser:
+            return
+        Employee, EmployeeRole, _, _ = get_employee_model_and_enums()
+        if Employee is None:
+            raise PermissionDenied("Hospital employee RBAC is not enabled in this environment.")
+        employee = get_active_employee_for_hospital(self.request.user, hospital_id)
+        if not employee or employee.role not in {
+            EmployeeRole.HOSPITAL_ADMIN,
+            EmployeeRole.DOCTOR,
+        }:
+            raise PermissionDenied("Only a Hospital Admin or Doctor can verify reports.")
+
+    @action(detail=True, methods=["post"], url_path="submit-for-verification")
+    def submit_for_verification(self, request, pk=None):
+        report = self.get_object()
+        self._ensure_hospital_access(report.hospital_id)
+        try:
+            report = submit_report_for_verification(report)
+        except Exception as exc:
+            raise ValidationError({"detail": str(exc)})
+        return Response(self.get_serializer(report).data)
+
+    @action(detail=True, methods=["post"], url_path="verify")
+    def verify(self, request, pk=None):
+        report = self.get_object()
+        self._require_verifier_role(report.hospital_id)
+        try:
+            report = verify_report(
+                report, get_hospital_user_id(request.user, report.hospital_id)
+            )
+        except Exception as exc:
+            raise ValidationError({"detail": str(exc)})
+        return Response(self.get_serializer(report).data)
+
+    @action(detail=True, methods=["post"], url_path="issue-access-token")
+    def issue_access_token(self, request, pk=None):
+        report = self.get_object()
+        self._require_verifier_role(report.hospital_id)
+        try:
+            token, raw_token = issue_report_access_token(
+                report,
+                created_by_hospital_user_id=get_hospital_user_id(request.user, report.hospital_id),
+            )
+        except Exception as exc:
+            raise ValidationError({"detail": str(exc)})
+        return Response({
+            "access_token": raw_token,
+            "expires_at": token.expires_at,
+            "access_path": f"/api/diagnostic/report-access/{raw_token}/",
+        }, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["post"], url_path="revoke-access-tokens")
+    def revoke_access_tokens(self, request, pk=None):
+        report = self.get_object()
+        self._require_verifier_role(report.hospital_id)
+        revoked_count = ReportAccessToken.objects.filter(
+            report=report,
+            hospital_id=report.hospital_id,
+            revoked_at__isnull=True,
+        ).update(revoked_at=timezone.now())
+        return Response({"revoked_tokens": revoked_count})
+
+    @action(detail=True, methods=["post"], url_path="record-delivery")
+    def record_delivery(self, request, pk=None):
+        report = self.get_object()
+        self._ensure_hospital_access(report.hospital_id)
+        method = request.data.get("method")
+        delivered_to = request.data.get("delivered_to", "")
+        notes = request.data.get("notes", "")
+        try:
+            delivery = record_report_delivery(
+                report=report,
+                method=method,
+                delivered_by_hospital_user_id=get_hospital_user_id(request.user, report.hospital_id),
+                delivered_to=delivered_to,
+                notes=notes,
+            )
+        except Exception as exc:
+            raise ValidationError({"detail": str(exc)})
+        return Response(
+            ReportDeliverySerializer(delivery).data,
+            status=status.HTTP_201_CREATED,
+        )
 
 
+class PublicReportAccessView(APIView):
+    """
+    Patient-facing bearer-token endpoint. The token is high entropy, stored hashed,
+    expires, and can be revoked by hospital staff.
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request, token):
+        try:
+            report = resolve_report_access_token(token)
+        except Exception as exc:
+            raise ValidationError({"detail": str(exc)})
+
+        order_items = TestOrderItem.objects.filter(
+            hospital_id=report.hospital_id,
+            test_order_id=report.test_order_id,
+        ).exclude(status=TestOrderItem.Status.CANCELLED).select_related("diagnostic_test")
+
+        results = TestResult.objects.filter(
+            hospital_id=report.hospital_id,
+            test_order_item__test_order_id=report.test_order_id,
+        ).values(
+            "test_order_item_id",
+            "parameter_name",
+            "result_value",
+            "unit",
+            "reference_range",
+            "flag",
+        )
+
+        return Response({
+            "report_number": report.report_number,
+            "summary": report.summary,
+            "file_url": report.file_url,
+            "verified_at": report.verified_at,
+            "released_at": report.released_at,
+            "tests": [
+                {
+                    "test_order_item_id": str(item.id),
+                    "test_code": item.diagnostic_test.test_code,
+                    "test_name": item.diagnostic_test.name,
+                    "status": item.status,
+                    "sample_collected_at": item.sample_collected_at,
+                }
+                for item in order_items
+            ],
+            "results": list(results),
+        })
