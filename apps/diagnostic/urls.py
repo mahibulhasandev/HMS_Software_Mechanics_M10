@@ -4,6 +4,7 @@ from rest_framework.routers import DefaultRouter
 from .views import (
     DiagnosticReportViewSet,
     DiagnosticTestViewSet,
+    PublicReportAccessView,
     TestCategoryViewSet,
     TestOrderItemViewSet,
     TestOrderViewSet,
@@ -19,5 +20,6 @@ router.register(r"test-results", TestResultViewSet, basename="test-result")
 router.register(r"diagnostic-reports", DiagnosticReportViewSet, basename="diagnostic-report")
 
 urlpatterns = [
+    path("report-access/<str:token>/", PublicReportAccessView.as_view(), name="diagnostic-report-access"),
     path("", include(router.urls)),
 ]
