@@ -46,6 +46,7 @@ INSTALLED_APPS = [
     'apps.doctors',
     'apps.pharmacy',
     'apps.diagnostic.apps.DiagnosticConfig',
+    'apps.management.apps.ManagementConfig',
 
     'rest_framework',
     'django_filters',
