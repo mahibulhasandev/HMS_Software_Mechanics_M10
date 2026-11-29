@@ -192,6 +192,36 @@ class TestOrderViewSet(BaseDiagnosticViewSet):
             created_by_hospital_user_id=get_hospital_user_id(self.request.user, hospital_id)
         )
 
+    @action(detail=False, methods=["get"], url_path="patient-history")
+    def patient_history(self, request):
+        patient_id = request.query_params.get("patient") or request.query_params.get("patient_id")
+        if not patient_id:
+            raise ValidationError({"patient": "Patient ID is required."})
+
+        orders_qs = self.get_queryset().filter(patient_id=patient_id).order_by("-created_at")
+        order_ids = list(orders_qs.values_list("id", flat=True))
+
+        results_qs = (
+            TestResult.objects.filter(test_order_item__test_order_id__in=order_ids)
+            .select_related("test_order_item", "test_order_item__diagnostic_test")
+            .order_by("-id")
+        )
+        if not request.user.is_superuser:
+            allowed_hospitals = set(orders_qs.values_list("hospital_id", flat=True))
+            results_qs = results_qs.filter(hospital_id__in=allowed_hospitals)
+
+        reports_qs = DiagnosticReport.objects.filter(test_order_id__in=order_ids).order_by("-created_at")
+        if not request.user.is_superuser:
+            allowed_hospitals = set(orders_qs.values_list("hospital_id", flat=True))
+            reports_qs = reports_qs.filter(hospital_id__in=allowed_hospitals)
+
+        return Response({
+            "patient_id": str(patient_id),
+            "orders": TestOrderSerializer(orders_qs, many=True, context={"request": request}).data,
+            "results": TestResultSerializer(results_qs, many=True, context={"request": request}).data,
+            "reports": DiagnosticReportSerializer(reports_qs, many=True, context={"request": request}).data,
+        })
+
 
 class TestOrderItemViewSet(BaseDiagnosticViewSet):
     queryset = TestOrderItem.objects.select_related(

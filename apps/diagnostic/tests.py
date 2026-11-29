@@ -2199,3 +2199,21 @@ class DiagnosticAdminSecurityTests(TestCase):
             detail_resp.status_code,
             (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND),
         )
+
+    def test_patient_history_endpoint_requires_patient_and_isolates_hospitals(self):
+        from rest_framework import status
+        from rest_framework.test import APIClient
+
+        client = APIClient()
+        client.force_authenticate(user=self.tech_user)
+
+        missing_resp = client.get("/api/diagnostic/test-orders/patient-history/")
+        self.assertEqual(missing_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        other_hosp_resp = client.get(
+            f"/api/diagnostic/test-orders/patient-history/?patient={uuid.uuid4()}&hospital_id={self.hospital_two.id}"
+        )
+        self.assertIn(
+            other_hosp_resp.status_code,
+            (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND),
+        )
