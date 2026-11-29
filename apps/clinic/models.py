@@ -331,6 +331,20 @@ class Prescription(models.Model):
             if self.consultation.hospital_id != self.hospital_id:
                 raise ValidationError("Consultation and hospital must match.")
 
+    @property
+    def is_completed(self):
+        return self.consultation.is_completed if self.consultation_id else False
+
+    @property
+    def doctor(self):
+        return self.consultation.doctor if self.consultation_id else None
+
+    @property
+    def patient(self):
+        if self.consultation_id and self.consultation.patient_visit:
+            return self.consultation.patient_visit.patient
+        return None
+
     def __str__(self):
         return f"Prescription - {self.consultation}"
 
@@ -379,6 +393,10 @@ class PrescriptionItem(models.Model):
         if self.prescription_id and self.hospital_id:
             if self.prescription.hospital_id != self.hospital_id:
                 raise ValidationError("Prescription and hospital must match.")
+
+    @property
+    def is_completed(self):
+        return self.prescription.is_completed if self.prescription_id else False
 
     def __str__(self):
         return f"{self.dosage} - {self.frequency}"

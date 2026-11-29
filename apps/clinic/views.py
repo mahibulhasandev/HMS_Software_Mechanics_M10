@@ -8,15 +8,25 @@ from rest_framework.response import Response
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError, PermissionDenied, NotFound
 
-from apps.clinic.models import DoctorSchedule, Appointment, Consultation, Diagnosis
+from apps.clinic.models import (
+    DoctorSchedule,
+    Appointment,
+    Consultation,
+    Diagnosis,
+    Prescription,
+    PrescriptionItem,
+)
 from apps.clinic.serializers import (
     DoctorScheduleSerializer,
     AppointmentSerializer,
     ConsultationSerializer,
     DiagnosisSerializer,
+    PrescriptionSerializer,
+    PrescriptionItemSerializer,
 )
 from apps.clinic.permissions import (
     IsClinicStaff,
+    IsClinicalOrPharmacyStaff,
     IsDoctor,
     IsHospitalAdmin,
     IsReceptionist,
@@ -505,7 +515,11 @@ class ConsultationViewSet(viewsets.ModelViewSet):
             "patient_visit",
             "patient_visit__patient",
             "appointment",
-        ).prefetch_related("diagnoses").all()
+        ).prefetch_related(
+            "diagnoses",
+            "prescriptions",
+            "prescriptions__items",
+        ).all()
 
         hospital_id = get_hospital_id_from_request(self.request, self)
         if not hospital_id and not user.is_superuser:
@@ -758,5 +772,267 @@ class DiagnosisViewSet(viewsets.ModelViewSet):
 
             if not hasattr(consultation.doctor, "employee") or consultation.doctor.employee_id != employee.id:
                 raise PermissionDenied("Doctors can only delete diagnoses from their own consultations.")
+
+        instance.delete()
+
+
+class PrescriptionViewSet(viewsets.ModelViewSet):
+    """
+    Prescription Management API:
+    - Lists, retrieves, creates, updates, and deletes prescriptions.
+    - Tenant-scoped to the active hospital.
+    - Doctors can only create/manage prescriptions for their own consultations.
+    - Receptionists are strictly forbidden.
+    - Nurses, Admins, and Pharmacists have read-only access within their hospital.
+    - Completed consultations cannot have prescriptions added, modified, or deleted.
+    """
+    serializer_class = PrescriptionSerializer
+    authentication_classes = [SessionAuthentication]
+    permission_classes = [IsAuthenticated, IsClinicalOrPharmacyStaff]
+
+    def get_queryset(self):
+        user = self.request.user
+        qs = Prescription.objects.select_related(
+            "hospital",
+            "consultation",
+            "consultation__doctor",
+            "consultation__patient_visit",
+            "consultation__patient_visit__patient",
+        ).prefetch_related("items").all()
+
+        hospital_id = get_hospital_id_from_request(self.request, self)
+        if not hospital_id and not user.is_superuser:
+            return qs.none()
+
+        if user.is_superuser:
+            if hospital_id:
+                qs = qs.filter(hospital_id=hospital_id)
+        else:
+            employee = get_active_employee_for_hospital(user, hospital_id)
+            if not employee:
+                return qs.none()
+
+            # Receptionists strictly forbidden from prescriptions
+            if employee.role == "receptionist":
+                raise PermissionDenied("Reception staff cannot access prescriptions.")
+
+            qs = qs.filter(hospital_id=hospital_id)
+
+            # Doctors see only prescriptions for their own consultations
+            if employee.role == "doctor":
+                try:
+                    doctor_profile = Doctor.objects.get(employee=employee, hospital_id=hospital_id)
+                    qs = qs.filter(consultation__doctor=doctor_profile)
+                except Doctor.DoesNotExist:
+                    return qs.none()
+
+        # Query param filters
+        consultation_id = self.request.query_params.get("consultation") or self.request.query_params.get("consultation_id")
+        if consultation_id:
+            qs = qs.filter(consultation_id=consultation_id)
+
+        patient_id = self.request.query_params.get("patient") or self.request.query_params.get("patient_id")
+        if patient_id:
+            qs = qs.filter(consultation__patient_visit__patient_id=patient_id)
+
+        return qs
+
+    def perform_create(self, serializer):
+        user = self.request.user
+        target_hospital = serializer.validated_data.get("hospital")
+        consultation = serializer.validated_data.get("consultation")
+
+        if not target_hospital:
+            raise ValidationError({"hospital": "Hospital is required."})
+        if not consultation:
+            raise ValidationError({"consultation": "Consultation is required."})
+
+        # Completed consultation check
+        if consultation.is_completed:
+            raise ValidationError({"consultation": "Cannot create prescriptions on a completed consultation."})
+
+        if not user.is_superuser:
+            employee = get_active_employee_for_hospital(user, target_hospital.id)
+            if not employee:
+                raise PermissionDenied("You are not an authorized staff member for this hospital.")
+
+            if employee.role != "doctor":
+                raise PermissionDenied("Only doctors can create prescriptions.")
+
+            # Doctor can only create prescriptions for their own consultations
+            if not hasattr(consultation.doctor, "employee") or consultation.doctor.employee_id != employee.id:
+                raise PermissionDenied("Doctors can only prescribe for their own consultations.")
+
+        serializer.save()
+
+    def perform_update(self, serializer):
+        user = self.request.user
+        instance = serializer.instance
+        consultation = instance.consultation
+
+        # Completed consultation check
+        if consultation.is_completed:
+            raise ValidationError({"non_field_errors": ["Cannot modify prescriptions on a completed consultation."]})
+
+        if not user.is_superuser:
+            employee = get_active_employee_for_hospital(user, instance.hospital_id)
+            if not employee:
+                raise PermissionDenied("You are not authorized for this hospital.")
+
+            if employee.role != "doctor":
+                raise PermissionDenied("Only doctors can modify prescriptions.")
+
+            if not hasattr(consultation.doctor, "employee") or consultation.doctor.employee_id != employee.id:
+                raise PermissionDenied("Doctors can only modify their own prescriptions.")
+
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        user = self.request.user
+        consultation = instance.consultation
+
+        # Completed consultation check
+        if consultation.is_completed:
+            raise PermissionDenied("Cannot delete prescriptions from a completed consultation.")
+
+        if not user.is_superuser:
+            employee = get_active_employee_for_hospital(user, instance.hospital_id)
+            if not employee:
+                raise PermissionDenied("You are not authorized for this hospital.")
+
+            if employee.role != "doctor":
+                raise PermissionDenied("Only doctors can delete prescriptions.")
+
+            if not hasattr(consultation.doctor, "employee") or consultation.doctor.employee_id != employee.id:
+                raise PermissionDenied("Doctors can only delete their own prescriptions.")
+
+        instance.delete()
+
+
+class PrescriptionItemViewSet(viewsets.ModelViewSet):
+    """
+    Prescription Item Management API:
+    - Lists, retrieves, creates, updates, and deletes individual prescription line items.
+    - Scoped to the active hospital.
+    - Only prescribing doctors can add, modify, or remove items.
+    - Completed consultation locks all items against modification or deletion.
+    - Receptionists forbidden.
+    - Nurses, Admins, and Pharmacists have read access.
+    """
+    serializer_class = PrescriptionItemSerializer
+    authentication_classes = [SessionAuthentication]
+    permission_classes = [IsAuthenticated, IsClinicalOrPharmacyStaff]
+
+    def get_queryset(self):
+        user = self.request.user
+        qs = PrescriptionItem.objects.select_related(
+            "hospital",
+            "prescription",
+            "prescription__consultation",
+            "prescription__consultation__doctor",
+        ).all()
+
+        hospital_id = get_hospital_id_from_request(self.request, self)
+        if not hospital_id and not user.is_superuser:
+            return qs.none()
+
+        if user.is_superuser:
+            if hospital_id:
+                qs = qs.filter(hospital_id=hospital_id)
+        else:
+            employee = get_active_employee_for_hospital(user, hospital_id)
+            if not employee:
+                return qs.none()
+
+            if employee.role == "receptionist":
+                raise PermissionDenied("Reception staff cannot access prescription items.")
+
+            qs = qs.filter(hospital_id=hospital_id)
+
+            if employee.role == "doctor":
+                try:
+                    doctor_profile = Doctor.objects.get(employee=employee, hospital_id=hospital_id)
+                    qs = qs.filter(prescription__consultation__doctor=doctor_profile)
+                except Doctor.DoesNotExist:
+                    return qs.none()
+
+        # Query param filters
+        prescription_id = self.request.query_params.get("prescription") or self.request.query_params.get("prescription_id")
+        if prescription_id:
+            qs = qs.filter(prescription_id=prescription_id)
+
+        return qs
+
+    def perform_create(self, serializer):
+        user = self.request.user
+        target_hospital = serializer.validated_data.get("hospital")
+        prescription = serializer.validated_data.get("prescription")
+
+        if not target_hospital:
+            raise ValidationError({"hospital": "Hospital is required."})
+        if not prescription:
+            raise ValidationError({"prescription": "Prescription is required."})
+
+        # Completed consultation check
+        if prescription.is_completed:
+            raise ValidationError({"prescription": "Cannot add items to a prescription on a completed consultation."})
+
+        if not user.is_superuser:
+            employee = get_active_employee_for_hospital(user, target_hospital.id)
+            if not employee:
+                raise PermissionDenied("You are not an authorized staff member for this hospital.")
+
+            if employee.role != "doctor":
+                raise PermissionDenied("Only doctors can add prescription items.")
+
+            # Doctor can only add items to their own prescriptions
+            consultation = prescription.consultation
+            if not hasattr(consultation.doctor, "employee") or consultation.doctor.employee_id != employee.id:
+                raise PermissionDenied("Doctors can only add items to their own prescriptions.")
+
+        serializer.save()
+
+    def perform_update(self, serializer):
+        user = self.request.user
+        instance = serializer.instance
+        prescription = instance.prescription
+
+        # Completed consultation check
+        if prescription.is_completed:
+            raise ValidationError({"non_field_errors": ["Cannot modify prescription items on a completed consultation."]})
+
+        if not user.is_superuser:
+            employee = get_active_employee_for_hospital(user, instance.hospital_id)
+            if not employee:
+                raise PermissionDenied("You are not authorized for this hospital.")
+
+            if employee.role != "doctor":
+                raise PermissionDenied("Only doctors can modify prescription items.")
+
+            consultation = prescription.consultation
+            if not hasattr(consultation.doctor, "employee") or consultation.doctor.employee_id != employee.id:
+                raise PermissionDenied("Doctors can only modify items on their own prescriptions.")
+
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        user = self.request.user
+        prescription = instance.prescription
+
+        # Completed consultation check
+        if prescription.is_completed:
+            raise PermissionDenied("Cannot delete prescription items from a completed consultation.")
+
+        if not user.is_superuser:
+            employee = get_active_employee_for_hospital(user, instance.hospital_id)
+            if not employee:
+                raise PermissionDenied("You are not authorized for this hospital.")
+
+            if employee.role != "doctor":
+                raise PermissionDenied("Only doctors can delete prescription items.")
+
+            consultation = prescription.consultation
+            if not hasattr(consultation.doctor, "employee") or consultation.doctor.employee_id != employee.id:
+                raise PermissionDenied("Doctors can only delete items from their own prescriptions.")
 
         instance.delete()
