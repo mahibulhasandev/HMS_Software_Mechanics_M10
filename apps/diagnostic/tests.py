@@ -415,6 +415,14 @@ class DiagnosticHospitalIsolationAndRBACTests(BaseDiagnosticTestCase):
             **headers,
         )
         self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST)
+        created_order_id = ok_resp.data.get("id")
+        patch_resp = self.client.patch(
+            f"/api/diagnostic/test-orders/{created_order_id}/",
+            data={"patient_visit": str(visit_2.id)},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(patch_resp.status_code, status.HTTP_400_BAD_REQUEST)
 
 
     def test_queryset_only_returns_own_hospital_orders(self):
