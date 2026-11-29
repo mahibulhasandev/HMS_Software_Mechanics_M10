@@ -561,6 +561,29 @@ class DiagnosticLabResultAndReportWorkflowTests(BaseDiagnosticTestCase):
 
         after_revoke_resp = self.client.get(f"/api/diagnostic/report-access/{raw_token}/")
         self.assertEqual(after_revoke_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_expired_report_access_token_is_rejected(self):
+        import secrets
+        from apps.diagnostic.models import ReportAccessToken
+
+        report, _ = DiagnosticReport.objects.get_or_create(
+            hospital_id=self.hospital_a.id,
+            test_order=self.order_a,
+        )
+        report.status = DiagnosticReport.Status.VERIFIED
+        report.released_at = timezone.now()
+        report.save(update_fields=["status", "released_at"])
+
+        raw_token = secrets.token_urlsafe(32)
+        ReportAccessToken.objects.create(
+            hospital_id=self.hospital_a.id,
+            report=report,
+            token_hash=ReportAccessToken.hash_token(raw_token),
+            expires_at=timezone.now() - timezone.timedelta(minutes=5),
+        )
+
+        resp = self.client.get(f"/api/diagnostic/report-access/{raw_token}/")
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
     def test_lab_tech_cannot_revoke_report_access_tokens(self):
         report, _ = DiagnosticReport.objects.get_or_create(
             hospital_id=self.hospital_a.id,
