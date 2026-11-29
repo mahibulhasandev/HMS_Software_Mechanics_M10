@@ -904,6 +904,30 @@ class DiagnosticLabResultAndReportWorkflowTests(BaseDiagnosticTestCase):
             token_resp.status_code,
             [status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND],
         )
+    def test_collect_sample_blocks_cancelled_order_and_preserves_existing_timestamp(self):
+        from rest_framework import status
+        from rest_framework.test import APIClient
+
+        client = APIClient()
+        client.force_authenticate(user=self.lab_tech_a)
+
+        collect_url = f"/api/diagnostic/test-order-items/{self.order_item_a.id}/collect-sample/"
+        first_resp = client.post(collect_url)
+        self.assertEqual(first_resp.status_code, status.HTTP_200_OK)
+        self.order_item_a.refresh_from_db()
+        original_ts = self.order_item_a.sample_collected_at
+        self.assertIsNotNone(original_ts)
+
+        second_resp = client.post(collect_url)
+        self.assertEqual(second_resp.status_code, status.HTTP_200_OK)
+        self.order_item_a.refresh_from_db()
+        self.assertEqual(self.order_item_a.sample_collected_at, original_ts)
+
+        self.order_a.status = TestOrder.Status.CANCELLED
+        self.order_a.save(update_fields=["status"])
+        cancelled_order_resp = client.post(collect_url)
+        self.assertEqual(cancelled_order_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
 class DiagnosticAdminScopingTests(TestCase):
     def setUp(self):
         from django.contrib.admin.sites import AdminSite
@@ -1909,6 +1933,8 @@ class DiagnosticReportAPIPermissionTests(TestCase):
         resp_acc_collect = self.client.post(collect_url, **headers)
         self.assertEqual(resp_acc_collect.status_code, 403)
 
+        self.active_item.status = TestOrderItem.Status.ORDERED
+        self.active_item.save(update_fields=["status"])
         self.client.force_authenticate(user=lab_tech_user)
         resp_lab_collect = self.client.post(collect_url, **headers)
         self.assertEqual(resp_lab_collect.status_code, 200)
@@ -2217,3 +2243,4 @@ class DiagnosticAdminSecurityTests(TestCase):
             other_hosp_resp.status_code,
             (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND),
         )
+

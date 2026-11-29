@@ -235,7 +235,12 @@ class TestOrderItemViewSet(BaseDiagnosticViewSet):
     def collect_sample(self, request, pk=None):
         item = self.get_object()
         self._ensure_hospital_access(item.hospital_id)
+        if item.test_order.status == TestOrder.Status.CANCELLED:
+            raise ValidationError({
+                "test_order": "Cannot collect sample for an item belonging to a cancelled order."
+            })
         if item.status in {
+            TestOrderItem.Status.PROCESSING,
             TestOrderItem.Status.CANCELLED,
             TestOrderItem.Status.COMPLETED,
         }:
@@ -243,7 +248,8 @@ class TestOrderItemViewSet(BaseDiagnosticViewSet):
                 "status": f"Cannot collect sample for an item with status '{item.status}'."
             })
         item.status = TestOrderItem.Status.SAMPLE_COLLECTED
-        item.sample_collected_at = timezone.now()
+        if item.sample_collected_at is None:
+            item.sample_collected_at = timezone.now()
         item.processed_by_hospital_user_id = get_hospital_user_id(request.user, item.hospital_id)
         item.full_clean()
         item.save(update_fields=[
@@ -283,6 +289,13 @@ class TestResultViewSet(BaseDiagnosticViewSet):
             order_item.save(update_fields=["status"])
         if order_item:
             sync_test_order_status(order_item.test_order_id, order_item.hospital_id)
+
+    def perform_destroy(self, instance):
+        order_item = instance.test_order_item
+        hospital_id = instance.hospital_id
+        super().perform_destroy(instance)
+        if order_item:
+            sync_test_order_status(order_item.test_order_id, hospital_id)
 
 
 class DiagnosticReportViewSet(BaseDiagnosticViewSet):
