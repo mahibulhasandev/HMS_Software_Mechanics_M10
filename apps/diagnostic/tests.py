@@ -1649,6 +1649,75 @@ class DiagnosticReportAPIPermissionTests(TestCase):
         self.assertEqual(revoked_public_resp.status_code, 400)
 
 
+    def test_duplicate_attach_to_same_invoice_is_idempotent(self):
+        from decimal import Decimal
+        from django.apps import apps
+        from apps.accounting.models import Invoice, InvoiceItem, InvoiceItemStatus, InvoiceStatus
+        from apps.diagnostic.services import attach_test_order_to_invoice
+
+        Patient = apps.get_model("patients", "Patient")
+        patient = Patient.objects.create(
+            hospital=self.hospital,
+            first_name="Test",
+            last_name="Patient",
+            phone=f"017{uuid.uuid4().int % 10**8:08d}",
+        )
+
+        category, _ = TestCategory.objects.get_or_create(
+            hospital_id=self.hospital.id,
+            name=f"Billing-{uuid.uuid4().hex[:6]}",
+        )
+        diag_test = DiagnosticTest.objects.create(
+            hospital_id=self.hospital.id,
+            category=category,
+            test_code=f"B-{uuid.uuid4().hex[:6].upper()}",
+            name="Lipid Panel",
+            price="500.00",
+            sample_type="Blood",
+            turnaround_hours=8,
+        )
+        order = TestOrder.objects.create(
+            hospital_id=self.hospital.id,
+            patient=patient,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        item = TestOrderItem.objects.create(
+            hospital_id=self.hospital.id,
+            test_order=order,
+            diagnostic_test=diag_test,
+            price_at_order=Decimal("500.00"),
+        )
+        from django.utils import timezone
+        invoice = Invoice.objects.create(
+            hospital_id=self.hospital.id,
+            patient_id=patient.id,
+            created_by_hospital_user_id=uuid.uuid4(),
+            issued_at=timezone.now(),
+            invoice_number=f"INV-{uuid.uuid4().hex[:8].upper()}",
+            status=InvoiceStatus.DRAFT,
+            subtotal=Decimal("0.00"),
+            discount=Decimal("0.00"),
+            total=Decimal("0.00"),
+            amount_paid=Decimal("0.00"),
+        )
+        dept_id = uuid.uuid4()
+
+        inv_1, created_1 = attach_test_order_to_invoice(order, invoice.id, dept_id)
+        self.assertEqual(len(created_1), 1)
+        self.assertEqual(inv_1.subtotal, Decimal("500.00"))
+        self.assertEqual(inv_1.total, Decimal("500.00"))
+
+        inv_2, created_2 = attach_test_order_to_invoice(order, invoice.id, dept_id)
+        self.assertEqual(len(created_2), 0)
+        self.assertEqual(inv_2.subtotal, Decimal("500.00"))
+        self.assertEqual(inv_2.total, Decimal("500.00"))
+        active_count = InvoiceItem.objects.filter(
+            hospital_id=self.hospital.id,
+            test_order_item_id=item.id,
+            status=InvoiceItemStatus.ACTIVE,
+        ).count()
+        self.assertEqual(active_count, 1)
+
 class DiagnosticAdminSecurityTests(TestCase):
     def setUp(self):
         self.site = AdminSite()
