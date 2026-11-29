@@ -1422,6 +1422,115 @@ class DiagnosticAdminScopingTests(TestCase):
         self.assertEqual(completed_item.status, TestOrderItem.Status.COMPLETED)
         self.assertEqual(cancelled_item.status, TestOrderItem.Status.CANCELLED)
 
+    def test_sync_test_order_status_keeps_active_status_when_mixed_active_and_cancelled_items(self):
+        import uuid
+        from decimal import Decimal
+        from django.apps import apps as django_apps
+        from apps.diagnostic.models import DiagnosticTest, TestCategory, TestOrder, TestOrderItem
+        from apps.diagnostic.services import sync_test_order_status
+
+        Hospital = django_apps.get_model("hospitals", "Hospital")
+        Patient = django_apps.get_model("patients", "Patient")
+
+        h_kwargs_1 = {"name": f"Mixed Active Hosp {uuid.uuid4().hex[:6]}"}
+        h_kwargs_2 = {"name": f"Mixed Active Other {uuid.uuid4().hex[:6]}"}
+        for field in Hospital._meta.fields:
+            if field.primary_key or field.auto_created or field.has_default() or field.null or field.name == "name":
+                continue
+            if field.get_internal_type() in ("CharField", "TextField"):
+                h_kwargs_1[field.name] = f"MA-{uuid.uuid4().hex[:6]}"
+                h_kwargs_2[field.name] = f"MOA-{uuid.uuid4().hex[:6]}"
+
+        hospital = Hospital.objects.create(**h_kwargs_1)
+        other_hospital = Hospital.objects.create(**h_kwargs_2)
+        hospital_id = hospital.id
+        other_hospital_id = other_hospital.id
+
+        patient = Patient.objects.create(
+            hospital=hospital,
+            patient_number=f"PMA-{uuid.uuid4().hex[:6].upper()}",
+            first_name="MixedActivePatient",
+            gender=Patient.Gender.FEMALE,
+            phone=f"+88017{uuid.uuid4().int % 10**8:08d}",
+        )
+
+        category = TestCategory.objects.create(
+            hospital_id=hospital_id,
+            name="Pathology Mixed Active",
+        )
+        t_completed = DiagnosticTest.objects.create(
+            hospital_id=hospital_id,
+            category=category,
+            name="Urine R/E",
+            test_code=f"URE-{uuid.uuid4().hex[:6].upper()}",
+            price=Decimal("300.00"),
+            turnaround_hours=12,
+        )
+        t_pending = DiagnosticTest.objects.create(
+            hospital_id=hospital_id,
+            category=category,
+            name="HbA1c",
+            test_code=f"HBA-{uuid.uuid4().hex[:6].upper()}",
+            price=Decimal("900.00"),
+            turnaround_hours=24,
+        )
+        t_cancelled = DiagnosticTest.objects.create(
+            hospital_id=hospital_id,
+            category=category,
+            name="Serum Creatinine",
+            test_code=f"SCR-{uuid.uuid4().hex[:6].upper()}",
+            price=Decimal("350.00"),
+            turnaround_hours=12,
+        )
+
+        order = TestOrder.objects.create(
+            hospital_id=hospital_id,
+            patient=patient,
+            status=TestOrder.Status.COMPLETED,
+        )
+        item_completed = TestOrderItem.objects.create(
+            hospital_id=hospital_id,
+            test_order=order,
+            diagnostic_test=t_completed,
+            price_at_order=Decimal("300.00"),
+            status=TestOrderItem.Status.COMPLETED,
+        )
+        item_pending = TestOrderItem.objects.create(
+            hospital_id=hospital_id,
+            test_order=order,
+            diagnostic_test=t_pending,
+            price_at_order=Decimal("900.00"),
+            status=TestOrderItem.Status.PROCESSING,
+        )
+        item_cancelled = TestOrderItem.objects.create(
+            hospital_id=hospital_id,
+            test_order=order,
+            diagnostic_test=t_cancelled,
+            price_at_order=Decimal("350.00"),
+            status=TestOrderItem.Status.CANCELLED,
+        )
+
+        # অন্য hospital_id দিলে অর্ডারের স্ট্যাটাস বদলাবে না
+        self.assertIsNone(sync_test_order_status(order.id, other_hospital_id))
+        order.refresh_from_db()
+        self.assertEqual(order.status, TestOrder.Status.COMPLETED)
+
+        # সঠিক hospital_id দিলে সব সক্রিয় আইটেম COMPLETED না থাকায় অর্ডার COMPLETED থাকবে না (PROCESSING বা PENDING হবে)
+        synced_order = sync_test_order_status(order.id, hospital_id)
+        order.refresh_from_db()
+        item_completed.refresh_from_db()
+        item_pending.refresh_from_db()
+        item_cancelled.refresh_from_db()
+
+        self.assertIsNotNone(synced_order)
+        self.assertIn(
+            order.status,
+            {TestOrder.Status.PROCESSING, TestOrder.Status.PENDING},
+        )
+        self.assertEqual(item_completed.status, TestOrderItem.Status.COMPLETED)
+        self.assertEqual(item_pending.status, TestOrderItem.Status.PROCESSING)
+        self.assertEqual(item_cancelled.status, TestOrderItem.Status.CANCELLED)
+
     def test_cancelled_item_stays_cancelled_and_cross_hospital_is_isolated(self):
         import uuid
         from decimal import Decimal
