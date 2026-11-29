@@ -993,6 +993,42 @@ class DiagnosticAdminScopingTests(TestCase):
         self.assertEqual(active_item.status, TestOrderItem.Status.COMPLETED)
         self.assertEqual(cancelled_item.status, TestOrderItem.Status.CANCELLED)
         self.assertEqual(order.status, TestOrder.Status.COMPLETED)
+        from apps.diagnostic.models import ReportAccessToken
+
+        token = ReportAccessToken.objects.create(
+            hospital_id=hospital_id,
+            report=released_report,
+            token_hash=ReportAccessToken.hash_token(f"raw-{uuid.uuid4().hex}"),
+            expires_at=timezone.now() + timezone.timedelta(days=3),
+        )
+
+        invoice.amount_paid = Decimal("300.00")
+        invoice.status = InvoiceStatus.ISSUED
+        invoice.save(update_fields=["amount_paid", "status"])
+
+        revoked_report = sync_report_release_for_order(order.id, hospital_id)
+        token.refresh_from_db()
+
+        self.assertIsNone(revoked_report.released_at)
+        self.assertIsNotNone(token.revoked_at)
+        from apps.diagnostic.models import ReportAccessToken
+
+        token = ReportAccessToken.objects.create(
+            hospital_id=hospital_id,
+            report=released_report,
+            token_hash=ReportAccessToken.hash_token(f"raw-{uuid.uuid4().hex}"),
+            expires_at=timezone.now() + timezone.timedelta(days=3),
+        )
+
+        invoice.amount_paid = Decimal("300.00")
+        invoice.status = InvoiceStatus.ISSUED
+        invoice.save(update_fields=["amount_paid", "status"])
+
+        revoked_report = sync_report_release_for_order(order.id, hospital_id)
+        token.refresh_from_db()
+
+        self.assertIsNone(revoked_report.released_at)
+        self.assertIsNotNone(token.revoked_at)
 
     def test_order_and_item_status_sync_across_result_and_report_release(self):
         ...
