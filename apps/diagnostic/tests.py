@@ -1334,6 +1334,94 @@ class DiagnosticAdminScopingTests(TestCase):
         self.assertEqual(item_one.status, TestOrderItem.Status.CANCELLED)
         self.assertEqual(item_two.status, TestOrderItem.Status.CANCELLED)
 
+    def test_sync_test_order_status_marks_order_completed_when_active_items_completed_and_one_cancelled(self):
+        import uuid
+        from decimal import Decimal
+        from django.apps import apps as django_apps
+        from apps.diagnostic.models import DiagnosticTest, TestCategory, TestOrder, TestOrderItem
+        from apps.diagnostic.services import sync_test_order_status
+
+        Hospital = django_apps.get_model("hospitals", "Hospital")
+        Patient = django_apps.get_model("patients", "Patient")
+
+        h_kwargs_1 = {"name": f"Mixed Sync Hosp {uuid.uuid4().hex[:6]}"}
+        h_kwargs_2 = {"name": f"Mixed Other Hosp {uuid.uuid4().hex[:6]}"}
+        for field in Hospital._meta.fields:
+            if field.primary_key or field.auto_created or field.has_default() or field.null or field.name == "name":
+                continue
+            if field.get_internal_type() in ("CharField", "TextField"):
+                h_kwargs_1[field.name] = f"MS-{uuid.uuid4().hex[:6]}"
+                h_kwargs_2[field.name] = f"MO-{uuid.uuid4().hex[:6]}"
+
+        hospital = Hospital.objects.create(**h_kwargs_1)
+        other_hospital = Hospital.objects.create(**h_kwargs_2)
+        hospital_id = hospital.id
+        other_hospital_id = other_hospital.id
+
+        patient = Patient.objects.create(
+            hospital=hospital,
+            patient_number=f"PM-{uuid.uuid4().hex[:6].upper()}",
+            first_name="MixedPatient",
+            gender=Patient.Gender.MALE,
+            phone=f"+88017{uuid.uuid4().int % 10**8:08d}",
+        )
+
+        category = TestCategory.objects.create(
+            hospital_id=hospital_id,
+            name="Biochemistry Mixed Sync",
+        )
+        completed_test = DiagnosticTest.objects.create(
+            hospital_id=hospital_id,
+            category=category,
+            name="Blood Glucose Mixed",
+            test_code=f"BGM-{uuid.uuid4().hex[:6].upper()}",
+            price=Decimal("400.00"),
+            turnaround_hours=24,
+        )
+        cancelled_test = DiagnosticTest.objects.create(
+            hospital_id=hospital_id,
+            category=category,
+            name="Lipid Panel Mixed",
+            test_code=f"LPM-{uuid.uuid4().hex[:6].upper()}",
+            price=Decimal("750.00"),
+            turnaround_hours=24,
+        )
+        order = TestOrder.objects.create(
+            hospital_id=hospital_id,
+            patient=patient,
+            status=TestOrder.Status.PROCESSING,
+        )
+        completed_item = TestOrderItem.objects.create(
+            hospital_id=hospital_id,
+            test_order=order,
+            diagnostic_test=completed_test,
+            price_at_order=Decimal("400.00"),
+            status=TestOrderItem.Status.COMPLETED,
+        )
+        cancelled_item = TestOrderItem.objects.create(
+            hospital_id=hospital_id,
+            test_order=order,
+            diagnostic_test=cancelled_test,
+            price_at_order=Decimal("750.00"),
+            status=TestOrderItem.Status.CANCELLED,
+        )
+
+        # অন্য hospital_id দিলে অর্ডারের স্ট্যাটাস বদলাবে না
+        self.assertIsNone(sync_test_order_status(order.id, other_hospital_id))
+        order.refresh_from_db()
+        self.assertEqual(order.status, TestOrder.Status.PROCESSING)
+
+        # সঠিক hospital_id দিলে সব সক্রিয় আইটেম COMPLETED থাকায় অর্ডার COMPLETED হবে এবং CANCELLED আইটেম CANCELLED-ই থাকবে
+        synced_order = sync_test_order_status(order.id, hospital_id)
+        order.refresh_from_db()
+        completed_item.refresh_from_db()
+        cancelled_item.refresh_from_db()
+
+        self.assertIsNotNone(synced_order)
+        self.assertEqual(order.status, TestOrder.Status.COMPLETED)
+        self.assertEqual(completed_item.status, TestOrderItem.Status.COMPLETED)
+        self.assertEqual(cancelled_item.status, TestOrderItem.Status.CANCELLED)
+
     def test_cancelled_item_stays_cancelled_and_cross_hospital_is_isolated(self):
         import uuid
         from decimal import Decimal
