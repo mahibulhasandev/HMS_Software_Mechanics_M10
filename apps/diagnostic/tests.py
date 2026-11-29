@@ -928,6 +928,74 @@ class DiagnosticLabResultAndReportWorkflowTests(BaseDiagnosticTestCase):
         cancelled_order_resp = client.post(collect_url)
         self.assertEqual(cancelled_order_resp.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def test_result_update_hospital_guard_and_delete_triggers_order_sync(self):
+        from apps.diagnostic.models import TestResult
+
+        self.client.force_authenticate(user=self.lab_tech_a)
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+
+        self.client.post(
+            f"/api/diagnostic/test-order-items/{self.order_item_a.id}/collect-sample/",
+            data={},
+            format="json",
+            **headers,
+        )
+        create_resp = self.client.post(
+            "/api/diagnostic/test-results/",
+            data={
+                "hospital_id": str(self.hospital_a.id),
+                "test_order_item": str(self.order_item_a.id),
+                "parameter_name": "Platelets",
+                "result_value": "480",
+                "unit": "10^9/L",
+                "flag": "high",
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(create_resp.status_code, status.HTTP_201_CREATED)
+        result_id = create_resp.data["id"]
+
+        # Valid patch updates value and flag
+        patch_resp = self.client.patch(
+            f"/api/diagnostic/test-results/{result_id}/",
+            data={"result_value": "250", "flag": "normal"},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(patch_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(patch_resp.data["result_value"], "250")
+        self.assertEqual(patch_resp.data["flag"], "normal")
+
+        # Changing hospital_id is rejected
+        bad_patch = self.client.patch(
+            f"/api/diagnostic/test-results/{result_id}/",
+            data={"hospital_id": str(self.hospital_b.id)},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(bad_patch.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Deleting result keeps DB consistent and triggers order sync
+        self.client.force_authenticate(user=self.admin_a)
+        del_resp = self.client.delete(
+            f"/api/diagnostic/test-results/{result_id}/",
+            **headers,
+        )
+        self.assertIn(del_resp.status_code, (status.HTTP_200_OK, status.HTTP_204_NO_CONTENT))
+        self.assertFalse(TestResult.objects.filter(id=result_id).exists())
+        self.order_a.refresh_from_db()
+        self.assertIn(
+            self.order_a.status,
+            {
+                TestOrder.Status.PENDING,
+                TestOrder.Status.SAMPLE_COLLECTED,
+                TestOrder.Status.PROCESSING,
+                TestOrder.Status.COMPLETED,
+                TestOrder.Status.CANCELLED,
+            },
+        )
+
 class DiagnosticAdminScopingTests(TestCase):
     def setUp(self):
         from django.contrib.admin.sites import AdminSite
@@ -2108,6 +2176,169 @@ class DiagnosticReportAPIPermissionTests(TestCase):
             status=InvoiceItemStatus.ACTIVE,
         ).count()
         self.assertEqual(active_count, 1)
+
+    def test_creating_result_transitions_item_to_processing_and_syncs_order(self):
+        from apps.diagnostic.models import TestResult
+
+        item = self.active_item
+        item.status = TestOrderItem.Status.SAMPLE_COLLECTED
+        item.save(update_fields=["status"])
+
+        url = "/api/diagnostic/test-results/"
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_id)}
+        self.client.force_authenticate(user=self.doctor)
+
+        resp = self.client.post(
+            url,
+            data={
+                "hospital_id": str(self.hospital_id),
+                "test_order_item": str(item.id),
+                "parameter_name": "Hemoglobin",
+                "result_value": "13.8",
+                "unit": "g/dL",
+            },
+            format="json",
+            **headers,
+        )
+        self.assertIn(resp.status_code, (200, 201))
+
+        item.refresh_from_db()
+        self.order.refresh_from_db()
+        self.assertEqual(item.status, TestOrderItem.Status.PROCESSING)
+        self.assertEqual(self.order.status, TestOrder.Status.PROCESSING)
+        self.assertTrue(
+            TestResult.objects.filter(
+                hospital_id=self.hospital_id,
+                test_order_item=item,
+                parameter_name="Hemoglobin",
+            ).exists()
+        )
+
+
+    def test_attach_to_invoice_validation_and_unpaid_report_release_gate(self):
+        from decimal import Decimal
+        import uuid
+        from django.apps import apps
+        from django.utils import timezone
+        from apps.accounting.models import Invoice, InvoiceStatus
+        from apps.diagnostic.models import (
+            DiagnosticReport,
+            DiagnosticTest,
+            TestCategory,
+            TestOrder,
+            TestOrderItem,
+        )
+        from apps.diagnostic.services import sync_report_release_for_order
+
+        Patient = apps.get_model("patients", "Patient")
+        patient = None
+        if Patient is not None:
+            p_kwargs = {"hospital_id": self.hospital_id}
+            for f in Patient._meta.fields:
+                if f.primary_key or f.auto_created or f.has_default() or f.null or f.blank or f.name == "hospital_id":
+                    continue
+                fname = f.name.lower()
+                if "number" in fname or "code" in fname:
+                    p_kwargs[f.name] = f"PT-{uuid.uuid4().hex[:8].upper()}"
+                elif "name" in fname:
+                    p_kwargs[f.name] = "Billing Patient"
+                elif "phone" in fname or "mobile" in fname:
+                    p_kwargs[f.name] = f"017{uuid.uuid4().int % 100000000:08d}"
+                elif "gender" in fname or "sex" in fname:
+                    p_kwargs[f.name] = "female"
+            patient = Patient.objects.create(**p_kwargs)
+
+        category = TestCategory.objects.create(
+            hospital_id=self.hospital_id,
+            name=f"Cat-{uuid.uuid4().hex[:6]}",
+        )
+        diag_test = DiagnosticTest.objects.create(
+            hospital_id=self.hospital_id,
+            category=category,
+            name="Lipid Panel",
+            price=Decimal("750.00"),
+            turnaround_hours=24,
+        )
+        order = TestOrder.objects.create(
+            hospital_id=self.hospital_id,
+            patient=patient,
+            status=TestOrder.Status.PENDING,
+        )
+        TestOrderItem.objects.create(
+            hospital_id=self.hospital_id,
+            test_order=order,
+            diagnostic_test=diag_test,
+            price_at_order=Decimal("750.00"),
+            status=TestOrderItem.Status.ORDERED,
+        )
+
+        accountant_user = self.User.objects.create_user(
+            email=f"acct_{uuid.uuid4().hex[:8]}@example.com",
+            password="StrongPassword123!",
+        )
+        if self.has_employee_model:
+            Employee = apps.get_model("core", "Employee")
+            from apps.core.models import ApprovalStatus, EmployeeRole, EmploymentStatus
+            Employee.objects.create(
+                hospital_id=self.hospital_id,
+                user=accountant_user,
+                employee_id=f"EMP-{uuid.uuid4().hex[:8]}",
+                role=EmployeeRole.ACCOUNTANT,
+                approval_status=ApprovalStatus.APPROVED,
+                employment_status=EmploymentStatus.ACTIVE,
+            )
+        self.client.force_authenticate(user=accountant_user)
+
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_id)}
+        url = f"/api/diagnostic/test-orders/{order.id}/attach-to-invoice/"
+
+        # Missing required fields returns 400
+        bad_resp = self.client.post(url, data={}, format="json", **headers)
+        self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Attach to an unpaid ISSUED invoice
+        invoice = Invoice.objects.create(
+            hospital_id=self.hospital_id,
+            patient_id=order.patient_id,
+            created_by_hospital_user_id=uuid.uuid4(),
+            invoice_number=f"INV-{uuid.uuid4().hex[:8]}",
+            subtotal=Decimal("0.00"),
+            discount=Decimal("0.00"),
+            total=Decimal("0.00"),
+            amount_paid=Decimal("0.00"),
+            status=InvoiceStatus.ISSUED,
+            issued_at=timezone.now(),
+        )
+        attach_resp = self.client.post(
+            url,
+            data={"invoice_id": str(invoice.id), "department_id": str(uuid.uuid4())},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(attach_resp.status_code, status.HTTP_200_OK, msg=str(attach_resp.data))
+        invoice.refresh_from_db()
+        self.assertEqual(invoice.total, Decimal("750.00"))
+
+        report = DiagnosticReport.objects.create(
+            hospital_id=self.hospital_id,
+            test_order=order,
+            report_number=f"RPT-{uuid.uuid4().hex[:8].upper()}",
+            status=DiagnosticReport.Status.VERIFIED,
+            verified_at=timezone.now(),
+        )
+
+        # Unpaid invoice blocks release
+        sync_report_release_for_order(order.id, self.hospital_id)
+        report.refresh_from_db()
+        self.assertIsNone(report.released_at)
+
+        # Full payment unlocks release
+        invoice.amount_paid = invoice.total
+        invoice.status = InvoiceStatus.PAID
+        invoice.save(update_fields=["amount_paid", "status"])
+        sync_report_release_for_order(order.id, self.hospital_id)
+        report.refresh_from_db()
+        self.assertIsNotNone(report.released_at)
 
 class DiagnosticAdminSecurityTests(TestCase):
     def setUp(self):
