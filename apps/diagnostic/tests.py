@@ -2134,3 +2134,68 @@ class DiagnosticAdminSecurityTests(TestCase):
         request.user = self.multi_user
         with self.assertRaises(PermissionDenied):
             self.admin.save_model(request, category, form=None, change=False)
+
+    def test_lab_technician_cannot_verify_report_and_cross_hospital_access_denied(self):
+        from decimal import Decimal
+        from django.apps import apps as django_apps
+        from rest_framework import status
+        from rest_framework.test import APIClient
+        from apps.diagnostic.models import (
+            DiagnosticReport,
+            DiagnosticTest,
+            TestCategory,
+            TestOrder,
+        )
+
+        Patient = django_apps.get_model("patients", "Patient")
+        patient_two = Patient.objects.create(
+            hospital=self.hospital_two,
+            patient_number=f"PT-{uuid.uuid4().hex[:6].upper()}",
+            first_name="TwoPatient",
+            gender=Patient.Gender.MALE,
+            phone=f"+88017{uuid.uuid4().int % 10**8:08d}",
+        )
+        cat_two = TestCategory.objects.create(
+            hospital_id=self.hospital_two.id,
+            name="Hematology Two",
+        )
+        test_two = DiagnosticTest.objects.create(
+            hospital_id=self.hospital_two.id,
+            category=cat_two,
+            name="CBC Two",
+            test_code=f"CBC2-{uuid.uuid4().hex[:6].upper()}",
+            price=Decimal("500.00"),
+            turnaround_hours=24,
+        )
+        order_two = TestOrder.objects.create(
+            hospital_id=self.hospital_two.id,
+            patient=patient_two,
+            status=TestOrder.Status.PROCESSING,
+        )
+        report_two = DiagnosticReport.objects.create(
+            hospital_id=self.hospital_two.id,
+            test_order=order_two,
+            report_number=f"RPT-{uuid.uuid4().hex[:6].upper()}",
+            status=DiagnosticReport.Status.READY_FOR_VERIFICATION,
+        )
+
+        client = APIClient()
+        client.force_authenticate(user=self.tech_user)
+
+        # LAB_TECHNICIAN দিয়ে অন্য হাসপাতালের রিপোর্ট verify করতে চাইলে ব্লক হবে
+        verify_resp = client.post(
+            f"/api/diagnostic/reports/{report_two.id}/verify/?hospital_id={self.hospital_two.id}"
+        )
+        self.assertIn(
+            verify_resp.status_code,
+            (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND),
+        )
+
+        # LAB_TECHNICIAN দিয়ে অন্য হাসপাতালের TestCategory পড়তে বা আপডেট করতে চাইলে ব্লক হবে
+        detail_resp = client.get(
+            f"/api/diagnostic/categories/{cat_two.id}/?hospital_id={self.hospital_two.id}"
+        )
+        self.assertIn(
+            detail_resp.status_code,
+            (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND),
+        )
