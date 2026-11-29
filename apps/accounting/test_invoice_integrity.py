@@ -55,6 +55,28 @@ class InvoiceFinancialIntegrityTests(TestCase):
             constraint,
         )
 
+    def test_duplicate_invoice_number_rejected_within_hospital(self):
+        self.create_invoice(invoice_number="DUPLICATE-001")
+
+        self.assert_database_rejection(
+            lambda: self.create_invoice(
+                invoice_number="DUPLICATE-001"
+            ),
+            "uq_invoice_hospital_number",
+        )
+
+    def test_same_invoice_number_allowed_for_different_hospitals(self):
+        first = self.create_invoice(
+            invoice_number="SHARED-001"
+        )
+        second = self.create_invoice(
+            hospital_id=uuid4(),
+            invoice_number="SHARED-001",
+        )
+
+        self.assertNotEqual(first.hospital_id, second.hospital_id)
+        self.assertEqual(first.invoice_number, second.invoice_number)
+
     # Test 1
     def test_valid_invoice_statuses(self):
 

@@ -1,5 +1,6 @@
 ﻿from decimal import Decimal
 
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework import serializers, status
 from rest_framework.authentication import SessionAuthentication
@@ -18,6 +19,17 @@ class InvoiceCreateSerializer(serializers.Serializer):
         allow_blank=False,
         trim_whitespace=True,
     )
+
+    def validate_invoice_number(self, value):
+        hospital_id = self.context.get("hospital_id")
+        if hospital_id is not None and Invoice.objects.filter(
+            hospital_id=hospital_id,
+            invoice_number=value,
+        ).exists():
+            raise serializers.ValidationError(
+                "An invoice with this number already exists for this hospital."
+            )
+        return value
 
     def validate(self, attrs):
         unexpected = set(self.initial_data) - set(self.fields)
@@ -65,7 +77,10 @@ class InvoiceListAPIView(APIView):
         })
 
     def post(self, request):
-        serializer = InvoiceCreateSerializer(data=request.data)
+        serializer = InvoiceCreateSerializer(
+            data=request.data,
+            context={"hospital_id": request.accounting_hospital_id},
+        )
         serializer.is_valid(raise_exception=True)
 
         actor_uuid = getattr(
@@ -77,19 +92,40 @@ class InvoiceListAPIView(APIView):
                 "Accounting creator identity is unavailable."
             )
 
-        invoice = Invoice.objects.create(
-            hospital_id=request.accounting_hospital_id,
-            created_by_hospital_user_id=actor_uuid,
-            invoice_number=serializer.validated_data[
-                "invoice_number"
-            ],
-            subtotal=Decimal("0.00"),
-            discount=Decimal("0.00"),
-            total=Decimal("0.00"),
-            amount_paid=Decimal("0.00"),
-            status=InvoiceStatus.DRAFT,
-            issued_at=timezone.now(),
-        )
+        try:
+            # The database constraint remains the final concurrency guard.
+            # This savepoint lets us convert a racing duplicate insert into
+            # a normal validation response without breaking the outer request
+            # transaction managed by AccountingHospitalContextMiddleware.
+            with transaction.atomic():
+                invoice = Invoice.objects.create(
+                    hospital_id=request.accounting_hospital_id,
+                    created_by_hospital_user_id=actor_uuid,
+                    invoice_number=serializer.validated_data[
+                        "invoice_number"
+                    ],
+                    subtotal=Decimal("0.00"),
+                    discount=Decimal("0.00"),
+                    total=Decimal("0.00"),
+                    amount_paid=Decimal("0.00"),
+                    status=InvoiceStatus.DRAFT,
+                    issued_at=timezone.now(),
+                )
+        except IntegrityError as exc:
+            cause = exc.__cause__
+            constraint_name = getattr(
+                getattr(cause, "diag", None),
+                "constraint_name",
+                None,
+            )
+            if constraint_name == "uq_invoice_hospital_number":
+                raise serializers.ValidationError({
+                    "invoice_number": (
+                        "An invoice with this number already exists "
+                        "for this hospital."
+                    )
+                }) from exc
+            raise
 
         return Response(
             {

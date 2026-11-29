@@ -478,3 +478,50 @@ class InvoiceListHTTPTests(TestCase):
         self.assertEqual(
             invoice.hospital_id, self.hospital_a.pk
         )
+
+
+    def test_duplicate_invoice_number_rejected_within_hospital(self):
+        self.client.force_login(self.user_a)
+
+        response = self.client.post(
+            self.URL,
+            {"invoice_number": "INV-HTTP-001"},
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertIn("invoice_number", response.json())
+        self.assertEqual(
+            Invoice.objects.filter(
+                hospital_id=self.hospital_a.pk,
+                invoice_number="INV-HTTP-001",
+            ).count(),
+            1,
+        )
+
+    def test_same_invoice_number_allowed_across_hospitals(self):
+        for user in (self.user_a, self.user_b):
+            self.client.force_login(user)
+
+            response = self.client.post(
+                self.URL,
+                {"invoice_number": "SHARED-HOSPITAL-INV"},
+                content_type="application/json",
+            )
+
+            self.assertEqual(
+                response.status_code, 201, response.content
+            )
+
+        self.assertEqual(
+            Invoice.objects.filter(
+                invoice_number="SHARED-HOSPITAL-INV"
+            ).count(),
+            2,
+        )
+        self.assertEqual(
+            Invoice.objects.filter(
+                invoice_number="SHARED-HOSPITAL-INV"
+            ).values("hospital_id").distinct().count(),
+            2,
+        )

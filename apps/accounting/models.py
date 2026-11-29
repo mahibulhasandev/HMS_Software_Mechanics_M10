@@ -161,6 +161,10 @@ class Invoice(HospitalOwnedModel):
                 fields=["hospital_id", "id"],
                 name="uq_invoice_hospital_id"
             ),
+            models.UniqueConstraint(
+                fields=["hospital_id", "invoice_number"],
+                name="uq_invoice_hospital_number",
+            ),
             models.CheckConstraint(
                 condition=models.Q(
                     status__in=InvoiceStatus.values
