@@ -1,5 +1,7 @@
 import datetime
+from django.apps import apps
 from django.db import models, transaction
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import viewsets, status
 from rest_framework.authentication import SessionAuthentication
@@ -7,13 +9,21 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError, PermissionDenied, NotFound
+from rest_framework.views import APIView
 
-from apps.clinic.models import DoctorSchedule, Appointment, Consultation, Diagnosis
+from apps.clinic.models import (
+    DoctorSchedule,
+    Appointment,
+    Consultation,
+    Diagnosis,
+    Prescription,
+)
 from apps.clinic.serializers import (
     DoctorScheduleSerializer,
     AppointmentSerializer,
     ConsultationSerializer,
     DiagnosisSerializer,
+    PrescriptionSerializer,
 )
 from apps.clinic.permissions import (
     IsClinicStaff,
@@ -31,10 +41,10 @@ from apps.patients.serializers import PatientVisitSerializer
 class DoctorScheduleViewSet(viewsets.ModelViewSet):
     """
     Doctor Schedule management API:
-    - Lists and retrieves doctor schedules scoped to the authorized hospital.
-    - Allows Hospital Admin to create/update/delete any schedule for their hospital.
-    - Allows Doctor to create/update schedules for their own doctor profile.
-    - Prevents unauthorized cross-hospital and cross-doctor tampering.
+- Lists and retrieves doctor schedules scoped to the authorized hospital.
+- Allows Hospital Admin to create/update/delete any schedule for their hospital.
+- Allows Doctor to create/update schedules for their own doctor profile.
+- Prevents unauthorized cross-hospital and cross-doctor tampering.
     """
     serializer_class = DoctorScheduleSerializer
     authentication_classes = [SessionAuthentication]
@@ -139,9 +149,9 @@ class DoctorScheduleViewSet(viewsets.ModelViewSet):
 class AppointmentViewSet(viewsets.ModelViewSet):
     """
     Appointment management API:
-    - Receptionists and Admins can book and manage appointments.
-    - Doctors can view and manage only appointments assigned to them.
-    - Concurrency-safe slot reservation via advisory locking and atomic verification.
+- Receptionists and Admins can book and manage appointments.
+- Doctors can view and manage only appointments assigned to them.
+- Concurrency-safe slot reservation via advisory locking and atomic verification.
     """
     serializer_class = AppointmentSerializer
     authentication_classes = [SessionAuthentication]
@@ -210,10 +220,7 @@ class AppointmentViewSet(viewsets.ModelViewSet):
                 )
 
         # Critical Booking Concurrency Protection
-        # We acquire an atomic transaction with a database-level lock or deterministic check
         with transaction.atomic():
-            # Concurrency double-booking check:
-            # Query active appointments for this doctor, date, and time using select_for_update
             active_statuses = [
                 Appointment.Status.PENDING,
                 Appointment.Status.CONFIRMED,
@@ -227,7 +234,6 @@ class AppointmentViewSet(viewsets.ModelViewSet):
                 status__in=active_statuses,
             )
 
-            # Check if doctor schedule exists for this weekday and is available
             weekday = appointment_date.weekday()
             schedule = DoctorSchedule.objects.filter(
                 hospital=target_hospital,
@@ -262,7 +268,6 @@ class AppointmentViewSet(viewsets.ModelViewSet):
                 raise PermissionDenied("You are not an authorized staff member for this hospital.")
 
             if employee.role == "doctor":
-                # Doctor can only update their own appointments
                 if not hasattr(instance.doctor, "employee") or instance.doctor.employee_id != employee.id:
                     raise PermissionDenied("Doctors can only access and update their assigned appointments.")
             elif employee.role not in {"receptionist", "hospital_admin", "admin", "nurse"}:
@@ -272,7 +277,6 @@ class AppointmentViewSet(viewsets.ModelViewSet):
         new_time = serializer.validated_data.get("appointment_time", instance.appointment_time)
         new_doctor = serializer.validated_data.get("doctor", instance.doctor)
 
-        # If time or date is changing, lock and verify capacity
         if (new_date != instance.appointment_date or
             new_time != instance.appointment_time or
             new_doctor != instance.doctor):
@@ -318,35 +322,23 @@ class AppointmentViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="check-in")
     def check_in(self, request, pk=None):
-        """Check‑in an appointment.
-
-        Business rules enforced:
-        * Hospital context must be supplied (via X‑Hospital‑ID header or query param).
-        * Appointment must belong to the authorized hospital and patient.
-        * Only Receptionist, Hospital Admin or privileged staff may perform the action.
-        * Appointment status must be CONFIRMED.
-        * A PatientVisit is created on first check‑in; subsequent calls are idempotent.
-        * Appointment status is transitioned to CHECKED_IN.
-        """
+        """Check-in an appointment."""
         user = request.user
         hospital_id = get_hospital_id_from_request(request, self)
         if not hospital_id:
-            raise ValidationError({"hospital": "Hospital context is required for check‑in."})
+            raise ValidationError({"hospital": "Hospital context is required for check-in."})
 
-        # Enforce role – Receptionist or Hospital Admin (or superuser) allowed
         if not user.is_superuser:
             employee = get_active_employee_for_hospital(user, hospital_id)
             if not employee:
                 raise PermissionDenied("You are not authorized for this hospital.")
             allowed_roles = {"receptionist", "hospital_admin", "admin"}
             if employee.role not in allowed_roles:
-                raise PermissionDenied(f"Role '{employee.role}' cannot perform check‑in.")
+                raise PermissionDenied(f"Role '{employee.role}' cannot perform check\u2011in.")
 
-        # Lock the appointment row to prevent race conditions
         try:
             with transaction.atomic():
                 appointment = Appointment.objects.select_for_update().get(pk=pk, hospital_id=hospital_id)
-                # If already checked in, return existing data (idempotent)
                 if appointment.patient_visit:
                     visit = appointment.patient_visit
                     appt_serializer = AppointmentSerializer(appointment, context={"request": request})
@@ -356,10 +348,8 @@ class AppointmentViewSet(viewsets.ModelViewSet):
                         "patient_visit": visit_serializer.data,
                         "detail": "Already checked in.",
                     })
-                # Validate status - only CONFIRMED appointments can be checked in
                 if appointment.status != Appointment.Status.CONFIRMED:
                     raise ValidationError({"status": "Only confirmed appointments can be checked in."})
-                # Create PatientVisit
                 visit = PatientVisit.objects.create(
                     hospital=appointment.hospital,
                     patient=appointment.patient,
@@ -367,14 +357,12 @@ class AppointmentViewSet(viewsets.ModelViewSet):
                     visit_date=timezone.now(),
                     status=PatientVisit.Status.REGISTERED,
                 )
-                # Link and update status
                 appointment.patient_visit = visit
                 appointment.status = Appointment.Status.CHECKED_IN
                 appointment.save()
         except Appointment.DoesNotExist:
             raise NotFound("Appointment not found for this hospital.")
 
-        # Serialize response
         appt_serializer = AppointmentSerializer(appointment, context={"request": request})
         visit_serializer = PatientVisitSerializer(visit, context={"request": request})
         return Response({
@@ -386,10 +374,6 @@ class AppointmentViewSet(viewsets.ModelViewSet):
 class DoctorAvailabilityView(viewsets.ViewSet):
     """
     GET /api/clinic/doctors/{id}/available-slots/?date=YYYY-MM-DD
-    Generates available time slots for a doctor on a specific date:
-    - Scoped to active DoctorSchedule.
-    - Excludes booked/confirmed appointments.
-    - Validates hospital context.
     """
     authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsClinicStaff]
@@ -424,7 +408,6 @@ class DoctorAvailabilityView(viewsets.ViewSet):
 
         weekday = target_date.weekday()
 
-        # Fetch active schedules for this weekday
         schedules = DoctorSchedule.objects.filter(
             hospital_id=hospital_id,
             doctor=doctor,
@@ -435,7 +418,6 @@ class DoctorAvailabilityView(viewsets.ViewSet):
             models.Q(valid_to__isnull=True) | models.Q(valid_to__gte=target_date)
         ).order_by("start_time")
 
-        # Fetch existing active bookings for this doctor and date
         active_statuses = [
             Appointment.Status.PENDING,
             Appointment.Status.CONFIRMED,
@@ -448,7 +430,6 @@ class DoctorAvailabilityView(viewsets.ViewSet):
             status__in=active_statuses,
         ).values_list("appointment_time", flat=True)
 
-        # Count bookings per time
         from collections import Counter
         booking_counts = Counter(existing_bookings)
 
@@ -486,12 +467,7 @@ class DoctorAvailabilityView(viewsets.ViewSet):
 
 class ConsultationViewSet(viewsets.ModelViewSet):
     """
-    Consultation Management API:
-    - Lists and retrieves consultations scoped to the authorized hospital.
-    - Receptionists are strictly forbidden from accessing clinical notes.
-    - Doctors can only create consultations for their assigned patient visits and view/manage their own consultations.
-    - Hospital Admins and Nurses have view-only access across the hospital.
-    - Supports custom action 'complete' to finalize clinical documentation.
+    Consultation Management API
     """
     serializer_class = ConsultationSerializer
     authentication_classes = [SessionAuthentication]
@@ -520,13 +496,11 @@ class ConsultationViewSet(viewsets.ModelViewSet):
         if not employee:
             return qs.none()
 
-        # Receptionist is strictly forbidden from viewing consultations / clinical notes
         if employee.role == "receptionist":
             raise PermissionDenied("Reception staff cannot access medical consultations.")
 
         qs = qs.filter(hospital_id=hospital_id)
 
-        # Doctors see only their own consultations
         if employee.role == "doctor":
             try:
                 doctor_profile = Doctor.objects.get(employee=employee, hospital_id=hospital_id)
@@ -534,7 +508,6 @@ class ConsultationViewSet(viewsets.ModelViewSet):
             except Doctor.DoesNotExist:
                 return qs.none()
 
-        # Admin and Nurse can view consultations for clinical oversight
         return qs
 
     def perform_create(self, serializer):
@@ -549,17 +522,12 @@ class ConsultationViewSet(viewsets.ModelViewSet):
             if not employee:
                 raise PermissionDenied("You are not an authorized staff member for this hospital.")
 
-            # Only Doctors can conduct/create consultations
             if employee.role != "doctor":
                 raise PermissionDenied(f"Role '{employee.role}' cannot create clinical consultations. Only doctors can.")
 
-            # Doctor can only create consultations for their own doctor profile
             if not hasattr(target_doctor, "employee") or target_doctor.employee_id != employee.id:
                 raise PermissionDenied("Doctors can only create consultations for their own doctor profile.")
 
-        # BIZ-AUD-01: Concurrency Protection on Consultation Creation
-        # Lock PatientVisit with select_for_update inside an atomic transaction
-        # Re-check for duplicate consultation under the row lock to prevent race conditions
         with transaction.atomic():
             if patient_visit:
                 locked_visit = PatientVisit.objects.select_for_update().get(pk=patient_visit.pk)
@@ -569,12 +537,10 @@ class ConsultationViewSet(viewsets.ModelViewSet):
                 if Consultation.objects.filter(hospital=target_hospital, patient_visit=locked_visit).exists():
                     raise ValidationError({"patient_visit": "A consultation already exists for this patient visit."})
 
-                # Update patient visit status to IN_PROGRESS if currently REGISTERED
                 if locked_visit.status == PatientVisit.Status.REGISTERED:
                     locked_visit.status = PatientVisit.Status.IN_PROGRESS
                     locked_visit.save(update_fields=["status", "updated_at"])
 
-            # If appointment is linked, verify doctor assignment
             if appointment and not user.is_superuser:
                 if appointment.doctor_id != target_doctor.id:
                     raise PermissionDenied("Cannot create consultation for an appointment assigned to another doctor.")
@@ -594,7 +560,6 @@ class ConsultationViewSet(viewsets.ModelViewSet):
             if employee.role != "doctor":
                 raise PermissionDenied("Only doctors can update clinical consultations.")
 
-            # Doctor ownership enforcement
             if not hasattr(instance.doctor, "employee") or instance.doctor.employee_id != employee.id:
                 raise PermissionDenied("Doctors can only modify their own consultations.")
 
@@ -608,12 +573,6 @@ class ConsultationViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="complete")
     def complete(self, request, pk=None):
-        """
-        Marks consultation as completed:
-        - Locks consultation and linked appointment/visit in an atomic transaction.
-        - Transitions Appointment to COMPLETED.
-        - Transitions PatientVisit to COMPLETED.
-        """
         user = request.user
         hospital_id = get_hospital_id_from_request(request, self)
         if not hospital_id:
@@ -633,17 +592,14 @@ class ConsultationViewSet(viewsets.ModelViewSet):
                 raise PermissionDenied("Doctors can only complete their own consultations.")
 
         with transaction.atomic():
-            # Lock consultation, appointment, and visit
             locked_consultation = Consultation.objects.select_for_update().get(pk=consultation.pk)
 
-            # Update linked Appointment
             if locked_consultation.appointment:
                 appt = locked_consultation.appointment
                 if appt.status not in [Appointment.Status.CANCELLED, Appointment.Status.NO_SHOW]:
                     appt.status = Appointment.Status.COMPLETED
                     appt.save(update_fields=["status", "updated_at"])
 
-            # Update linked PatientVisit
             if locked_consultation.patient_visit:
                 visit = locked_consultation.patient_visit
                 if visit.status != PatientVisit.Status.CANCELLED:
@@ -659,12 +615,7 @@ class ConsultationViewSet(viewsets.ModelViewSet):
 
 class DiagnosisViewSet(viewsets.ModelViewSet):
     """
-    Diagnosis Management API:
-    - Lists, retrieves, creates, updates, and deletes diagnoses.
-    - Tenant-scoped to the active hospital.
-    - Only doctors can manage diagnoses for their consultations.
-    - Non-clinical staff (receptionists) are forbidden.
-    - Diagnoses on completed consultations cannot be modified.
+    Diagnosis Management API
     """
     serializer_class = DiagnosisSerializer
     authentication_classes = [SessionAuthentication]
@@ -692,7 +643,6 @@ class DiagnosisViewSet(viewsets.ModelViewSet):
 
         qs = qs.filter(hospital_id=hospital_id)
 
-        # Doctors see diagnoses for their own consultations
         if employee.role == "doctor":
             try:
                 doctor_profile = Doctor.objects.get(employee=employee, hospital_id=hospital_id)
@@ -700,7 +650,6 @@ class DiagnosisViewSet(viewsets.ModelViewSet):
             except Doctor.DoesNotExist:
                 return qs.none()
 
-        # Admin and Nurse can view
         return qs
 
     def perform_create(self, serializer):
@@ -716,7 +665,6 @@ class DiagnosisViewSet(viewsets.ModelViewSet):
             if employee.role != "doctor":
                 raise PermissionDenied("Only doctors can record diagnoses.")
 
-            # Doctor can only add diagnosis to their own consultation
             if not hasattr(consultation.doctor, "employee") or consultation.doctor.employee_id != employee.id:
                 raise PermissionDenied("Doctors can only record diagnoses for their own consultations.")
 
@@ -744,7 +692,6 @@ class DiagnosisViewSet(viewsets.ModelViewSet):
         user = self.request.user
         consultation = instance.consultation
 
-        # SEC-AUD-02: Block diagnosis deletion on completed consultation
         if consultation.is_completed:
             raise PermissionDenied("Cannot delete diagnosis from a completed consultation.")
 
@@ -760,3 +707,294 @@ class DiagnosisViewSet(viewsets.ModelViewSet):
                 raise PermissionDenied("Doctors can only delete diagnoses from their own consultations.")
 
         instance.delete()
+
+
+class PrescriptionViewSet(viewsets.ModelViewSet):
+    """
+    Prescription Management & Pharmacy Sharing API:
+    - Doctor: শুধুমাত্র ওষুধের নাম (medicine_name) লিখে নিজের কনসালটেশনের জন্য প্রেসক্রিপশন তৈরি ও আপডেট করতে পারবেন।
+    - Pharmacy, Nurse & Admin: প্রেসক্রিপশন শুধু দেখতে (GET / Read-Only) পারবেন—এডিট বা ডিলিট করতে পারবেন না।
+    - Receptionist: প্রেসক্রিপশন দেখার অনুমতি নেই।
+    """
+    serializer_class = PrescriptionSerializer
+    authentication_classes = [SessionAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        user = self.request.user
+        qs = Prescription.objects.select_related(
+            "hospital",
+            "consultation",
+            "consultation__doctor",
+            "consultation__patient_visit",
+            "consultation__patient_visit__patient",
+            "consultation__appointment",
+        ).prefetch_related("items").all()
+
+        hospital_id = get_hospital_id_from_request(self.request, self)
+
+        if user.is_superuser:
+            if hospital_id:
+                qs = qs.filter(hospital_id=hospital_id)
+        else:
+            if not hospital_id:
+                Employee, EmployeeRole, ApprovalStatus, EmploymentStatus = get_employee_model_and_enums()
+                if not Employee:
+                    return qs.none()
+                user_employees = Employee.objects.filter(
+                    user=user,
+                    approval_status=ApprovalStatus.APPROVED,
+                    employment_status=EmploymentStatus.ACTIVE,
+                )
+                if not user_employees.exists():
+                    return qs.none()
+                if user_employees.filter(role="receptionist").exists():
+                    raise PermissionDenied("Reception staff cannot access prescriptions.")
+                qs = qs.filter(hospital_id__in=user_employees.values_list("hospital_id", flat=True))
+                if user_employees.filter(role="doctor").exists():
+                    qs = qs.filter(consultation__doctor__employee__in=user_employees)
+            else:
+                employee = get_active_employee_for_hospital(user, hospital_id)
+                if not employee:
+                    return qs.none()
+
+                if employee.role == "receptionist":
+                    raise PermissionDenied("Reception staff cannot access prescriptions.")
+
+                qs = qs.filter(hospital_id=hospital_id)
+
+                if employee.role == "doctor":
+                    try:
+                        doctor_profile = Doctor.objects.get(employee=employee, hospital_id=hospital_id)
+                        qs = qs.filter(consultation__doctor=doctor_profile)
+                    except Doctor.DoesNotExist:
+                        return qs.none()
+
+        patient_id = self.request.query_params.get("patient")
+        appointment_id = self.request.query_params.get("appointment")
+        consultation_id = self.request.query_params.get("consultation")
+
+        if patient_id:
+            qs = qs.filter(consultation__patient_visit__patient_id=patient_id)
+        if appointment_id:
+            qs = qs.filter(consultation__appointment_id=appointment_id)
+        if consultation_id:
+            qs = qs.filter(consultation_id=consultation_id)
+
+        return qs
+
+    def perform_create(self, serializer):
+        user = self.request.user
+        consultation = serializer.validated_data.get("consultation")
+
+        if not user.is_superuser:
+            employee = get_active_employee_for_hospital(user, consultation.hospital_id)
+            if not employee:
+                raise PermissionDenied("You are not an authorized staff member for this hospital.")
+
+            if employee.role != "doctor":
+                raise PermissionDenied("Only doctors can write prescriptions.")
+
+            if not hasattr(consultation.doctor, "employee") or consultation.doctor.employee_id != employee.id:
+                raise PermissionDenied("Doctors can only write prescriptions for their own consultations.")
+
+        serializer.save()
+
+    def perform_update(self, serializer):
+        user = self.request.user
+        instance = serializer.instance
+        consultation = instance.consultation
+
+        if consultation.is_completed:
+            raise PermissionDenied("Cannot modify prescription of a completed consultation.")
+
+        if not user.is_superuser:
+            employee = get_active_employee_for_hospital(user, instance.hospital_id)
+            if not employee or employee.role != "doctor":
+                raise PermissionDenied("Only the prescribing doctor can update this prescription.")
+
+            if not hasattr(consultation.doctor, "employee") or consultation.doctor.employee_id != employee.id:
+                raise PermissionDenied("Doctors can only modify their own prescriptions.")
+
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        user = self.request.user
+        if instance.consultation.is_completed:
+            raise PermissionDenied("Cannot delete prescription from a completed consultation.")
+
+        if not user.is_superuser:
+            employee = get_active_employee_for_hospital(user, instance.hospital_id)
+            if not employee or employee.role != "doctor":
+                raise PermissionDenied("Only doctors can delete prescriptions.")
+
+            if not hasattr(instance.consultation.doctor, "employee") or instance.consultation.doctor.employee_id != employee.id:
+                raise PermissionDenied("Doctors can only delete their own prescriptions.")
+
+        instance.delete()
+
+
+class DoctorAppointmentWorkspaceView(APIView):
+    """
+    GET /api/clinic/appointments/<appointment_id>/workspace/
+    - রিসেপশনের 'New / Old' অপশন অনুযায়ী Old হলে হিস্ট্রি ও আগের রিপোর্ট দেখাবে, New হলে দেখাবে না।
+    - রোগী New বা Old যাই হোক, নার্সের নেওয়া আজকের Vitals ও Assigned Nurse সবসময় দেখাবে।
+    """
+    authentication_classes = [SessionAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, appointment_id):
+        user = request.user
+        appointment = get_object_or_404(
+            Appointment.objects.select_related("patient", "doctor", "patient_visit", "hospital"),
+            id=appointment_id,
+        )
+
+        if not user.is_superuser:
+            employee = get_active_employee_for_hospital(user, appointment.hospital_id)
+            if not employee:
+                raise PermissionDenied("You are not authorized for this hospital.")
+
+            if employee.role == "doctor":
+                if not hasattr(appointment.doctor, "employee") or appointment.doctor.employee_id != employee.id:
+                    raise PermissionDenied("Doctors can only view clinical workspace for their own appointments.")
+            elif employee.role not in {"hospital_admin", "admin", "nurse"}:
+                raise PermissionDenied("You do not have permission to view clinical workspace.")
+
+        patient = appointment.patient
+        patient_status = self._get_reception_patient_type(appointment)
+
+        history_list = []
+        if patient_status == "old":
+            past_consultations = (
+                Consultation.objects.filter(
+                    hospital=appointment.hospital,
+                    patient_visit__patient=patient,
+                )
+                .exclude(appointment=appointment)
+                .select_related("doctor")
+                .prefetch_related("diagnoses", "prescriptions__items")
+                .order_by("-created_at")[:10]
+            )
+
+            for cons in past_consultations:
+                diagnoses = [
+                    f"{d.diagnosis_name} ({d.icd_code})" if d.icd_code else d.diagnosis_name
+                    for d in cons.diagnoses.all()
+                ]
+                history_list.append({
+                    "consultation_id": str(cons.id),
+                    "date": cons.created_at,
+                    "doctor": str(cons.doctor),
+                    "complaints": cons.complaints,
+                    "examination_notes": cons.examination_notes,
+                    "diagnoses": diagnoses,
+                    "prescriptions_count": cons.prescriptions.count(),
+                })
+
+        vitals_data = self._get_nurse_vitals_and_assignment(appointment)
+        lab_reports = self._get_patient_lab_reports(patient, appointment.hospital) if patient_status == "old" else []
+
+        return Response({
+            "appointment": {
+                "id": str(appointment.id),
+                "appointment_date": appointment.appointment_date,
+                "appointment_time": appointment.appointment_time,
+                "status": appointment.status,
+                "reason": appointment.reason,
+                "patient_visit_id": str(appointment.patient_visit_id) if appointment.patient_visit_id else None,
+            },
+            "patient_info": {
+                "id": str(patient.id),
+                "name": str(patient),
+                "age": getattr(patient, "age", None),
+                "gender": getattr(patient, "gender", None),
+                "blood_group": getattr(patient, "blood_group", None),
+                "patient_type": patient_status,
+            },
+            "step2_vitals_and_nurse": vitals_data,
+            "step2_medical_history": {
+                "show_history": patient_status == "old",
+                "previous_consultations": history_list,
+            },
+            "step4_lab_reports": {
+                "show_previous_reports": patient_status == "old",
+                "reports": lab_reports,
+                "create_test_order_url": "/api/diagnostic/test-orders/",
+            },
+        })
+
+    def _get_reception_patient_type(self, appointment):
+        visit = appointment.patient_visit
+        patient = appointment.patient
+
+        for obj in (visit, patient):
+            if not obj:
+                continue
+            for field in ("visit_type", "patient_type", "registration_type"):
+                val = getattr(obj, field, None)
+                if isinstance(val, str) and val.lower() in ("new", "old"):
+                    return val.lower()
+            is_new = getattr(obj, "is_new_patient", None)
+            if isinstance(is_new, bool):
+                return "new" if is_new else "old"
+
+        has_history = Consultation.objects.filter(
+            hospital=appointment.hospital,
+            patient_visit__patient=patient,
+        ).exclude(appointment=appointment).exists()
+
+        return "old" if has_history else "new"
+
+    def _get_nurse_vitals_and_assignment(self, appointment):
+        for model_name in ("PatientVitals", "Vitals", "VitalSign"):
+            try:
+                VitalsModel = apps.get_model("nurse", model_name)
+                filters = {}
+                if hasattr(VitalsModel, "appointment"):
+                    filters["appointment_id"] = appointment.id
+                elif hasattr(VitalsModel, "patient_visit") and appointment.patient_visit_id:
+                    filters["patient_visit_id"] = appointment.patient_visit_id
+                else:
+                    filters["patient_id"] = appointment.patient_id
+
+                latest_vital = VitalsModel.objects.filter(**filters).order_by("-created_at").first()
+                if latest_vital:
+                    nurse_obj = getattr(latest_vital, "recorded_by", None) or getattr(latest_vital, "nurse", None)
+                    return {
+                        "assigned_nurse": str(nurse_obj) if nurse_obj else None,
+                        "vitals": {
+                            "blood_pressure": getattr(latest_vital, "blood_pressure", None),
+                            "pulse": getattr(latest_vital, "pulse", None),
+                            "temperature": getattr(latest_vital, "temperature", None),
+                            "weight": getattr(latest_vital, "weight", None),
+                        },
+                    }
+            except LookupError:
+                continue
+
+        return {
+            "assigned_nurse": None,
+            "vitals": None,
+            "status": "Awaiting nurse vitals entry",
+        }
+
+    def _get_patient_lab_reports(self, patient, hospital):
+        results = []
+        try:
+            TestOrder = apps.get_model("diagnostic", "TestOrder")
+            orders = TestOrder.objects.filter(
+                hospital=hospital,
+                patient=patient,
+            ).order_by("-created_at")[:10]
+
+            for order in orders:
+                results.append({
+                    "order_id": str(order.id),
+                    "summary": str(order),
+                    "status": getattr(order, "status", None),
+                    "created_at": getattr(order, "created_at", None),
+                })
+        except LookupError:
+            pass
+        return results

@@ -431,3 +431,122 @@ class ConsultationSerializer(serializers.ModelSerializer):
                     })
 
         return attrs
+from django.db import transaction
+from rest_framework import serializers
+from apps.pharmacy.models import Medicine
+from apps.clinic.models import Prescription, PrescriptionItem
+
+
+class PrescriptionItemSerializer(serializers.ModelSerializer):
+    medicine_name = serializers.CharField(max_length=200, write_only=True)
+
+    class Meta:
+        model = PrescriptionItem
+        fields = [
+            "id",
+            "medicine_name",
+            "dosage",
+            "frequency",
+            "duration_days",
+            "quantity",
+            "instructions",
+        ]
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        medicine = (
+            Medicine.objects.filter(id=instance.medicine_id).first()
+            if instance.medicine_id
+            else None
+        )
+
+        if medicine:
+            data["medicine_id"] = str(medicine.id)
+            data["medicine_name"] = medicine.name
+            data["generic_name"] = medicine.generic_name
+            data["strength"] = medicine.strength
+            data["selling_price"] = str(medicine.selling_price)
+        else:
+            data["medicine_id"] = None
+            raw_instr = instance.instructions or ""
+            if raw_instr.startswith("[Medicine: ") and "]" in raw_instr:
+                end_idx = raw_instr.index("]")
+                data["medicine_name"] = raw_instr[len("[Medicine: "):end_idx]
+                data["instructions"] = raw_instr[end_idx + 1:].strip()
+            else:
+                data["medicine_name"] = None
+            data["generic_name"] = None
+            data["strength"] = None
+            data["selling_price"] = None
+
+        return data
+
+
+class PrescriptionSerializer(serializers.ModelSerializer):
+    items = PrescriptionItemSerializer(many=True)
+    patient_id = serializers.UUIDField(
+        source="consultation.patient_visit.patient_id", read_only=True
+    )
+    patient_name = serializers.CharField(
+        source="consultation.patient_visit.patient.__str__", read_only=True
+    )
+    doctor_id = serializers.UUIDField(source="consultation.doctor_id", read_only=True)
+    doctor_name = serializers.CharField(
+        source="consultation.doctor.__str__", read_only=True
+    )
+
+    class Meta:
+        model = Prescription
+        fields = [
+            "id",
+            "hospital",
+            "consultation",
+            "patient_id",
+            "patient_name",
+            "doctor_id",
+            "doctor_name",
+            "prescribed_at",
+            "notes",
+            "items",
+        ]
+        read_only_fields = ["id", "hospital", "prescribed_at"]
+
+    def validate_items(self, value):
+        if not value:
+            raise serializers.ValidationError("At least one medicine item is required.")
+        return value
+
+    @transaction.atomic
+    def create(self, validated_data):
+        items_data = validated_data.pop("items")
+        consultation = validated_data["consultation"]
+
+        prescription = Prescription.objects.create(
+            hospital=consultation.hospital,
+            **validated_data,
+        )
+
+        for item_data in items_data:
+            med_name = item_data.pop("medicine_name").strip()
+            medicine = Medicine.objects.filter(
+                hospital=consultation.hospital,
+                name__iexact=med_name,
+                is_active=True,
+            ).first()
+
+            instructions = item_data.get("instructions", "").strip()
+            if medicine:
+                med_id = medicine.id
+            else:
+                med_id = None
+                instructions = f"[Medicine: {med_name}] {instructions}".strip()
+
+            item_data["instructions"] = instructions
+            PrescriptionItem.objects.create(
+                hospital=consultation.hospital,
+                prescription=prescription,
+                medicine_id=med_id,
+                **item_data,
+            )
+
+        return prescription
