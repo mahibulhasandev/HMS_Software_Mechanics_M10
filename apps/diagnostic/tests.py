@@ -883,6 +883,27 @@ class DiagnosticLabResultAndReportWorkflowTests(BaseDiagnosticTestCase):
             verify_resp.status_code,
             [status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND],
         )
+
+    def test_cannot_issue_access_token_for_other_hospital_report(self):
+        report, _ = DiagnosticReport.objects.get_or_create(
+            hospital_id=self.hospital_a.id,
+            test_order=self.order_a,
+        )
+        report.status = DiagnosticReport.Status.VERIFIED
+        report.released_at = timezone.now()
+        report.save(update_fields=["status", "released_at"])
+
+        self.client.force_authenticate(user=self.admin_b)
+        token_resp = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/issue-access-token/",
+            data={},
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_b.id),
+        )
+        self.assertIn(
+            token_resp.status_code,
+            [status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND],
+        )
 class DiagnosticAdminScopingTests(TestCase):
     def setUp(self):
         from django.contrib.admin.sites import AdminSite
