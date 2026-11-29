@@ -135,6 +135,8 @@ class TestOrder(models.Model):
 
     def clean(self):
         errors = {}
+        if not self.source_type:
+            errors["source_type"] = "Order source is required."
         if self.patient_id and self.patient.hospital_id != self.hospital_id:
             errors["patient"] = "Patient must belong to the same hospital."
         if self.patient_visit_id:
@@ -153,11 +155,21 @@ class TestOrder(models.Model):
                     "Prescription must belong to the same hospital."
                 )
             else:
-                visit = self.internal_prescription.consultation.patient_visit
-                if self.patient_id and visit.patient_id != self.patient_id:
-                    errors["patient"] = "Prescription belongs to another patient."
-                if self.patient_visit_id and visit.id != self.patient_visit_id:
-                    errors["patient_visit"] = "Prescription belongs to another visit."
+                consultation = getattr(self.internal_prescription, "consultation", None)
+                visit = getattr(consultation, "patient_visit", None) if consultation else None
+                if not visit:
+                    errors["internal_prescription"] = (
+                        "Prescription is not linked to a valid patient visit."
+                    )
+                else:
+                    if visit.hospital_id != self.hospital_id:
+                        errors["internal_prescription"] = (
+                            "Prescription visit belongs to another hospital."
+                        )
+                    if self.patient_id and visit.patient_id != self.patient_id:
+                        errors["patient"] = "Prescription belongs to another patient."
+                    if self.patient_visit_id and visit.id != self.patient_visit_id:
+                        errors["patient_visit"] = "Prescription belongs to another visit."
         elif self.source_type in (
             self.SourceType.EXTERNAL_PRESCRIPTION,
             self.SourceType.SELF_REQUEST,
@@ -226,6 +238,10 @@ class TestOrderItem(models.Model):
             errors["test_order"] = "Test order must belong to the same hospital."
         if self.diagnostic_test_id and self.diagnostic_test.hospital_id != self.hospital_id:
             errors["diagnostic_test"] = "Diagnostic test must belong to the same hospital."
+        if self.pk:
+            orig = type(self).objects.filter(pk=self.pk).values_list("test_order_id", flat=True).first()
+            if orig and orig != self.test_order_id:
+                errors["test_order"] = "An order item cannot be moved to another test order."
         if errors:
             raise ValidationError(errors)
 

@@ -24,17 +24,72 @@ class BaseHospitalScopedAdmin(admin.ModelAdmin):
     - Users without an active approved Employee record see no records.
     """
 
-    def _get_user_hospital_ids(self, request):
-        Employee, _, ApprovalStatus, EmploymentStatus = get_employee_model_and_enums()
+    def _get_active_employees(self, request):
+        Employee, EmployeeRole, ApprovalStatus, EmploymentStatus = get_employee_model_and_enums()
         if not Employee:
-            return None
-        return list(
+            return None, EmployeeRole
+        employees = list(
             Employee.objects.filter(
                 user=request.user,
                 approval_status=ApprovalStatus.APPROVED,
                 employment_status=EmploymentStatus.ACTIVE,
-            ).values_list("hospital_id", flat=True)
+            )
         )
+        return employees, EmployeeRole
+
+    def _get_user_hospital_ids(self, request):
+        employees, _ = self._get_active_employees(request)
+        if employees is None:
+            return None
+        return [emp.hospital_id for emp in employees]
+
+    def _has_admin_write_role(self, request, for_delete=False):
+        if not request.user or not request.user.is_authenticated or not request.user.is_active:
+            return False
+        if request.user.is_superuser:
+            return True
+
+        employees, EmployeeRole = self._get_active_employees(request)
+        if not employees or not EmployeeRole:
+            return False
+
+        if for_delete:
+            allowed_roles = {EmployeeRole.HOSPITAL_ADMIN}
+        else:
+            allowed_roles = {
+                EmployeeRole.HOSPITAL_ADMIN,
+                EmployeeRole.LAB_TECHNICIAN,
+                EmployeeRole.DOCTOR,
+                EmployeeRole.RECEPTIONIST,
+            }
+        return any(emp.role in allowed_roles for emp in employees)
+
+    def has_add_permission(self, request):
+        if not super().has_add_permission(request):
+            return False
+        return self._has_admin_write_role(request, for_delete=False)
+
+    def has_change_permission(self, request, obj=None):
+        if not super().has_change_permission(request, obj=obj):
+            return False
+        if request.user.is_superuser:
+            return True
+        if obj is not None:
+            user_hospitals = self._get_user_hospital_ids(request)
+            if not user_hospitals or getattr(obj, "hospital_id", None) not in user_hospitals:
+                return False
+        return self._has_admin_write_role(request, for_delete=False)
+
+    def has_delete_permission(self, request, obj=None):
+        if not super().has_delete_permission(request, obj=obj):
+            return False
+        if request.user.is_superuser:
+            return True
+        if obj is not None:
+            user_hospitals = self._get_user_hospital_ids(request)
+            if not user_hospitals or getattr(obj, "hospital_id", None) not in user_hospitals:
+                return False
+        return self._has_admin_write_role(request, for_delete=True)
 
     def get_queryset(self, request):
         qs = super().get_queryset(request)
@@ -70,15 +125,19 @@ class BaseHospitalScopedAdmin(admin.ModelAdmin):
                 raise PermissionDenied("You do not have active hospital access.")
 
             current_hospital_id = getattr(obj, "hospital_id", None)
-            if not current_hospital_id and len(user_hospitals) == 1:
-                obj.hospital_id = user_hospitals[0]
-                current_hospital_id = obj.hospital_id
+            if not current_hospital_id:
+                if len(user_hospitals) == 1:
+                    obj.hospital_id = user_hospitals[0]
+                    current_hospital_id = obj.hospital_id
+                else:
+                    raise PermissionDenied(
+                        "Please specify a hospital because you belong to multiple active hospitals."
+                    )
 
             if current_hospital_id not in user_hospitals:
                 raise PermissionDenied("You cannot save records for another hospital.")
 
         super().save_model(request, obj, form, change)
-
 
 @admin.register(TestCategory)
 class TestCategoryAdmin(BaseHospitalScopedAdmin):

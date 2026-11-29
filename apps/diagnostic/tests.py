@@ -6,8 +6,12 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase
 from rest_framework import status
 from rest_framework.test import APIClient
+from django.contrib.admin.sites import AdminSite
+from django.core.exceptions import PermissionDenied
+from django.test import RequestFactory
 
 from apps.core.models import ApprovalStatus, Employee, EmployeeRole, EmploymentStatus
+from apps.diagnostic.admin import TestCategoryAdmin
 from apps.diagnostic.models import (
     DiagnosticReport,
     DiagnosticTest,
@@ -184,6 +188,119 @@ class DiagnosticHospitalIsolationAndRBACTests(BaseDiagnosticTestCase):
         )
         self.assertIn(
             response.status_code,
+            [status.HTTP_400_BAD_REQUEST, status.HTTP_403_FORBIDDEN],
+        )
+
+    def test_internal_prescription_for_another_patient_is_rejected(self):
+        from django.apps import apps
+        from django.utils import timezone
+        import uuid
+
+        PatientVisit = apps.get_model("patients", "PatientVisit")
+        Consultation = apps.get_model("clinic", "Consultation")
+        Prescription = apps.get_model("clinic", "Prescription")
+
+        if not (PatientVisit and Consultation and Prescription):
+            self.skipTest("PatientVisit / Consultation / Prescription models unavailable")
+
+        visit_a2 = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a2,
+            visit_number=f"V-{uuid.uuid4().hex[:8].upper()}",
+            visit_date=timezone.now(),
+        )
+        consultation = Consultation.objects.first()
+        if not consultation:
+            self.skipTest("No Consultation fixture available")
+        consultation_a2 = Consultation.objects.create(
+            hospital=self.hospital_a,
+            patient_visit=visit_a2,
+            doctor=consultation.doctor,
+            complaints="Follow-up",
+        )
+        prescription_a2 = Prescription.objects.create(
+            hospital=self.hospital_a,
+            consultation=consultation_a2,
+            notes="Lab tests for patient_a2",
+        )
+
+        self.client.force_authenticate(user=self.doctor_a)
+        response = self.client.post(
+            "/api/diagnostic/test-orders/",
+            data={
+                "hospital_id": str(self.hospital_a.id),
+                "patient": str(self.patient_a.id),
+                "source_type": TestOrder.SourceType.INTERNAL_PRESCRIPTION,
+                "internal_prescription": str(prescription_a2.id),
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertIn(
+            response.status_code,
+            [status.HTTP_400_BAD_REQUEST, status.HTTP_403_FORBIDDEN],
+        )
+
+    def test_order_item_sets_price_and_rejects_cross_hospital_test(self):
+        order = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        category_a, _ = TestCategory.objects.get_or_create(
+            hospital_id=self.hospital_a.id,
+            name=f"Pathology-{uuid.uuid4().hex[:6]}",
+        )
+        test_a = DiagnosticTest.objects.create(
+            hospital_id=self.hospital_a.id,
+            category=category_a,
+            test_code=f"T-{uuid.uuid4().hex[:6].upper()}",
+            name="CBC",
+            price="650.00",
+            sample_type="Blood",
+            turnaround_hours=12,
+        )
+        category_b, _ = TestCategory.objects.get_or_create(
+            hospital_id=self.hospital_b.id,
+            name=f"Radiology-{uuid.uuid4().hex[:6]}",
+        )
+        test_b = DiagnosticTest.objects.create(
+            hospital_id=self.hospital_b.id,
+            category=category_b,
+            test_code=f"T-{uuid.uuid4().hex[:6].upper()}",
+            name="X-Ray",
+            price="900.00",
+            sample_type="None",
+            turnaround_hours=6,
+        )
+
+        self.client.force_authenticate(user=self.doctor_a)
+        ok_res = self.client.post(
+            "/api/diagnostic/test-order-items/",
+            data={
+                "hospital_id": str(self.hospital_a.id),
+                "test_order": str(order.id),
+                "diagnostic_test": str(test_a.id),
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(ok_res.status_code, status.HTTP_201_CREATED)
+        item = TestOrderItem.objects.get(id=ok_res.data["id"])
+        self.assertEqual(str(item.price_at_order), "650.00")
+
+        bad_res = self.client.post(
+            "/api/diagnostic/test-order-items/",
+            data={
+                "hospital_id": str(self.hospital_a.id),
+                "test_order": str(order.id),
+                "diagnostic_test": str(test_b.id),
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertIn(
+            bad_res.status_code,
             [status.HTTP_400_BAD_REQUEST, status.HTTP_403_FORBIDDEN],
         )
 
@@ -1531,3 +1648,55 @@ class DiagnosticReportAPIPermissionTests(TestCase):
         revoked_public_resp = self.client.get(f"/api/diagnostic/report-access/{raw_token}/")
         self.assertEqual(revoked_public_resp.status_code, 400)
 
+
+class DiagnosticAdminSecurityTests(TestCase):
+    def setUp(self):
+        self.site = AdminSite()
+        self.factory = RequestFactory()
+        self.admin = TestCategoryAdmin(TestCategory, self.site)
+
+        self.hospital_one = Hospital.objects.create(name="City Hospital One")
+        self.hospital_two = Hospital.objects.create(name="City Hospital Two")
+
+        self.tech_user = User.objects.create_user(
+            email="lab_tech_admin@example.com",
+            password="secret123",
+        )
+        Employee.objects.create(
+            user=self.tech_user,
+            hospital=self.hospital_one,
+            employee_id=f"EMP-{uuid.uuid4().hex[:8]}",
+            role=EmployeeRole.LAB_TECHNICIAN,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        )
+
+        self.multi_user = User.objects.create_user(
+            email="multi_hosp_doc@example.com",
+            password="secret123",
+        )
+        for hosp in (self.hospital_one, self.hospital_two):
+            Employee.objects.create(
+                user=self.multi_user,
+                hospital=hosp,
+                employee_id=f"EMP-{uuid.uuid4().hex[:8]}",
+                role=EmployeeRole.DOCTOR,
+                approval_status=ApprovalStatus.APPROVED,
+                employment_status=EmploymentStatus.ACTIVE,
+            )
+
+    def test_non_admin_role_cannot_delete_in_admin(self):
+        category = TestCategory.objects.create(
+            hospital_id=self.hospital_one.id,
+            name="Hematology",
+        )
+        request = self.factory.get("/admin/diagnostic/testcategory/")
+        request.user = self.tech_user
+        self.assertFalse(self.admin.has_delete_permission(request, obj=category))
+
+    def test_multi_hospital_employee_without_hospital_raises_permission_denied(self):
+        category = TestCategory(name="Radiology")
+        request = self.factory.post("/admin/diagnostic/testcategory/add/")
+        request.user = self.multi_user
+        with self.assertRaises(PermissionDenied):
+            self.admin.save_model(request, category, form=None, change=False)
