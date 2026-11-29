@@ -1,0 +1,438 @@
+{
+  "info": {
+    "name": "HMS - Diagnostic",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "http://localhost:8001"
+    },
+    {
+      "key": "hospital_id",
+      "value": ""
+    },
+    {
+      "key": "patient_id",
+      "value": ""
+    },
+    {
+      "key": "order_id",
+      "value": ""
+    },
+    {
+      "key": "order_item_id",
+      "value": ""
+    },
+    {
+      "key": "report_id",
+      "value": ""
+    },
+    {
+      "key": "invoice_id",
+      "value": ""
+    },
+    {
+      "key": "department_id",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "Orders & Clinic/Patient",
+      "item": [
+        {
+          "name": "List Patient Diagnostic Orders",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Hospital-Id",
+                "value": "{{hospital_id}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/diagnostic/test-orders/?patient={{patient_id}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "diagnostic",
+                "test-orders"
+              ],
+              "query": [
+                {
+                  "key": "patient",
+                  "value": "{{patient_id}}"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Create Internal Prescription Order",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Hospital-Id",
+                "value": "{{hospital_id}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/diagnostic/test-orders/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "diagnostic",
+                "test-orders"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"hospital_id\": \"{{hospital_id}}\",\n  \"patient\": \"{{patient_id}}\",\n  \"source_type\": \"internal_prescription\",\n  \"internal_prescription\": \"\"\n}"
+            }
+          }
+        },
+        {
+          "name": "Attach Order to Invoice",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Hospital-Id",
+                "value": "{{hospital_id}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/diagnostic/test-orders/{{order_id}}/attach-to-invoice/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "diagnostic",
+                "test-orders",
+                "{{order_id}}",
+                "attach-to-invoice"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"invoice_id\": \"{{invoice_id}}\",\n  \"department_id\": \"{{department_id}}\"\n}"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Sample & Lab Results",
+      "item": [
+        {
+          "name": "Collect Sample",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Hospital-Id",
+                "value": "{{hospital_id}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/diagnostic/test-order-items/{{order_item_id}}/collect-sample/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "diagnostic",
+                "test-order-items",
+                "{{order_item_id}}",
+                "collect-sample"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            }
+          }
+        },
+        {
+          "name": "Create Test Result (Abnormal)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Hospital-Id",
+                "value": "{{hospital_id}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/diagnostic/test-results/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "diagnostic",
+                "test-results"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"hospital_id\": \"{{hospital_id}}\",\n  \"test_order_item\": \"{{order_item_id}}\",\n  \"parameter_name\": \"WBC\",\n  \"result_value\": \"18.5\",\n  \"unit\": \"10^9/L\",\n  \"reference_range\": \"4.0-11.0\",\n  \"flag\": \"abnormal\"\n}"
+            }
+          }
+        },
+        {
+          "name": "Filter Abnormal Results",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "X-Hospital-Id",
+                "value": "{{hospital_id}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/diagnostic/test-results/?flag=abnormal",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "diagnostic",
+                "test-results"
+              ],
+              "query": [
+                {
+                  "key": "flag",
+                  "value": "abnormal"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Reports & Delivery",
+      "item": [
+        {
+          "name": "Submit Report for Verification",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Hospital-Id",
+                "value": "{{hospital_id}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/diagnostic/diagnostic-reports/{{report_id}}/submit-for-verification/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "diagnostic",
+                "diagnostic-reports",
+                "{{report_id}}",
+                "submit-for-verification"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            }
+          }
+        },
+        {
+          "name": "Verify Report",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Hospital-Id",
+                "value": "{{hospital_id}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/diagnostic/diagnostic-reports/{{report_id}}/verify/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "diagnostic",
+                "diagnostic-reports",
+                "{{report_id}}",
+                "verify"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            }
+          }
+        },
+        {
+          "name": "Issue Report Access Token",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Hospital-Id",
+                "value": "{{hospital_id}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/diagnostic/diagnostic-reports/{{report_id}}/issue-access-token/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "diagnostic",
+                "diagnostic-reports",
+                "{{report_id}}",
+                "issue-access-token"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            }
+          }
+        },
+        {
+          "name": "Revoke Report Access Tokens",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Hospital-Id",
+                "value": "{{hospital_id}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/diagnostic/diagnostic-reports/{{report_id}}/revoke-access-tokens/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "diagnostic",
+                "diagnostic-reports",
+                "{{report_id}}",
+                "revoke-access-tokens"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            }
+          }
+        },
+        {
+          "name": "Record Report Delivery",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Hospital-Id",
+                "value": "{{hospital_id}}",
+                "type": "text"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/diagnostic/diagnostic-reports/{{report_id}}/record-delivery/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "diagnostic",
+                "diagnostic-reports",
+                "{{report_id}}",
+                "record-delivery"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"method\": \"digital\",\n  \"delivered_to\": \"Patient Portal\",\n  \"notes\": \"Delivered\"\n}"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
