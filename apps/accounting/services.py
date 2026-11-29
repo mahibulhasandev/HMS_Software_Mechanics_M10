@@ -285,21 +285,40 @@ def _create_payment_record(
 
     if paid_at is None:
         raise ValidationError("Payment time is required.")
+    try:
+        # Savepoint protects the outer request transaction.
+        with transaction.atomic():
+            return Payment.objects.create(
+                id=payment_id,
+                hospital_id=hospital_id,
+                invoice=invoice,
+                account=account,
+                received_by_hospital_user_id=receiver_id,
+                refunded_payment=refunded_payment,
+                amount=payment_amount,
+                method=method,
+                kind=kind,
+                status=status,
+                reference_no=reference_no.strip(),
+                paid_at=paid_at,
+            )
 
-    return Payment.objects.create(
-        id=payment_id,
-        hospital_id=hospital_id,
-        invoice=invoice,
-        account=account,
-        received_by_hospital_user_id=receiver_id,
-        refunded_payment=refunded_payment,
-        amount=payment_amount,
-        method=method,
-        kind=kind,
-        status=status,
-        reference_no=reference_no.strip(),
-        paid_at=paid_at,
-    )
+    except IntegrityError as exc:
+        cause = getattr(exc, "__cause__", None)
+        diag = getattr(cause, "diag", None)
+
+        constraint_name = getattr(
+            diag,
+            "constraint_name",
+            None,
+        )
+
+        if constraint_name == "uq_payment_completed_external_ref":
+            raise ValidationError(
+                "This electronic transaction reference "
+                "has already been used."
+            ) from exc
+        raise
 
 
 @transaction.atomic
@@ -795,11 +814,16 @@ def process_refund(
         )
 
     # Refund only from the original active account.
-    account = Account.objects.filter(
-        id=original.account_id,
-        hospital_id=hospital_id,
-        is_active=True,
-    ).first()
+    account = (
+        Account.objects
+        .select_for_update()
+        .filter(
+            id=original.account_id,
+            hospital_id=hospital_id,
+            is_active=True,
+        )
+        .first()
+    )
 
     if account is None:
         raise ValidationError(
@@ -1295,45 +1319,6 @@ def pay_expense(*, expense_id, hospital_id):
     )
 
     return ledger_entry
-
-# ============================================================
-# PAYMENT DATABASE ERROR HANDLING
-# ============================================================
-
-def _create_payment_record(**fields):
-    """
-    Create a Payment record and convert the known
-    duplicate electronic reference error into a
-    ValidationError.
-    """
-
-    try:
-        # Nested transaction creates a savepoint.
-        with transaction.atomic():
-            return Payment.objects.create(**fields)
-
-    except IntegrityError as exc:
-        cause = getattr(exc, "__cause__", None)
-        diag = getattr(cause, "diag", None)
-
-        constraint_name = getattr(
-            diag,
-            "constraint_name",
-            None,
-        )
-
-        if constraint_name == (
-            "uq_payment_completed_external_ref"
-        ):
-            raise ValidationError(
-                "This electronic transaction reference "
-                "has already been used."
-            ) from exc
-
-        # Preserve all unrelated database errors.
-        raise
-
-
 # ============================================================
 # PAID EXPENSE REVERSAL SERVICE
 # ============================================================
