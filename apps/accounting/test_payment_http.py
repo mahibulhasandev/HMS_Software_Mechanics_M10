@@ -363,6 +363,86 @@ class PaymentRefundHTTPTests(TestCase):
 
         self.assertEqual(Payment.objects.count(), 0)
 
+    def test_cross_hospital_payment_id_collision(self):
+        data = self.payment_data()
+
+        first = self.submit(
+            self.PAYMENT_URL, self.user_a, data
+        )
+        self.assertEqual(first.status_code, 200)
+
+        response = self.submit(
+            self.PAYMENT_URL,
+            self.user_b,
+            self.payment_data(
+                payment_id=data["payment_id"],
+                invoice_id=str(self.invoice_b.pk),
+                account_id=str(self.account_b.pk),
+                amount="80.00",
+                reference_no="PAY-B-COLLISION",
+            ),
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(Payment.objects.count(), 1)
+        self.assertEqual(Transaction.objects.count(), 1)
+
+        self.invoice_a.refresh_from_db()
+        self.invoice_b.refresh_from_db()
+
+        self.assertEqual(
+            self.invoice_a.amount_paid, Decimal("100.00")
+        )
+        self.assertEqual(
+            self.invoice_b.amount_paid, Decimal("0.00")
+        )
+
+    def test_cross_hospital_refund_id_collision(self):
+        first = self.submit(
+            self.PAYMENT_URL,
+            self.user_a,
+            self.payment_data(),
+        )
+        self.assertEqual(first.status_code, 200)
+
+        second = self.submit(
+            self.PAYMENT_URL,
+            self.user_b,
+            self.payment_data(
+                invoice_id=str(self.invoice_b.pk),
+                account_id=str(self.account_b.pk),
+                amount="80.00",
+                reference_no="PAY-B-REFUND-COLLISION",
+            ),
+        )
+        self.assertEqual(second.status_code, 200)
+
+        response = self.submit(
+            self.REFUND_URL,
+            self.user_b,
+            self.refund_data(
+                second.json()["payment"]["id"],
+                refund_id=first.json()["payment"]["id"],
+            ),
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(Payment.objects.count(), 2)
+        self.assertEqual(Transaction.objects.count(), 2)
+        self.assertEqual(
+            Payment.objects.filter(kind="refund").count(), 0
+        )
+
+        self.invoice_a.refresh_from_db()
+        self.invoice_b.refresh_from_db()
+
+        self.assertEqual(
+            self.invoice_a.amount_paid, Decimal("100.00")
+        )
+        self.assertEqual(
+            self.invoice_b.amount_paid, Decimal("80.00")
+        )
+
     def test_anonymous_and_no_membership_denied(self):
         for url in (self.PAYMENT_URL, self.REFUND_URL):
             with self.subTest(url=url):
