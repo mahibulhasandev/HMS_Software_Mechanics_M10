@@ -313,6 +313,11 @@ def _create_payment_record(
             None,
         )
 
+        if constraint_name == "payments_pkey":
+            raise ValidationError(
+                "Payment ID already used."
+            ) from exc
+
         if constraint_name == "uq_payment_completed_external_ref":
             raise ValidationError(
                 "This electronic transaction reference "
