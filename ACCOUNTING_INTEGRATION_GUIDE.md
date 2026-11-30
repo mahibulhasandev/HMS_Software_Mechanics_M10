@@ -351,3 +351,44 @@ frontend testing and full HMS integration testing
 remain outstanding.
 
 This document does not certify production readiness.
+
+## 16. Cross-Department Test Cleanup
+
+Accounting protects its financial ledger against TRUNCATE.
+
+Django TransactionTestCase uses database flushing during
+test teardown. This can conflict with ledger protection.
+
+A reusable test-only utility is available:
+
+    apps.accounting._test_ledger_cleanup.LedgerSafeCleanupMixin
+
+Use this mixin before TransactionTestCase in the
+test class inheritance order.
+
+The helper verifies the test database identity,
+temporarily disables only the ledger TRUNCATE trigger,
+performs cleanup, and restores trigger protection
+within a database transaction.
+
+Verification against develop e66b571:
+
+- Accounting: 355 passed.
+- Core: 39 passed.
+- Patients: 22 passed.
+- Doctors: 6 passed.
+- Diagnostic: 44 passed, 1 skipped.
+- Original develop Clinic: 58 passed.
+- Integrated Clinic cleanup adapter: 2 passed.
+
+The original integrated Clinic suite requires
+team-approved test class adaptation.
+
+Hospitals and Pharmacy had no discovered tests.
+
+Production migrations and security triggers are unchanged.
+
+Legacy database migration history remains incompatible
+with the new Core authentication model and requires
+a coordinated database migration strategy.
+
