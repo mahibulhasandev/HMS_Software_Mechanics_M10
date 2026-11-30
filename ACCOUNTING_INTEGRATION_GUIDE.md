@@ -391,4 +391,3 @@ Production migrations and security triggers are unchanged.
 Legacy database migration history remains incompatible
 with the new Core authentication model and requires
 a coordinated database migration strategy.
-
