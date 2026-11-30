@@ -1,4 +1,4 @@
-﻿from decimal import Decimal
+from decimal import Decimal
 
 from django.db import IntegrityError, transaction
 from django.utils import timezone
@@ -11,6 +11,7 @@ from rest_framework.views import APIView
 
 from .models import Invoice, InvoiceStatus
 from .permissions import AccountingRolePermission
+from .patient_billing import validate_patient_reference
 
 
 class InvoiceCreateSerializer(serializers.Serializer):
@@ -19,6 +20,9 @@ class InvoiceCreateSerializer(serializers.Serializer):
         allow_blank=False,
         trim_whitespace=True,
     )
+
+    patient_id = serializers.UUIDField(required=False, allow_null=True)
+    patient_visit_id = serializers.UUIDField(required=False, allow_null=True)
 
     def validate_invoice_number(self, value):
         hospital_id = self.context.get("hospital_id")
@@ -39,6 +43,9 @@ class InvoiceCreateSerializer(serializers.Serializer):
                 "unexpected_fields": sorted(unexpected)
             })
 
+        validate_patient_reference(
+            attrs.get("patient_id"), attrs.get("patient_visit_id")
+        )
         return attrs
 
 
@@ -101,6 +108,8 @@ class InvoiceListAPIView(APIView):
                 invoice = Invoice.objects.create(
                     hospital_id=request.accounting_hospital_id,
                     created_by_hospital_user_id=actor_uuid,
+                    patient_id=serializer.validated_data.get("patient_id"),
+                    patient_visit_id=serializer.validated_data.get("patient_visit_id"),
                     invoice_number=serializer.validated_data[
                         "invoice_number"
                     ],
@@ -135,6 +144,8 @@ class InvoiceListAPIView(APIView):
                 "invoice": {
                     "id": str(invoice.pk),
                     "invoice_number": invoice.invoice_number,
+                    "patient_id": str(invoice.patient_id) if invoice.patient_id else None,
+                    "patient_visit_id": str(invoice.patient_visit_id) if invoice.patient_visit_id else None,
                     "status": invoice.status,
                     "total": str(invoice.total),
                 },
