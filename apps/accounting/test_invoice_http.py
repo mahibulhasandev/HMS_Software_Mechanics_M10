@@ -185,6 +185,97 @@ class InvoiceListHTTPTests(TestCase):
         self.assertEqual(invoice.total, Decimal("500.00"))
         self.assertEqual(invoice.status, InvoiceStatus.DRAFT)
 
+    def test_invoice_accepts_maximum_subtotal(self):
+        invoice = self.invoice_a()
+        self.client.force_login(self.user_a)
+
+        for price in ("9999999999.98", "0.01"):
+            payload = self.item_payload()
+            payload.update(quantity=1, unit_price=price)
+
+            response = self.client.post(
+                self.action_url(invoice, "items"),
+                payload,
+                content_type="application/json",
+            )
+
+            self.assertEqual(
+                response.status_code, 201, response.content
+            )
+
+        invoice.refresh_from_db()
+
+        self.assertEqual(
+            invoice.subtotal, Decimal("9999999999.99")
+        )
+        self.assertEqual(
+            invoice.total, Decimal("9999999999.99")
+        )
+        self.assertEqual(invoice.items.count(), 2)
+
+    def test_invoice_subtotal_overflow_rolls_back_item(self):
+        invoice = self.invoice_a()
+        self.client.force_login(self.user_a)
+
+        payload = self.item_payload()
+        payload.update(
+            quantity=1, unit_price="9999999999.98"
+        )
+
+        first = self.client.post(
+            self.action_url(invoice, "items"),
+            payload,
+            content_type="application/json",
+        )
+
+        self.assertEqual(first.status_code, 201, first.content)
+
+        payload["unit_price"] = "0.02"
+
+        rejected = self.client.post(
+            self.action_url(invoice, "items"),
+            payload,
+            content_type="application/json",
+        )
+
+        self.assertEqual(
+            rejected.status_code, 400, rejected.content
+        )
+
+        invoice.refresh_from_db()
+
+        self.assertEqual(invoice.items.count(), 1)
+        self.assertEqual(
+            invoice.subtotal, Decimal("9999999999.98")
+        )
+        self.assertEqual(
+            invoice.total, Decimal("9999999999.98")
+        )
+        self.assertEqual(
+            invoice.status, InvoiceStatus.DRAFT
+        )
+
+        # A valid request must still succeed after rejection.
+        payload["unit_price"] = "0.01"
+
+        retry = self.client.post(
+            self.action_url(invoice, "items"),
+            payload,
+            content_type="application/json",
+        )
+
+        self.assertEqual(retry.status_code, 201, retry.content)
+
+        invoice.refresh_from_db()
+
+        self.assertEqual(invoice.items.count(), 2)
+        self.assertEqual(
+            invoice.subtotal, Decimal("9999999999.99")
+        )
+        self.assertEqual(
+            invoice.total, Decimal("9999999999.99")
+        )
+
     def test_issue_without_items_rejected(self):
         invoice = self.invoice_a()
         self.client.force_login(self.user_a)

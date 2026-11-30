@@ -60,6 +60,9 @@ def recalculate_invoice_totals(invoice_id, hospital_id):
 
     subtotal = result["subtotal"] or Decimal("0.00")
 
+    # Validate the aggregate against the database decimal limit.
+    Invoice._meta.get_field("subtotal").clean(subtotal, None)
+
     # Validate discount.
     if invoice.discount < Decimal("0.00"):
         raise ValidationError(
@@ -72,6 +75,8 @@ def recalculate_invoice_totals(invoice_id, hospital_id):
         )
 
     total = subtotal - invoice.discount
+
+    Invoice._meta.get_field("total").clean(total, None)
 
     # Protect against invalid paid amounts.
     if invoice.amount_paid > total:
