@@ -1,4 +1,8 @@
-from apps.accounting._test_helpers import create_test_user
+from apps.accounting._test_helpers import (
+    create_test_user,
+    create_test_membership,
+    set_test_membership_role,
+)
 from decimal import Decimal
 from uuid import uuid4
 
@@ -72,7 +76,7 @@ class InvoiceListHTTPTests(TestCase):
             (cls.user_b, cls.hospital_b, "accountant"),
             (cls.staff, cls.hospital_a, "staff"),
         ):
-            AccountingMembership.objects.create(
+            create_test_membership(
                 user=user,
                 hospital=hospital,
                 role=role,
@@ -367,9 +371,7 @@ class InvoiceListHTTPTests(TestCase):
                 )
 
     def test_admin_can_create_invoice(self):
-        AccountingMembership.objects.filter(
-            user=self.user_a
-        ).update(role="admin")
+        set_test_membership_role(user=self.user_a, role="admin")
 
         self.client.force_login(self.user_a)
 

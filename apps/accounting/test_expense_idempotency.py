@@ -1,4 +1,7 @@
-from apps.accounting._test_helpers import create_test_user
+from apps.accounting._test_helpers import (
+    create_test_user,
+    create_test_membership,
+)
 import json
 
 from concurrent.futures import ThreadPoolExecutor
@@ -69,7 +72,7 @@ def prepare_fixtures(target):
     email=f"idem_accountant_{suffix}@example.test",
 )
 
-        AccountingMembership.objects.create(
+        create_test_membership(
             user=user,
             hospital=hospital,
             role="accountant",
@@ -102,7 +105,7 @@ def prepare_fixtures(target):
     email=f"idem_{role}@example.test",
 )
 
-        AccountingMembership.objects.create(
+        create_test_membership(
             user=user,
             hospital=target.hospital_a,
             role=role,

@@ -1,4 +1,8 @@
-from apps.accounting._test_helpers import create_test_user
+from apps.accounting._test_helpers import (
+    create_test_user,
+    create_test_membership,
+    set_test_membership_role,
+)
 from base64 import b64encode
 
 from django.contrib.auth import get_user_model
@@ -60,7 +64,7 @@ class AccountingHTTPTests(TestCase):
             (cls.user_b, cls.hospital_b, "accountant"),
             (cls.staff, cls.hospital_a, "staff"),
         ):
-            AccountingMembership.objects.create(
+            create_test_membership(
                 user=user,
                 hospital=hospital,
                 role=role,
@@ -162,9 +166,7 @@ class AccountingHTTPTests(TestCase):
         self.assertEqual(account.hospital_id, self.hospital_a.pk)
 
     def test_admin_can_create_account(self):
-        AccountingMembership.objects.filter(
-            user=self.user_a
-        ).update(role="admin")
+        set_test_membership_role(user=self.user_a, role="admin")
 
         self.client.force_login(self.user_a)
 
@@ -315,9 +317,7 @@ class AccountingHTTPTests(TestCase):
 
     def test_category_admin_accountant_can_create(self):
         for role in ("accountant", "admin"):
-            AccountingMembership.objects.filter(
-                user=self.user_a
-            ).update(role=role)
+            set_test_membership_role(user=self.user_a, role=role)
 
             self.client.force_login(self.user_a)
 

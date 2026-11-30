@@ -1,4 +1,7 @@
-from apps.accounting._test_helpers import create_test_user
+from apps.accounting._test_helpers import (
+    create_test_user,
+    create_test_membership,
+)
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser
 from django.db import DatabaseError, connection, transaction
@@ -63,7 +66,7 @@ class AccountingMiddlewareSecurityTests(TestCase):
     def test_inactive_membership_denied(self):
         hospital = self.create_hospital("A")
 
-        AccountingMembership.objects.create(
+        create_test_membership(
             user=self.user,
             hospital=hospital,
             role=AccountingMembership.Role.ACCOUNTANT,
@@ -77,7 +80,7 @@ class AccountingMiddlewareSecurityTests(TestCase):
         hospital_a = self.create_hospital("A")
         hospital_b = self.create_hospital("B")
 
-        AccountingMembership.objects.create(
+        create_test_membership(
             user=self.user,
             hospital=hospital_a,
             role=AccountingMembership.Role.ACCOUNTANT,
@@ -89,7 +92,7 @@ class AccountingMiddlewareSecurityTests(TestCase):
             password="test-password-only",
         )
 
-        AccountingMembership.objects.create(
+        create_test_membership(
             user=other_user,
             hospital=hospital_b,
             role=AccountingMembership.Role.ACCOUNTANT,

@@ -1,4 +1,7 @@
-from apps.accounting._test_helpers import create_test_user
+from apps.accounting._test_helpers import (
+    create_test_user,
+    create_test_membership,
+)
 from datetime import timedelta
 from decimal import Decimal
 from uuid import uuid4
@@ -89,7 +92,7 @@ class TransactionHTTPTests(TestCase):
             (cls.staff, cls.hospital_a, "staff"),
         ):
 
-            AccountingMembership.objects.create(
+            create_test_membership(
                 user=user,
                 hospital=hospital,
                 role=role,

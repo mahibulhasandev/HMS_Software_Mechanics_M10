@@ -1,6 +1,7 @@
 from django.db import connection, transaction
 from django.http import JsonResponse
 
+from .access_policy import membership_is_authorized
 from .models import AccountingMembership
 
 
@@ -49,7 +50,22 @@ class AccountingHospitalContextMiddleware:
                             status=403,
                         )
 
+                    # The membership was resolved under RLS. Consult the
+                    # shared Core/Hospital tables with the normal DB role,
+                    # without granting hms_app access to those tables.
                     with connection.cursor() as cursor:
+                        cursor.execute("SET LOCAL ROLE NONE")
+
+                    if not membership_is_authorized(membership):
+                        return JsonResponse(
+                            {"detail": "Accounting access denied."},
+                            status=403,
+                        )
+
+                    # All accounting API work remains under the restricted
+                    # role and server-resolved tenant context.
+                    with connection.cursor() as cursor:
+                        cursor.execute("SET LOCAL ROLE hms_app")
                         cursor.execute(
                             "SELECT set_config('app.hospital_id', %s, true)",
                             [str(membership.hospital_id)],
