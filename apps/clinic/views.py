@@ -33,6 +33,7 @@ from apps.clinic.permissions import (
     get_hospital_id_from_request,
 )
 from apps.doctors.models import Doctor
+from apps.patients.services import generate_visit_number
 from apps.patients.permissions import get_active_employee_for_hospital, get_employee_model_and_enums
 from apps.patients.models import PatientVisit
 from apps.patients.serializers import PatientVisitSerializer
@@ -369,10 +370,12 @@ class AppointmentViewSet(viewsets.ModelViewSet):
                 # Validate status - only CONFIRMED appointments can be checked in
                 if appointment.status != Appointment.Status.CONFIRMED:
                     raise ValidationError({"status": "Only confirmed appointments can be checked in."})
-                # Create PatientVisit
+                # Create PatientVisit with concurrency-safe hospital/date visit_number
+                visit_number = generate_visit_number(appointment.hospital_id)
                 visit = PatientVisit.objects.create(
                     hospital=appointment.hospital,
                     patient=appointment.patient,
+                    visit_number=visit_number,
                     visit_type=PatientVisit.VisitType.OPD,
                     visit_date=timezone.now(),
                     status=PatientVisit.Status.REGISTERED,
@@ -381,6 +384,10 @@ class AppointmentViewSet(viewsets.ModelViewSet):
                 appointment.patient_visit = visit
                 appointment.status = Appointment.Status.CHECKED_IN
                 appointment.save()
+
+                from apps.workflow.integrations import on_visit_checked_in
+
+                on_visit_checked_in(appointment, visit)
         except Appointment.DoesNotExist:
             raise NotFound("Appointment not found for this hospital.")
 
@@ -572,10 +579,12 @@ class ConsultationViewSet(viewsets.ModelViewSet):
                 raise PermissionDenied("Doctors can only create consultations for their own doctor profile.")
 
         # BIZ-AUD-01: Concurrency Protection on Consultation Creation
-        # Lock PatientVisit with select_for_update inside an atomic transaction
-        # Re-check for duplicate consultation under the row lock to prevent race conditions
+        # Global lock order: WorkflowInstance -> PatientVisit -> Consultation
         with transaction.atomic():
             if patient_visit:
+                from apps.workflow.models import WorkflowInstance
+
+                WorkflowInstance.objects.select_for_update().filter(patient_visit_id=patient_visit.pk).first()
                 locked_visit = PatientVisit.objects.select_for_update().get(pk=patient_visit.pk)
                 if locked_visit.hospital_id != target_hospital.id:
                     raise ValidationError({"patient_visit": "Patient visit does not belong to the selected hospital."})
@@ -593,7 +602,11 @@ class ConsultationViewSet(viewsets.ModelViewSet):
                 if appointment.doctor_id != target_doctor.id:
                     raise PermissionDenied("Cannot create consultation for an appointment assigned to another doctor.")
 
-            serializer.save()
+            consultation = serializer.save()
+            from apps.workflow.integrations import on_consultation_started
+
+            actor_emp = None if user.is_superuser else get_active_employee_for_hospital(user, target_hospital.id)
+            on_consultation_started(consultation, actor_user=user, actor_employee=actor_emp)
 
     def perform_update(self, serializer):
         user = self.request.user
@@ -647,22 +660,36 @@ class ConsultationViewSet(viewsets.ModelViewSet):
                 raise PermissionDenied("Doctors can only complete their own consultations.")
 
         with transaction.atomic():
-            # Lock consultation, appointment, and visit
+            # Consistent global locking order: WorkflowInstance -> PatientVisit -> Consultation -> Appointment
+            from apps.workflow.models import WorkflowInstance
+            from apps.workflow.integrations import on_consultation_completed
+
+            if consultation.patient_visit_id:
+                WorkflowInstance.objects.select_for_update().filter(
+                    patient_visit_id=consultation.patient_visit_id
+                ).first()
+                PatientVisit.objects.select_for_update().get(pk=consultation.patient_visit_id)
+
             locked_consultation = Consultation.objects.select_for_update().get(pk=consultation.pk)
 
-            # Update linked Appointment
-            if locked_consultation.appointment:
-                appt = locked_consultation.appointment
+            locked_consultation.status = Consultation.Status.COMPLETED
+            if not locked_consultation.completed_at:
+                locked_consultation.completed_at = timezone.now()
+            locked_consultation.save(update_fields=["status", "completed_at", "updated_at"])
+
+            # Update linked Appointment (preserves Appointment lifecycle)
+            if locked_consultation.appointment_id:
+                appt = Appointment.objects.select_for_update().get(pk=locked_consultation.appointment_id)
                 if appt.status not in [Appointment.Status.CANCELLED, Appointment.Status.NO_SHOW]:
                     appt.status = Appointment.Status.COMPLETED
                     appt.save(update_fields=["status", "updated_at"])
 
-            # Update linked PatientVisit
-            if locked_consultation.patient_visit:
-                visit = locked_consultation.patient_visit
-                if visit.status != PatientVisit.Status.CANCELLED:
-                    visit.status = PatientVisit.Status.COMPLETED
-                    visit.save(update_fields=["status", "updated_at"])
+            actor_emp = None if user.is_superuser else get_active_employee_for_hospital(user, hospital_id)
+            on_consultation_completed(
+                locked_consultation,
+                actor_user=user,
+                actor_employee=actor_emp,
+            )
 
         serializer = self.get_serializer(locked_consultation)
         return Response({
@@ -1036,3 +1063,109 @@ class PrescriptionItemViewSet(viewsets.ModelViewSet):
                 raise PermissionDenied("Doctors can only delete items from their own prescriptions.")
 
         instance.delete()
+
+
+class DoctorQueueView(viewsets.ViewSet):
+    """
+    GET /api/clinic/doctor-queue/
+    WorkflowTask-backed consultation queue for Doctors, Nurses, and Hospital Admins:
+    - Hospital-scoped via X-Hospital-ID / hospital query param.
+    - Doctors see only their own assigned consultation tasks.
+    - Nurses, Hospital Admins, and Superusers see all tasks including unassigned walk-ins.
+    - Receptionists are denied.
+    """
+    authentication_classes = [SessionAuthentication]
+    permission_classes = [IsAuthenticated, IsClinicStaff]
+
+    def list(self, request):
+        from apps.core.models import DepartmentType
+        from apps.workflow.models import WorkflowTask
+
+        user = request.user
+        hospital_id = get_hospital_id_from_request(request, self)
+        if not hospital_id:
+            raise ValidationError({"hospital": "Hospital context is required."})
+
+        qs = (
+            WorkflowTask.objects.select_related(
+                "workflow",
+                "patient_visit",
+                "patient_visit__patient",
+                "patient_visit__appointment",
+                "patient_visit__appointment__doctor",
+                "assigned_employee",
+            )
+            .filter(
+                hospital_id=hospital_id,
+                department_type=DepartmentType.CLINICAL,
+                task_type=WorkflowTask.TaskType.CONSULTATION,
+            )
+            .order_by("created_at")
+        )
+
+        if not user.is_superuser:
+            employee = get_active_employee_for_hospital(user, hospital_id)
+            if not employee:
+                raise PermissionDenied("You are not authorized for this hospital.")
+            if employee.role == "receptionist":
+                raise PermissionDenied("Reception staff cannot access the clinical consultation queue.")
+            if employee.role == "doctor":
+                qs = qs.filter(assigned_employee=employee)
+
+        status_filter = request.query_params.get("status")
+        if status_filter == "waiting":
+            qs = qs.filter(status__in=[WorkflowTask.Status.PENDING, WorkflowTask.Status.READY])
+        elif status_filter:
+            qs = qs.filter(status=status_filter)
+
+        unassigned = request.query_params.get("unassigned")
+        if unassigned and unassigned.lower() in ("true", "1"):
+            qs = qs.filter(assigned_employee__isnull=True)
+
+        visit_ids = [t.patient_visit_id for t in qs]
+        consultations_by_visit = {
+            c.patient_visit_id: c
+            for c in Consultation.objects.select_related("doctor").filter(
+                hospital_id=hospital_id,
+                patient_visit_id__in=visit_ids,
+            )
+        }
+
+        results = []
+        for task in qs:
+            visit = task.patient_visit
+            patient = visit.patient
+            appt = getattr(visit, "appointment", None)
+            consultation = consultations_by_visit.get(visit.id)
+
+            assigned_doctor_id = None
+            if consultation and consultation.doctor_id:
+                assigned_doctor_id = str(consultation.doctor_id)
+            elif appt and appt.doctor_id:
+                assigned_doctor_id = str(appt.doctor_id)
+
+            results.append({
+                "task_id": str(task.id),
+                "workflow_id": str(task.workflow_id),
+                "workflow_task_status": task.status,
+                "is_required": task.is_required,
+                "assigned_employee_id": str(task.assigned_employee_id) if task.assigned_employee_id else None,
+                "assigned_doctor_id": assigned_doctor_id,
+                "patient_id": str(patient.id),
+                "patient_number": patient.patient_number,
+                "patient_name": patient.full_name,
+                "patient_gender": patient.gender,
+                "patient_date_of_birth": patient.date_of_birth.isoformat() if patient.date_of_birth else None,
+                "patient_visit_id": str(visit.id),
+                "visit_number": visit.visit_number,
+                "visit_type": visit.visit_type,
+                "visit_status": visit.status,
+                "check_in_time": visit.visit_date.isoformat() if visit.visit_date else None,
+                "appointment_id": str(appt.id) if appt else None,
+                "appointment_date": appt.appointment_date.isoformat() if appt else None,
+                "appointment_time": appt.appointment_time.isoformat() if appt else None,
+                "consultation_id": str(consultation.id) if consultation else None,
+                "consultation_status": consultation.status if consultation else None,
+            })
+
+        return Response(results, status=status.HTTP_200_OK)

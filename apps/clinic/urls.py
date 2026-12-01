@@ -5,6 +5,7 @@ from apps.clinic.views import (
     DoctorScheduleViewSet,
     AppointmentViewSet,
     DoctorAvailabilityView,
+    DoctorQueueView,
     ConsultationViewSet,
     DiagnosisViewSet,
     PrescriptionViewSet,
@@ -24,6 +25,11 @@ urlpatterns = [
         "clinic/doctors/<uuid:doctor_id>/available-slots/",
         DoctorAvailabilityView.as_view({"get": "list_slots"}),
         name="clinic-doctor-available-slots",
+    ),
+    path(
+        "clinic/doctor-queue/",
+        DoctorQueueView.as_view({"get": "list"}),
+        name="clinic-doctor-queue",
     ),
     path("", include(router.urls)),
 ]

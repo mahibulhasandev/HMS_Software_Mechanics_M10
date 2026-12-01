@@ -121,6 +121,19 @@ def dispense_prescription(
             {"prescription_id": "Cannot dispense medicines for an uncompleted consultation."}
         )
 
+    # Global lock order: WorkflowInstance -> PatientVisit -> MedicineBatch -> WorkflowTask
+    visit_id = (
+        prescription.consultation.patient_visit_id
+        if prescription.consultation_id
+        else None
+    )
+    if visit_id:
+        from apps.patients.models import PatientVisit
+        from apps.workflow.models import WorkflowInstance
+
+        WorkflowInstance.objects.select_for_update().filter(patient_visit_id=visit_id).first()
+        PatientVisit.objects.select_for_update().get(pk=visit_id)
+
     patient = prescription.patient
     if not patient:
         raise ValidationError(
@@ -296,5 +309,10 @@ def dispense_prescription(
             reference_number=sale.sale_number,
             notes=f"Dispensed for prescription {prescription.id}",
         )
+
+    from apps.workflow.integrations import on_pharmacy_dispensed
+
+    post_summary = get_prescription_dispensing_summary(prescription)
+    on_pharmacy_dispensed(sale, prescription, post_summary["status"])
 
     return sale

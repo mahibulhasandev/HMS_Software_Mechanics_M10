@@ -325,8 +325,20 @@ def attach_test_order_to_invoice(test_order, invoice_id, department_id):
 def sync_test_order_status(test_order_id, hospital_id):
     """
     Keep TestOrder.status synchronized with its TestOrderItem statuses
-    within the same hospital.
+    within the same hospital, and notify WorkflowOrchestrator.
     """
+    visit_id = (
+        TestOrder.objects.filter(id=test_order_id, hospital_id=hospital_id)
+        .values_list("patient_visit_id", flat=True)
+        .first()
+    )
+    if visit_id:
+        from apps.patients.models import PatientVisit
+        from apps.workflow.models import WorkflowInstance
+
+        WorkflowInstance.objects.select_for_update().filter(patient_visit_id=visit_id).first()
+        PatientVisit.objects.select_for_update().get(pk=visit_id)
+
     try:
         order = (
             TestOrder.objects.select_for_update()
@@ -366,4 +378,7 @@ def sync_test_order_status(test_order_id, hospital_id):
     if order.status != target_status:
         order.status = target_status
         order.save(update_fields=["status"])
+        from apps.workflow.integrations import on_diagnostic_order_status_changed
+
+        on_diagnostic_order_status_changed(order)
     return order

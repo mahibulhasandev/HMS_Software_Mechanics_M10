@@ -2,6 +2,7 @@ from rest_framework import viewsets
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.exceptions import ValidationError, PermissionDenied
+from django.db import transaction
 from django.db.models import ProtectedError
 from django.apps import apps
 
@@ -216,7 +217,11 @@ class PatientVisitViewSet(viewsets.ModelViewSet):
                 if not emp:
                     raise PermissionDenied("You are not an authorized staff member for this hospital.")
 
-        serializer.save()
+        with transaction.atomic():
+            visit = serializer.save()
+            from apps.workflow.integrations import on_walk_in_visit_created
+
+            on_walk_in_visit_created(visit)
 
     def perform_update(self, serializer):
         user = self.request.user
