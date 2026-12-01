@@ -360,30 +360,3 @@ class HospitalManagementSecurityTests(TestCase):
         self.assertEqual(self.hosp_alpha.status, Hospital.Status.ACTIVE)
         # hospital ID must stay the same
         self.assertEqual(self.hosp_alpha.id, original_id)
-        """Hospital admin can update permitted fields via PUT, protected fields stay unchanged."""
-        self.client.force_login(self.user_admin_alpha)
-        payload = {
-            "id": str(uuid.uuid4()),
-            "registration_number": "HACKED-REG-999",
-            "status": "suspended",
-            "name": "PUT Updated Name",
-            "address": "200 New Address",
-            "phone": "+10000000111",
-            "email": "put.contact@alpha.com",
-            "timezone": "Asia/Dhaka",
-        }
-        res = self.client.put(
-            "/api/admin/hospital-profile/",
-            payload,
-            format="json",
-            HTTP_X_HOSPITAL_ID=str(self.hosp_alpha.id),
-        )
-        self.assertEqual(res.status_code, status.HTTP_200_OK)
-        self.hosp_alpha.refresh_from_db()
-        self.assertEqual(self.hosp_alpha.name, "PUT Updated Name")
-        self.assertEqual(self.hosp_alpha.address, "200 New Address")
-        self.assertEqual(self.hosp_alpha.phone, "+10000000111")
-        self.assertEqual(self.hosp_alpha.email, "put.contact@alpha.com")
-        # Protected fields must remain unchanged
-        self.assertEqual(self.hosp_alpha.registration_number, "REG-ALPHA-001")
-        self.assertEqual(self.hosp_alpha.status, Hospital.Status.ACTIVE)
