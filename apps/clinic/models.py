@@ -176,6 +176,10 @@ class Appointment(models.Model):
 
 class Consultation(models.Model):
 
+    class Status(models.TextChoices):
+        IN_PROGRESS = "in_progress", "In Progress"
+        COMPLETED = "completed", "Completed"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
 
     hospital = models.ForeignKey(
@@ -210,6 +214,14 @@ class Consultation(models.Model):
 
     follow_up_date = models.DateField(null=True, blank=True)
 
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.IN_PROGRESS,
+        db_index=True,
+    )
+    completed_at = models.DateTimeField(null=True, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -219,6 +231,7 @@ class Consultation(models.Model):
         indexes = [
             models.Index(fields=["hospital", "created_at"]),
             models.Index(fields=["doctor", "created_at"]),
+            models.Index(fields=["hospital", "status"]),
         ]
 
     def clean(self):
@@ -240,10 +253,13 @@ class Consultation(models.Model):
     @property
     def is_completed(self):
         """
-        Reliable completion-state check:
-        A consultation is completed if either its linked appointment or patient visit is COMPLETED.
+        Authoritative completion-state check:
+        1. Consultation.status == COMPLETED (primary authoritative state)
+        2. Fallback for legacy/fixture records: linked Appointment or PatientVisit is COMPLETED.
         Handles walk-in consultations where appointment is None.
         """
+        if self.status == self.Status.COMPLETED:
+            return True
         if self.appointment_id and self.appointment.status == Appointment.Status.COMPLETED:
             return True
         if self.patient_visit_id and self.patient_visit.status == "completed":

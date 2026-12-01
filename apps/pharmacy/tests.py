@@ -673,3 +673,73 @@ class PharmacyClinicIntegrationTestCase(TestCase):
             HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
         )
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    # ==========================================================================
+    # 9. COMPLETED CONSULTATION WITH IN_PROGRESS VISIT (PHASE 1)
+    # ==========================================================================
+
+    def test_pharmacy_visibility_and_dispense_for_completed_walkin_consultation_with_in_progress_visit(self):
+        """
+        A completed walk-in consultation (consultation.status == 'completed', appointment=None)
+        with PatientVisit.status == IN_PROGRESS is visible in completed_only=true and can be dispensed.
+        """
+        walkin_visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-WALKIN-PHARM-001",
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        walkin_consultation = Consultation.objects.create(
+            hospital=self.hospital_a,
+            patient_visit=walkin_visit,
+            doctor=self.doc_profile_a,
+            appointment=None,
+            complaints="Walk-in fever",
+            advice="Take paracetamol",
+            status=Consultation.Status.COMPLETED,
+            completed_at=timezone.now(),
+        )
+        walkin_prescription = Prescription.objects.create(
+            hospital=self.hospital_a,
+            consultation=walkin_consultation,
+            notes="Walk-in Rx",
+        )
+        walkin_item = PrescriptionItem.objects.create(
+            hospital=self.hospital_a,
+            prescription=walkin_prescription,
+            medicine_id=self.med_para.id,
+            dosage="500mg",
+            frequency="PRN",
+            duration_days=3,
+            quantity=5,
+            instructions="After meal",
+        )
+
+        self.client.force_login(self.user_pharm_a)
+
+        list_res = self.client.get(
+            "/api/pharmacy/prescriptions/?completed_only=true",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(list_res.status_code, status.HTTP_200_OK)
+        results = list_res.data["results"] if isinstance(list_res.data, dict) and "results" in list_res.data else list_res.data
+        returned_ids = {str(row["id"]) for row in results}
+        self.assertIn(str(walkin_prescription.id), returned_ids)
+
+        dispense_res = self.client.post(
+            "/api/pharmacy/prescriptions/dispense/",
+            {
+                "prescription_id": str(walkin_prescription.id),
+                "items": [
+                    {
+                        "prescription_item_id": str(walkin_item.id),
+                        "batch_id": str(self.batch_para_1.id),
+                        "quantity": 5,
+                    }
+                ],
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(dispense_res.status_code, status.HTTP_201_CREATED, dispense_res.data)

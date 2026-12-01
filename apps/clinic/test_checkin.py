@@ -1,10 +1,12 @@
 import datetime
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 from django.test import TestCase, TransactionTestCase
 from django.contrib.auth import get_user_model
 from django.utils import timezone
-from django.db import IntegrityError
+from django.db import IntegrityError, connections
 from rest_framework import status
 from rest_framework.test import APIClient
 
@@ -16,7 +18,7 @@ from apps.core.models import (
     ApprovalStatus,
 )
 from apps.doctors.models import Doctor, DoctorDepartment
-from apps.patients.models import Patient, PatientVisit
+from apps.patients.models import Patient, PatientVisit, PatientVisitSequence
 from apps.clinic.models import Appointment
 
 User = get_user_model()
@@ -520,3 +522,138 @@ class PatientCheckInConcurrencyAndRollbackTests(TransactionTestCase):
         self.assertEqual(visits.count(), 1)
         self.assertEqual(res1.data["patient_visit"]["id"], str(visits.first().id))
         self.assertEqual(res2.data["patient_visit"]["id"], str(visits.first().id))
+
+    def test_multiple_checkins_produce_sequential_visit_numbers(self):
+        """Multiple check-ins in the same hospital produce sequential VIS-YYYYMMDD-0001, 0002."""
+        today = timezone.localdate()
+        today_str = today.strftime("%Y%m%d")
+
+        patient2 = Patient.objects.create(
+            hospital=self.hospital,
+            patient_number="PAT-TX-002",
+            first_name="Karim",
+            last_name="Uddin",
+            gender="male",
+            phone="01811111189",
+            date_of_birth=datetime.date(1995, 5, 5),
+        )
+        appt1 = Appointment.objects.create(
+            hospital=self.hospital,
+            doctor=self.doctor,
+            patient=self.patient,
+            appointment_date=today,
+            appointment_time=datetime.time(9, 0),
+            status=Appointment.Status.CONFIRMED,
+        )
+        appt2 = Appointment.objects.create(
+            hospital=self.hospital,
+            doctor=self.doctor,
+            patient=patient2,
+            appointment_date=today,
+            appointment_time=datetime.time(9, 30),
+            status=Appointment.Status.CONFIRMED,
+        )
+
+        self.client.force_authenticate(user=self.user_rec)
+        res1 = self.client.post(
+            f"/api/clinic/appointments/{appt1.id}/check-in/",
+            HTTP_X_HOSPITAL_ID=str(self.hospital.id),
+        )
+        res2 = self.client.post(
+            f"/api/clinic/appointments/{appt2.id}/check-in/",
+            HTTP_X_HOSPITAL_ID=str(self.hospital.id),
+        )
+
+        self.assertEqual(res1.status_code, status.HTTP_200_OK)
+        self.assertEqual(res2.status_code, status.HTTP_200_OK)
+        self.assertEqual(res1.data["patient_visit"]["visit_number"], f"VIS-{today_str}-0001")
+        self.assertEqual(res2.data["patient_visit"]["visit_number"], f"VIS-{today_str}-0002")
+
+        seq = PatientVisitSequence.objects.get(hospital=self.hospital, sequence_date=today)
+        self.assertEqual(seq.last_number, 2)
+
+    def test_repeated_checkin_idempotency_does_not_increment_sequence(self):
+        """Repeated check-in on an already checked-in appointment must not consume a sequence number."""
+        today = timezone.localdate()
+        today_str = today.strftime("%Y%m%d")
+
+        appt = Appointment.objects.create(
+            hospital=self.hospital,
+            doctor=self.doctor,
+            patient=self.patient,
+            appointment_date=today,
+            appointment_time=datetime.time(10, 0),
+            status=Appointment.Status.CONFIRMED,
+        )
+
+        self.client.force_authenticate(user=self.user_rec)
+        res1 = self.client.post(
+            f"/api/clinic/appointments/{appt.id}/check-in/",
+            HTTP_X_HOSPITAL_ID=str(self.hospital.id),
+        )
+        res2 = self.client.post(
+            f"/api/clinic/appointments/{appt.id}/check-in/",
+            HTTP_X_HOSPITAL_ID=str(self.hospital.id),
+        )
+
+        self.assertEqual(res1.status_code, status.HTTP_200_OK)
+        self.assertEqual(res2.status_code, status.HTTP_200_OK)
+        self.assertEqual(res1.data["patient_visit"]["visit_number"], f"VIS-{today_str}-0001")
+        self.assertEqual(res2.data["patient_visit"]["visit_number"], f"VIS-{today_str}-0001")
+
+        seq = PatientVisitSequence.objects.get(hospital=self.hospital, sequence_date=today)
+        self.assertEqual(seq.last_number, 1)
+
+    def test_concurrent_checkins_generate_distinct_sequential_visit_numbers(self):
+        """Simultaneous check-ins on PostgreSQL produce distinct sequential visit_numbers with zero collisions."""
+        today = timezone.localdate()
+        today_str = today.strftime("%Y%m%d")
+        num_workers = 4
+
+        appointments = []
+        for idx in range(num_workers):
+            p = Patient.objects.create(
+                hospital=self.hospital,
+                patient_number=f"PAT-CONC-{idx}",
+                first_name=f"Concurrent{idx}",
+                last_name="Patient",
+                gender="male",
+                phone=f"0182222220{idx}",
+                date_of_birth=datetime.date(1990, 1, 1),
+            )
+            appt = Appointment.objects.create(
+                hospital=self.hospital,
+                doctor=self.doctor,
+                patient=p,
+                appointment_date=today,
+                appointment_time=datetime.time(11, idx * 10),
+                status=Appointment.Status.CONFIRMED,
+            )
+            appointments.append(appt)
+
+        barrier = threading.Barrier(num_workers)
+
+        def worker(appt_id):
+            client = APIClient()
+            client.force_authenticate(user=self.user_rec)
+            try:
+                barrier.wait(timeout=10)
+                return client.post(
+                    f"/api/clinic/appointments/{appt_id}/check-in/",
+                    HTTP_X_HOSPITAL_ID=str(self.hospital.id),
+                )
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=num_workers) as executor:
+            responses = list(executor.map(worker, [a.id for a in appointments]))
+
+        for res in responses:
+            self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+        visit_numbers = {res.data["patient_visit"]["visit_number"] for res in responses}
+        expected_numbers = {f"VIS-{today_str}-{i:04d}" for i in range(1, num_workers + 1)}
+        self.assertEqual(visit_numbers, expected_numbers)
+
+        seq = PatientVisitSequence.objects.get(hospital=self.hospital, sequence_date=today)
+        self.assertEqual(seq.last_number, num_workers)

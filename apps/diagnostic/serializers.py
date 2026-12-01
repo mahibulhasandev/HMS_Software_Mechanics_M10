@@ -1,5 +1,7 @@
 from rest_framework import serializers
 
+from apps.patients.models import PatientVisit
+
 from .models import (
     DiagnosticReport,
     DiagnosticTest,
@@ -235,6 +237,16 @@ class TestOrderSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({
                     "external_prescription_reference": "Provide details for the external prescription."
                 })
+
+        if visit and (
+            not self.instance
+            or ("patient_visit" in attrs and attrs["patient_visit"] != self.instance.patient_visit)
+        ):
+            if visit.status in (PatientVisit.Status.COMPLETED, PatientVisit.Status.CANCELLED):
+                raise serializers.ValidationError({
+                    "patient_visit": f"Cannot create a diagnostic test order for a {visit.status} patient visit."
+                })
+
         return attrs
 
     def create(self, validated_data):

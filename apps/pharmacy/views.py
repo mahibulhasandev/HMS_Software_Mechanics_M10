@@ -200,7 +200,8 @@ class PharmacyPrescriptionViewSet(viewsets.ReadOnlyModelViewSet):
         completed_only = self.request.query_params.get("completed_only", "true").lower() in ("true", "1")
         if completed_only:
             qs = qs.filter(
-                models.Q(consultation__appointment__status="completed")
+                models.Q(consultation__status="completed")
+                | models.Q(consultation__appointment__status="completed")
                 | models.Q(consultation__patient_visit__status="completed")
             )
 

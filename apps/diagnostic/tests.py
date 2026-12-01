@@ -2475,3 +2475,105 @@ class DiagnosticAdminSecurityTests(TestCase):
             (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND),
         )
 
+
+class TestOrderVisitLifecycleSafetyTests(TestCase):
+    """Phase 1.1: Prevent TestOrder creation on COMPLETED or CANCELLED PatientVisits."""
+
+    def setUp(self):
+        from apps.patients.models import PatientVisit
+
+        self.PatientVisit = PatientVisit
+        self.hospital = Hospital.objects.create(
+            name="Diagnostic Safety Hospital",
+            address="Dhaka",
+            phone="+8801711111999",
+            email="diag_safety@example.com",
+        )
+        self.patient = Patient.objects.create(
+            hospital=self.hospital,
+            patient_number="PAT-DIAG-SAFE-01",
+            first_name="Nadia",
+            gender=Patient.Gender.FEMALE,
+            phone="+8801722222999",
+        )
+        self.tech_user = User.objects.create_user(
+            email="tech_safety@example.com",
+            password="Password123!",
+        )
+        Employee.objects.create(
+            user=self.tech_user,
+            hospital=self.hospital,
+            employee_id="TECH-SAFE-01",
+            role=EmployeeRole.LAB_TECHNICIAN,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.tech_user)
+
+    def test_test_order_creation_on_completed_visit_rejected(self):
+        completed_visit = self.PatientVisit.objects.create(
+            hospital=self.hospital,
+            patient=self.patient,
+            visit_number="VIS-DIAG-COMP-01",
+            visit_date=timezone.now(),
+            status=self.PatientVisit.Status.COMPLETED,
+        )
+        res = self.client.post(
+            "/api/diagnostic/test-orders/",
+            {
+                "hospital_id": str(self.hospital.id),
+                "patient": str(self.patient.id),
+                "patient_visit": str(completed_visit.id),
+                "source_type": TestOrder.SourceType.SELF_REQUEST,
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital.id),
+        )
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("patient_visit", res.data)
+
+    def test_test_order_creation_on_cancelled_visit_rejected(self):
+        cancelled_visit = self.PatientVisit.objects.create(
+            hospital=self.hospital,
+            patient=self.patient,
+            visit_number="VIS-DIAG-CANC-01",
+            visit_date=timezone.now(),
+            status=self.PatientVisit.Status.CANCELLED,
+        )
+        res = self.client.post(
+            "/api/diagnostic/test-orders/",
+            {
+                "hospital_id": str(self.hospital.id),
+                "patient": str(self.patient.id),
+                "patient_visit": str(cancelled_visit.id),
+                "source_type": TestOrder.SourceType.SELF_REQUEST,
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital.id),
+        )
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("patient_visit", res.data)
+
+    def test_test_order_creation_on_in_progress_visit_succeeds(self):
+        active_visit = self.PatientVisit.objects.create(
+            hospital=self.hospital,
+            patient=self.patient,
+            visit_number="VIS-DIAG-ACT-01",
+            visit_date=timezone.now(),
+            status=self.PatientVisit.Status.IN_PROGRESS,
+        )
+        res = self.client.post(
+            "/api/diagnostic/test-orders/",
+            {
+                "hospital_id": str(self.hospital.id),
+                "patient": str(self.patient.id),
+                "patient_visit": str(active_visit.id),
+                "source_type": TestOrder.SourceType.SELF_REQUEST,
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital.id),
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
+        self.assertEqual(TestOrder.objects.filter(patient_visit=active_visit).count(), 1)
+

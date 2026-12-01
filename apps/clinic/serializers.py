@@ -557,6 +557,8 @@ class ConsultationSerializer(serializers.ModelSerializer):
             "examination_notes",
             "advice",
             "follow_up_date",
+            "status",
+            "completed_at",
             "is_completed",
             "diagnoses",
             "prescriptions",
@@ -571,6 +573,8 @@ class ConsultationSerializer(serializers.ModelSerializer):
             "patient_gender",
             "patient_dob",
             "doctor_name",
+            "status",
+            "completed_at",
             "is_completed",
             "diagnoses",
             "prescriptions",
@@ -629,10 +633,14 @@ class ConsultationSerializer(serializers.ModelSerializer):
                 "doctor": f"Doctor status is '{doctor.status}'. Consultations can only be conducted by active doctors."
             })
 
-        # PatientVisit status check - cannot consult cancelled visits
+        # PatientVisit status check - cannot consult cancelled or completed visits
         if patient_visit.status == PatientVisit.Status.CANCELLED:
             raise serializers.ValidationError({
                 "patient_visit": "Cannot create consultation for a cancelled patient visit."
+            })
+        if not self.instance and patient_visit.status == PatientVisit.Status.COMPLETED:
+            raise serializers.ValidationError({
+                "patient_visit": "Cannot create consultation for an already completed patient visit."
             })
 
         # Duplicate active consultation prevention:

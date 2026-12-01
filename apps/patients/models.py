@@ -264,3 +264,44 @@ class PatientVisit(models.Model):
 
     def __str__(self):
         return f"{self.visit_number} - {self.patient}"
+
+
+class PatientVisitSequence(models.Model):
+    """
+    Per-hospital, per-day atomic counter for generating unique PatientVisit.visit_number values.
+    Locked via select_for_update() inside transaction.atomic() during visit creation.
+    """
+
+    id = models.UUIDField(
+        primary_key=True,
+        default=uuid.uuid4,
+        editable=False,
+    )
+
+    hospital = models.ForeignKey(
+        "hospitals.Hospital",
+        on_delete=models.PROTECT,
+        related_name="visit_sequences",
+    )
+
+    sequence_date = models.DateField()
+
+    last_number = models.PositiveIntegerField(
+        default=0,
+    )
+
+    updated_at = models.DateTimeField(
+        auto_now=True,
+    )
+
+    class Meta:
+        db_table = "patient_visit_sequences"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["hospital", "sequence_date"],
+                name="uq_visit_seq_hospital_date",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.hospital_id} | {self.sequence_date} -> {self.last_number}"
