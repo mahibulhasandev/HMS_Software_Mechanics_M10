@@ -2009,7 +2009,7 @@ class DiagnosticReportAPIPermissionTests(TestCase):
         self.active_item.refresh_from_db()
         self.assertEqual(self.active_item.status, TestOrderItem.Status.SAMPLE_COLLECTED)
 
-        # attach-to-invoice: NURSE forbidden (403), ACCOUNTANT allowed (200)
+        # attach-to-invoice: NURSE forbidden (403), ACCOUNTANT allowed (200) on DRAFT invoice
         invoice = Invoice.objects.create(
             hospital_id=self.hospital_id,
             created_by_hospital_user_id=uuid.uuid4(),
@@ -2018,7 +2018,7 @@ class DiagnosticReportAPIPermissionTests(TestCase):
             discount=Decimal("0.00"),
             total=Decimal("0.00"),
             amount_paid=Decimal("0.00"),
-            status=InvoiceStatus.ISSUED,
+            status=InvoiceStatus.DRAFT,
             issued_at=timezone.now(),
         )
         from django.apps import apps
@@ -2296,7 +2296,7 @@ class DiagnosticReportAPIPermissionTests(TestCase):
         bad_resp = self.client.post(url, data={}, format="json", **headers)
         self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST)
 
-        # Attach to an unpaid ISSUED invoice
+        # Attach to an unpaid DRAFT invoice, then issue it
         invoice = Invoice.objects.create(
             hospital_id=self.hospital_id,
             patient_id=order.patient_id,
@@ -2306,7 +2306,7 @@ class DiagnosticReportAPIPermissionTests(TestCase):
             discount=Decimal("0.00"),
             total=Decimal("0.00"),
             amount_paid=Decimal("0.00"),
-            status=InvoiceStatus.ISSUED,
+            status=InvoiceStatus.DRAFT,
             issued_at=timezone.now(),
         )
         attach_resp = self.client.post(
@@ -2318,6 +2318,8 @@ class DiagnosticReportAPIPermissionTests(TestCase):
         self.assertEqual(attach_resp.status_code, status.HTTP_200_OK, msg=str(attach_resp.data))
         invoice.refresh_from_db()
         self.assertEqual(invoice.total, Decimal("750.00"))
+        invoice.status = InvoiceStatus.ISSUED
+        invoice.save(update_fields=["status"])
 
         report = DiagnosticReport.objects.create(
             hospital_id=self.hospital_id,
