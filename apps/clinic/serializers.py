@@ -2,7 +2,14 @@ import datetime
 from django.utils import timezone
 from rest_framework import serializers
 
-from apps.clinic.models import DoctorSchedule, Appointment, Consultation, Diagnosis
+from apps.clinic.models import (
+    DoctorSchedule,
+    Appointment,
+    Consultation,
+    Diagnosis,
+    Prescription,
+    PrescriptionItem,
+)
 from apps.doctors.models import Doctor
 from apps.patients.models import Patient, PatientVisit
 
@@ -304,6 +311,223 @@ class DiagnosisSerializer(serializers.ModelSerializer):
         return attrs
 
 
+class PrescriptionItemSerializer(serializers.ModelSerializer):
+    medicine_name = serializers.SerializerMethodField(read_only=True)
+    medicine_generic_name = serializers.SerializerMethodField(read_only=True)
+    is_completed = serializers.SerializerMethodField(read_only=True)
+
+    class Meta:
+        model = PrescriptionItem
+        fields = [
+            "id",
+            "hospital",
+            "prescription",
+            "medicine_id",
+            "medicine_name",
+            "medicine_generic_name",
+            "dosage",
+            "frequency",
+            "duration_days",
+            "quantity",
+            "instructions",
+            "is_completed",
+        ]
+        read_only_fields = [
+            "id",
+            "medicine_name",
+            "medicine_generic_name",
+            "is_completed",
+        ]
+
+    def get_is_completed(self, obj):
+        return obj.is_completed
+
+    def get_medicine_name(self, obj):
+        if obj.medicine_id:
+            try:
+                from apps.pharmacy.models import Medicine
+                med = Medicine.objects.filter(id=obj.medicine_id, hospital_id=obj.hospital_id).first()
+                return med.name if med else ""
+            except Exception:
+                return ""
+        return ""
+
+    def get_medicine_generic_name(self, obj):
+        if obj.medicine_id:
+            try:
+                from apps.pharmacy.models import Medicine
+                med = Medicine.objects.filter(id=obj.medicine_id, hospital_id=obj.hospital_id).first()
+                return med.generic_name if med else ""
+            except Exception:
+                return ""
+        return ""
+
+    def validate_duration_days(self, value):
+        if value < 1:
+            raise serializers.ValidationError("Duration days must be at least 1.")
+        return value
+
+    def validate_quantity(self, value):
+        if value < 1:
+            raise serializers.ValidationError("Quantity must be at least 1.")
+        return value
+
+    def validate_dosage(self, value):
+        if not value or not str(value).strip():
+            raise serializers.ValidationError("Dosage is required and cannot be blank.")
+        return str(value).strip()
+
+    def validate_frequency(self, value):
+        if not value or not str(value).strip():
+            raise serializers.ValidationError("Frequency is required and cannot be blank.")
+        return str(value).strip()
+
+    def validate(self, attrs):
+        hospital = attrs.get("hospital", getattr(self.instance, "hospital", None))
+        prescription = attrs.get("prescription", getattr(self.instance, "prescription", None))
+        medicine_id = attrs.get("medicine_id", getattr(self.instance, "medicine_id", None))
+
+        if not hospital:
+            raise serializers.ValidationError({"hospital": "Hospital is required."})
+        if not prescription:
+            raise serializers.ValidationError({"prescription": "Prescription is required."})
+
+        # Re-parenting prevention
+        if self.instance:
+            if "prescription" in attrs and attrs["prescription"] != self.instance.prescription:
+                raise serializers.ValidationError({
+                    "prescription": "Cannot change prescription reference of an existing prescription item."
+                })
+            if "hospital" in attrs and attrs["hospital"] != self.instance.hospital:
+                raise serializers.ValidationError({
+                    "hospital": "Cannot change hospital of an existing prescription item."
+                })
+
+        # Hospital consistency
+        if prescription.hospital_id != hospital.id:
+            raise serializers.ValidationError({
+                "prescription": "Prescription does not belong to the specified hospital."
+            })
+
+        # Completed consultation check
+        if prescription.is_completed:
+            raise serializers.ValidationError({
+                "non_field_errors": ["Cannot add or edit prescription items on a completed consultation."]
+            })
+
+        # Pharmacy Medicine validation if medicine_id is provided
+        if medicine_id:
+            try:
+                from apps.pharmacy.models import Medicine
+                med = Medicine.objects.filter(id=medicine_id).first()
+                if not med:
+                    raise serializers.ValidationError({
+                        "medicine_id": f"Medicine with ID '{medicine_id}' does not exist."
+                    })
+                if med.hospital_id != hospital.id:
+                    raise serializers.ValidationError({
+                        "medicine_id": "Selected medicine does not belong to the specified hospital."
+                    })
+                if hasattr(med, "is_active") and not med.is_active:
+                    raise serializers.ValidationError({
+                        "medicine_id": "Selected medicine is inactive and cannot be prescribed."
+                    })
+            except serializers.ValidationError:
+                raise
+            except Exception:
+                pass
+
+        return attrs
+
+
+class PrescriptionSerializer(serializers.ModelSerializer):
+    doctor_id = serializers.UUIDField(source="consultation.doctor_id", read_only=True)
+    doctor_name = serializers.CharField(source="consultation.doctor.full_name", read_only=True)
+    patient_id = serializers.UUIDField(source="consultation.patient_visit.patient_id", read_only=True)
+    patient_name = serializers.SerializerMethodField(read_only=True)
+    patient_number = serializers.CharField(
+        source="consultation.patient_visit.patient.patient_number", read_only=True
+    )
+    is_completed = serializers.SerializerMethodField(read_only=True)
+    items = PrescriptionItemSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = Prescription
+        fields = [
+            "id",
+            "hospital",
+            "consultation",
+            "doctor_id",
+            "doctor_name",
+            "patient_id",
+            "patient_name",
+            "patient_number",
+            "prescribed_at",
+            "notes",
+            "is_completed",
+            "items",
+        ]
+        read_only_fields = [
+            "id",
+            "doctor_id",
+            "doctor_name",
+            "patient_id",
+            "patient_name",
+            "patient_number",
+            "prescribed_at",
+            "is_completed",
+            "items",
+        ]
+
+    def get_patient_name(self, obj):
+        if obj.consultation and obj.consultation.patient_visit and obj.consultation.patient_visit.patient:
+            return obj.consultation.patient_visit.patient.full_name
+        return ""
+
+    def get_is_completed(self, obj):
+        return obj.is_completed
+
+    def validate(self, attrs):
+        hospital = attrs.get("hospital", getattr(self.instance, "hospital", None))
+        consultation = attrs.get("consultation", getattr(self.instance, "consultation", None))
+
+        if not hospital:
+            raise serializers.ValidationError({"hospital": "Hospital is required."})
+        if not consultation:
+            raise serializers.ValidationError({"consultation": "Consultation is required."})
+
+        # Re-parenting prevention
+        if self.instance:
+            if "consultation" in attrs and attrs["consultation"] != self.instance.consultation:
+                raise serializers.ValidationError({
+                    "consultation": "Cannot change consultation reference of an existing prescription."
+                })
+            if "hospital" in attrs and attrs["hospital"] != self.instance.hospital:
+                raise serializers.ValidationError({
+                    "hospital": "Cannot change hospital of an existing prescription."
+                })
+
+        # Hospital consistency
+        if consultation.hospital_id != hospital.id:
+            raise serializers.ValidationError({
+                "consultation": "Consultation does not belong to the specified hospital."
+            })
+
+        # Completed consultation check
+        if consultation.is_completed:
+            raise serializers.ValidationError({
+                "non_field_errors": ["Cannot create or modify prescriptions on a completed consultation."]
+            })
+
+        # Doctor active check
+        if consultation.doctor and consultation.doctor.status != Doctor.Status.ACTIVE:
+            raise serializers.ValidationError({
+                "consultation": f"Doctor status is '{consultation.doctor.status}'. Prescriptions can only be issued by active doctors."
+            })
+
+        return attrs
+
+
 class ConsultationSerializer(serializers.ModelSerializer):
     doctor_name = serializers.CharField(source="doctor.full_name", read_only=True)
     patient_id = serializers.UUIDField(source="patient_visit.patient_id", read_only=True)
@@ -312,6 +536,7 @@ class ConsultationSerializer(serializers.ModelSerializer):
     patient_gender = serializers.CharField(source="patient_visit.patient.gender", read_only=True)
     patient_dob = serializers.DateField(source="patient_visit.patient.date_of_birth", read_only=True)
     diagnoses = DiagnosisSerializer(many=True, read_only=True)
+    prescriptions = PrescriptionSerializer(many=True, read_only=True)
     is_completed = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
@@ -334,6 +559,7 @@ class ConsultationSerializer(serializers.ModelSerializer):
             "follow_up_date",
             "is_completed",
             "diagnoses",
+            "prescriptions",
             "created_at",
             "updated_at",
         ]
@@ -347,6 +573,7 @@ class ConsultationSerializer(serializers.ModelSerializer):
             "doctor_name",
             "is_completed",
             "diagnoses",
+            "prescriptions",
             "created_at",
             "updated_at",
         ]
