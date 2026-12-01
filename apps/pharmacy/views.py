@@ -10,14 +10,16 @@ from apps.patients.permissions import (
     get_employee_model_and_enums,
 )
 
-from .models import MedicineCategory
-from .serializers import MedicineCategorySerializer
+from .models import MedicineCategory, Medicine, Supplier
+from .serializers import (
+    MedicineCategorySerializer,
+    MedicineSerializer,
+    SupplierSerializer,
+)
 from .permissions import IsPharmacyStaff
 
 
-class MedicineCategoryViewSet(viewsets.ModelViewSet):
-
-    serializer_class = MedicineCategorySerializer
+class PharmacyBaseViewSet(viewsets.ModelViewSet):
 
     authentication_classes = [SessionAuthentication]
 
@@ -26,10 +28,9 @@ class MedicineCategoryViewSet(viewsets.ModelViewSet):
         IsPharmacyStaff,
     ]
 
-    def get_queryset(self):
+    def get_hospital_queryset(self, model):
         user = self.request.user
-
-        queryset = MedicineCategory.objects.all()
+        queryset = model.objects.all()
 
         hospital_id = (
             self.request.headers.get("X-Hospital-ID")
@@ -39,7 +40,6 @@ class MedicineCategoryViewSet(viewsets.ModelViewSet):
         if user.is_superuser:
             if hospital_id:
                 return queryset.filter(hospital_id=hospital_id)
-
             return queryset
 
         Employee, EmployeeRole, ApprovalStatus, EmploymentStatus = (
@@ -62,9 +62,7 @@ class MedicineCategoryViewSet(viewsets.ModelViewSet):
         )
 
         if hospital_id:
-            employees = employees.filter(
-                hospital_id=hospital_id
-            )
+            employees = employees.filter(hospital_id=hospital_id)
 
         hospital_ids = employees.values_list(
             "hospital_id",
@@ -72,6 +70,14 @@ class MedicineCategoryViewSet(viewsets.ModelViewSet):
         )
 
         return queryset.filter(hospital_id__in=hospital_ids)
+
+
+class MedicineCategoryViewSet(PharmacyBaseViewSet):
+
+    serializer_class = MedicineCategorySerializer
+
+    def get_queryset(self):
+        return self.get_hospital_queryset(MedicineCategory)
 
     def perform_destroy(self, instance):
         try:
@@ -81,5 +87,43 @@ class MedicineCategoryViewSet(viewsets.ModelViewSet):
                 "detail": (
                     "This category cannot be deleted because "
                     "medicines are linked to it."
+                )
+            })
+
+
+class MedicineViewSet(PharmacyBaseViewSet):
+
+    serializer_class = MedicineSerializer
+
+    def get_queryset(self):
+        return self.get_hospital_queryset(Medicine)
+
+    def perform_destroy(self, instance):
+        try:
+            instance.delete()
+        except ProtectedError:
+            raise ValidationError({
+                "detail": (
+                    "This medicine cannot be deleted because "
+                    "it is linked to other pharmacy records."
+                )
+            })
+
+
+class SupplierViewSet(PharmacyBaseViewSet):
+
+    serializer_class = SupplierSerializer
+
+    def get_queryset(self):
+        return self.get_hospital_queryset(Supplier)
+
+    def perform_destroy(self, instance):
+        try:
+            instance.delete()
+        except ProtectedError:
+            raise ValidationError({
+                "detail": (
+                    "This supplier cannot be deleted because "
+                    "purchase or batch records are linked to it."
                 )
             })
