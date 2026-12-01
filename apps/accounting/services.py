@@ -16,13 +16,13 @@ from apps.accounting.models import (
 )
 from apps.accounting.rls import accounting_rls_context, normalize_hospital_uuid
 from apps.patients.models import PatientVisit
-from apps.workflow.models import WorkflowInstance
+from apps.workflow.models import WorkflowInstance, WorkflowTask
 
 
 def _lock_visit_and_workflow(hospital_id, patient_visit_id):
     """
     Acquires row locks in canonical global order:
-    WorkflowInstance -> PatientVisit
+    WorkflowInstance -> PatientVisit -> WorkflowTask (ordered by id)
     """
     if not patient_visit_id:
         return None, None
@@ -35,6 +35,8 @@ def _lock_visit_and_workflow(hospital_id, patient_visit_id):
         pk=patient_visit_id,
         hospital_id=hospital_id,
     )
+    if wf is not None:
+        list(WorkflowTask.objects.select_for_update().filter(workflow=wf).order_by("id"))
     return wf, visit
 
 

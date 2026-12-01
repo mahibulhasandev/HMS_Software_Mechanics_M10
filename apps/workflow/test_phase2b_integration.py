@@ -376,6 +376,22 @@ class Phase2BDepartmentIntegrationTests(TestCase):
         visit.refresh_from_db()
         wf = WorkflowInstance.objects.get(patient_visit_id=visit_id)
         self.assertEqual(diag_task.status, WorkflowTask.Status.COMPLETED)
+        # Required billing_settlement task keeps workflow ACTIVE and visit IN_PROGRESS
+        self.assertEqual(wf.status, WorkflowInstance.Status.ACTIVE)
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+
+        billing_task = WorkflowTask.objects.get(
+            patient_visit_id=visit_id,
+            task_type=WorkflowTask.TaskType.BILLING_SETTLEMENT,
+        )
+        self.assertEqual(billing_task.status, WorkflowTask.Status.READY)
+        WorkflowOrchestrator.complete_task(
+            billing_task.id,
+            actor_user=self.doc1_user,
+            reason="Test billing settlement completion",
+        )
+        wf.refresh_from_db()
+        visit.refresh_from_db()
         self.assertEqual(wf.status, WorkflowInstance.Status.COMPLETED)
         self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
 
@@ -435,6 +451,18 @@ class Phase2BDepartmentIntegrationTests(TestCase):
         )
         visit.refresh_from_db()
         self.assertEqual(diag_task.status, WorkflowTask.Status.CANCELLED)
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+
+        billing_task = WorkflowTask.objects.get(
+            patient_visit=visit,
+            task_type=WorkflowTask.TaskType.BILLING_SETTLEMENT,
+        )
+        WorkflowOrchestrator.complete_task(
+            billing_task.id,
+            actor_user=self.doc1_user,
+            reason="Test billing settlement completion",
+        )
+        visit.refresh_from_db()
         self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
 
     def test_department_users_cannot_perform_management_overrides(self):

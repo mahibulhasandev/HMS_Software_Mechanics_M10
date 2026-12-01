@@ -504,6 +504,24 @@ class ConsultationAndDiagnosisAPITests(TestCase):
         visit.refresh_from_db()
         consultation.refresh_from_db()
         self.assertEqual(appt.status, Appointment.Status.COMPLETED)
+        # Phase 2D.4.1: Consultation completion creates a required billing_settlement task
+        # keeping PatientVisit IN_PROGRESS until billing settlement completes.
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+        from apps.workflow.models import WorkflowTask
+        from apps.workflow.services import WorkflowOrchestrator
+
+        billing_task = WorkflowTask.objects.get(
+            patient_visit=visit,
+            task_type=WorkflowTask.TaskType.BILLING_SETTLEMENT,
+        )
+        self.assertTrue(billing_task.is_required)
+        self.assertEqual(billing_task.status, WorkflowTask.Status.READY)
+        WorkflowOrchestrator.complete_task(
+            billing_task.id,
+            actor_user=self.user_doc1,
+            reason="Test billing settlement completion",
+        )
+        visit.refresh_from_db()
         self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
         self.assertEqual(consultation.status, Consultation.Status.COMPLETED)
         self.assertIsNotNone(consultation.completed_at)
@@ -671,6 +689,20 @@ class ConsultationAndDiagnosisAPITests(TestCase):
         )
         self.assertEqual(res.status_code, status.HTTP_200_OK)
 
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+        from apps.workflow.models import WorkflowTask
+        from apps.workflow.services import WorkflowOrchestrator
+
+        billing_task = WorkflowTask.objects.get(
+            patient_visit=visit,
+            task_type=WorkflowTask.TaskType.BILLING_SETTLEMENT,
+        )
+        WorkflowOrchestrator.complete_task(
+            billing_task.id,
+            actor_user=self.user_doc1,
+            reason="Test billing settlement completion",
+        )
         visit.refresh_from_db()
         self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
         consultation.refresh_from_db()

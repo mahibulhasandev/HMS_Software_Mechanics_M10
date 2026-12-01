@@ -213,6 +213,18 @@ def on_consultation_completed(consultation, *, actor_user=None, actor_employee=N
                 check_completion=False,
             )
 
+        WorkflowOrchestrator.create_task(
+            workflow=workflow,
+            department_type=DepartmentType.ACCOUNTING,
+            task_type=WorkflowTask.TaskType.BILLING_SETTLEMENT,
+            idempotency_key=f"billing_settlement:{workflow.patient_visit_id}",
+            title=f"Billing Settlement - {workflow.patient.full_name}",
+            is_required=True,
+            reference_model="",
+            reference_id=None,
+            initial_status=WorkflowTask.Status.READY,
+        )
+
         WorkflowOrchestrator.try_complete_visit(workflow.id)
 
     return WorkflowOrchestrator.handle_event(
