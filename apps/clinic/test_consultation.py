@@ -855,6 +855,19 @@ class ConsultationAndDiagnosisAPITests(TestCase):
 
 
 class ConsultationAndTestOrderConcurrencyTests(TransactionTestCase):
+    available_apps = [
+        "django.contrib.auth",
+        "django.contrib.contenttypes",
+        "django.contrib.sessions",
+        "apps.core",
+        "apps.hospitals",
+        "apps.doctors",
+        "apps.patients",
+        "apps.clinic",
+        "apps.diagnostic",
+        "apps.pharmacy",
+        "apps.workflow",
+    ]
     """PostgreSQL row-level locking test for concurrent Consultation completion and TestOrder creation."""
 
     def setUp(self):

@@ -384,6 +384,19 @@ class PatientCheckInWorkflowTests(TestCase):
 
 
 class PatientCheckInConcurrencyAndRollbackTests(TransactionTestCase):
+    available_apps = [
+        "django.contrib.auth",
+        "django.contrib.contenttypes",
+        "django.contrib.sessions",
+        "apps.core",
+        "apps.hospitals",
+        "apps.doctors",
+        "apps.patients",
+        "apps.clinic",
+        "apps.diagnostic",
+        "apps.pharmacy",
+        "apps.workflow",
+    ]
     """
     Tests for Concurrency Protection and Transaction Rollback:
     1. Transaction Rollback: If an exception occurs after PatientVisit creation (e.g. during appointment.save()),

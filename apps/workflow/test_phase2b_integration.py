@@ -464,6 +464,19 @@ class Phase2BDepartmentIntegrationTests(TestCase):
 
 
 class Phase2BConcurrencyIntegrationTests(TransactionTestCase):
+    available_apps = [
+        "django.contrib.auth",
+        "django.contrib.contenttypes",
+        "django.contrib.sessions",
+        "apps.core",
+        "apps.hospitals",
+        "apps.doctors",
+        "apps.patients",
+        "apps.clinic",
+        "apps.diagnostic",
+        "apps.pharmacy",
+        "apps.workflow",
+    ]
     def setUp(self):
         self.hospital = Hospital.objects.create(
             registration_number="HOSP-P2B-TX",

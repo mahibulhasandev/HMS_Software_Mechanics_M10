@@ -2,10 +2,12 @@
 import uuid
 from contextlib import contextmanager
 
-from django.db import DatabaseError, connection, transaction
+from decimal import Decimal
+from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.test import TestCase
+from django.utils import timezone
 
-from apps.accounting.models import Account
+from apps.accounting.models import Account, Invoice, InvoiceItem, InvoiceItemStatus, InvoiceStatus
 
 
 class RLSSecurityTests(TestCase):
@@ -106,3 +108,69 @@ class RLSSecurityTests(TestCase):
                     ).update(
                         hospital_id=self.hospital_b
                     )
+
+    def test_cross_hospital_composite_fk_insert_rejected(self):
+        invoice_a = Invoice.objects.create(
+            hospital_id=self.hospital_a,
+            created_by_hospital_user_id=uuid.uuid4(),
+            invoice_number="INV-RLS-A1",
+            subtotal=Decimal("100.00"),
+            discount=Decimal("0.00"),
+            total=Decimal("100.00"),
+            amount_paid=Decimal("0.00"),
+            status=InvoiceStatus.DRAFT,
+            issued_at=timezone.now(),
+        )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                InvoiceItem.objects.create(
+                    hospital_id=self.hospital_b,
+                    invoice=invoice_a,
+                    department_id=uuid.uuid4(),
+                    description="Cross-hospital item should fail composite FK",
+                    quantity=1,
+                    unit_price=Decimal("100.00"),
+                    line_total=Decimal("100.00"),
+                    status=InvoiceItemStatus.ACTIVE,
+                )
+
+    def test_invoice_rls_isolation_under_hms_app(self):
+        Invoice.objects.create(
+            hospital_id=self.hospital_a,
+            created_by_hospital_user_id=uuid.uuid4(),
+            invoice_number="INV-ISO-A",
+            subtotal=Decimal("50.00"),
+            discount=Decimal("0.00"),
+            total=Decimal("50.00"),
+            amount_paid=Decimal("0.00"),
+            status=InvoiceStatus.ISSUED,
+            issued_at=timezone.now(),
+        )
+        Invoice.objects.create(
+            hospital_id=self.hospital_b,
+            created_by_hospital_user_id=uuid.uuid4(),
+            invoice_number="INV-ISO-B",
+            subtotal=Decimal("75.00"),
+            discount=Decimal("0.00"),
+            total=Decimal("75.00"),
+            amount_paid=Decimal("0.00"),
+            status=InvoiceStatus.ISSUED,
+            issued_at=timezone.now(),
+        )
+
+        with self.as_hospital():
+            self.assertEqual(Invoice.objects.count(), 0)
+
+        with self.as_hospital(self.hospital_a):
+            nums = set(Invoice.objects.values_list("invoice_number", flat=True))
+            self.assertEqual(nums, {"INV-ISO-A"})
+
+        with self.as_hospital(self.hospital_b):
+            nums = set(Invoice.objects.values_list("invoice_number", flat=True))
+            self.assertEqual(nums, {"INV-ISO-B"})
+
+    def test_truncate_blocked_when_transactions_empty(self):
+        with self.assertRaisesMessage(DatabaseError, "Transactions are append-only"):
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute("TRUNCATE TABLE transactions")

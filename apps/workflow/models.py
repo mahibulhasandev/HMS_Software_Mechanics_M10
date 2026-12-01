@@ -92,6 +92,7 @@ class WorkflowTask(models.Model):
         PHARMACY_DISPENSE = "pharmacy_dispense", "Pharmacy Dispense"
         DIAGNOSTIC_ORDER = "diagnostic_order", "Diagnostic Order"
         BILLING_SETTLEMENT = "billing_settlement", "Billing Settlement"
+        CLINIC_CHECKOUT = "clinic_checkout", "Clinic Checkout"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
 
