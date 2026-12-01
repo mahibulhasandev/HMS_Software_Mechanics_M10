@@ -1,150 +1,165 @@
+import uuid
+
 from django.apps import apps
 from rest_framework import permissions
+from rest_framework.exceptions import PermissionDenied, ValidationError
 
 
 def get_employee_model_and_enums():
-    """
-    Dynamically loads Employee model and enums from apps.core if installed.
-    Returns (Employee, EmployeeRole, ApprovalStatus, EmploymentStatus) or (None, None, None, None).
-    """
-    if apps.is_installed("core") or apps.is_installed("apps.core"):
-        try:
-            Employee = apps.get_model("core", "Employee")
-            from apps.core.models import (
-                ApprovalStatus,
-                EmployeeRole,
-                EmploymentStatus,
-            )
-
-            return Employee, EmployeeRole, ApprovalStatus, EmploymentStatus
-        except (LookupError, ImportError):
-            pass
-    return None, None, None, None
+    if not (apps.is_installed("core") or apps.is_installed("apps.core")):
+        return None, None, None, None
+    try:
+        Employee = apps.get_model("core", "Employee")
+        from apps.core.models import ApprovalStatus, EmployeeRole, EmploymentStatus
+        return Employee, EmployeeRole, ApprovalStatus, EmploymentStatus
+    except (LookupError, ImportError):
+        return None, None, None, None
 
 
 def get_active_employee_for_hospital(user, hospital_id):
-    """
-    Returns an active and approved Employee record for the given user and hospital_id.
-    """
     if not user or not user.is_authenticated or not hospital_id:
         return None
-
     Employee, _, ApprovalStatus, EmploymentStatus = get_employee_model_and_enums()
-    if not Employee:
+    if Employee is None:
+        return None
+    return Employee.objects.filter(
+        user=user,
+        hospital_id=hospital_id,
+        approval_status=ApprovalStatus.APPROVED,
+        employment_status=EmploymentStatus.ACTIVE,
+    ).first()
+
+
+def get_hospital_user_id(user, hospital_id):
+    """
+    Return the hospital Employee UUID where available. Fall back to a UUID
+    authenticated user ID; integer auth.User IDs are not coerced into fake UUIDs.
+    """
+    employee = get_active_employee_for_hospital(user, hospital_id)
+    if employee is not None:
+        return employee.id
+    raw_id = getattr(user, "id", None)
+    try:
+        return uuid.UUID(str(raw_id))
+    except (TypeError, ValueError, AttributeError):
         return None
 
-    return (
-        Employee.objects.filter(
-            user=user,
-            hospital_id=hospital_id,
-            approval_status=ApprovalStatus.APPROVED,
-            employment_status=EmploymentStatus.ACTIVE,
-        )
-        .first()
+
+def resolve_request_hospital_id(request, obj=None, raise_on_conflict=True):
+    header_hid = request.headers.get("X-Hospital-ID")
+    query_hid = request.query_params.get("hospital_id") or request.query_params.get("hospital")
+    body_hid = (
+        (request.data.get("hospital_id") or request.data.get("hospital"))
+        if hasattr(request, "data") and isinstance(request.data, dict)
+        else None
     )
 
+    provided = [str(v).strip() for v in (header_hid, query_hid, body_hid) if v not in (None, "")]
+    unique_provided = set(provided)
+    if raise_on_conflict and len(unique_provided) > 1:
+        raise ValidationError({
+            "hospital_id": "Conflicting hospital identifiers provided across header, query, or payload."
+        })
 
-def _extract_hospital_id(request, obj=None):
+    req_hid = str(header_hid or query_hid or body_hid or "").strip() or None
     if obj is not None and getattr(obj, "hospital_id", None):
-        return obj.hospital_id
+        obj_hid = str(obj.hospital_id)
+        if raise_on_conflict and req_hid and req_hid != obj_hid:
+            raise PermissionDenied("Requested hospital does not match the target record's hospital.")
+        return obj_hid
 
-    if request.headers.get("X-Hospital-ID"):
-        return request.headers.get("X-Hospital-ID")
-
-    if request.query_params.get("hospital_id"):
-        return request.query_params.get("hospital_id")
-
-    if request.query_params.get("hospital"):
-        return request.query_params.get("hospital")
-
-    if isinstance(request.data, dict):
-        return request.data.get("hospital_id") or request.data.get("hospital")
-
-    return None
+    return req_hid
 
 
 class IsHospitalStaffForDiagnostic(permissions.BasePermission):
     """
-    RBAC and hospital-scoped permission for Diagnostic endpoints.
+    Hospital-scoped RBAC. If the Employee model is not installed, only
+    superusers are allowed; global is_staff is not sufficient for tenant access.
     """
 
     message = "You do not have authorized, active staff access for this hospital."
 
-    def _allowed_roles_for_method(self, request, EmployeeRole):
+    def allowed_roles(self, request, EmployeeRole, view=None):
+        action_name = getattr(view, "action", None)
+        if action_name == "attach_to_invoice":
+            return {
+                EmployeeRole.HOSPITAL_ADMIN,
+                EmployeeRole.ACCOUNTANT,
+            }
+        if action_name in ("verify", "issue_access_token", "revoke_access_tokens"):
+            return {
+                EmployeeRole.HOSPITAL_ADMIN,
+                EmployeeRole.DOCTOR,
+            }
+        if action_name == "collect_sample":
+            return {
+                EmployeeRole.HOSPITAL_ADMIN,
+                EmployeeRole.LAB_TECHNICIAN,
+                EmployeeRole.NURSE,
+            }
+
         read_roles = {
             EmployeeRole.HOSPITAL_ADMIN,
             EmployeeRole.LAB_TECHNICIAN,
             EmployeeRole.DOCTOR,
             EmployeeRole.NURSE,
             EmployeeRole.RECEPTIONIST,
+            EmployeeRole.ACCOUNTANT,
         }
         write_roles = {
             EmployeeRole.HOSPITAL_ADMIN,
             EmployeeRole.LAB_TECHNICIAN,
             EmployeeRole.DOCTOR,
+            EmployeeRole.RECEPTIONIST,
         }
-        delete_roles = {
-            EmployeeRole.HOSPITAL_ADMIN,
-        }
-
         if request.method in permissions.SAFE_METHODS:
             return read_roles
         if request.method in ("POST", "PUT", "PATCH"):
             return write_roles
         if request.method == "DELETE":
-            return delete_roles
+            return {EmployeeRole.HOSPITAL_ADMIN}
         return set()
 
     def has_permission(self, request, view):
-        if not request.user or not request.user.is_authenticated:
+        if not request.user or not request.user.is_authenticated or not request.user.is_active:
             return False
-
         if request.user.is_superuser:
             return True
 
         Employee, EmployeeRole, ApprovalStatus, EmploymentStatus = (
             get_employee_model_and_enums()
         )
-        if not Employee:
-            return request.user.is_staff
-
-        allowed_roles = self._allowed_roles_for_method(request, EmployeeRole)
-        hospital_id = _extract_hospital_id(request)
-
-        if not hospital_id:
-            return Employee.objects.filter(
-                user=request.user,
-                role__in=allowed_roles,
-                approval_status=ApprovalStatus.APPROVED,
-                employment_status=EmploymentStatus.ACTIVE,
-            ).exists()
-
-        employee = get_active_employee_for_hospital(request.user, hospital_id)
-        if not employee:
+        if Employee is None:
             return False
 
-        request.active_employee = employee
-        return employee.role in allowed_roles
+        hospital_id = resolve_request_hospital_id(request)
+        if hospital_id:
+            employee = get_active_employee_for_hospital(request.user, hospital_id)
+            if not employee:
+                return False
+            request.active_employee = employee
+            return employee.role in self.allowed_roles(request, EmployeeRole, view)
+
+        return Employee.objects.filter(
+            user=request.user,
+            role__in=self.allowed_roles(request, EmployeeRole, view),
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        ).exists()
 
     def has_object_permission(self, request, view, obj):
-        if not request.user or not request.user.is_authenticated:
+        if not request.user or not request.user.is_authenticated or not request.user.is_active:
             return False
-
         if request.user.is_superuser:
             return True
 
         Employee, EmployeeRole, _, _ = get_employee_model_and_enums()
-        if not Employee:
-            return request.user.is_staff
-
-        hospital_id = _extract_hospital_id(request, obj=obj)
-        if not hospital_id:
+        if Employee is None:
             return False
 
+        hospital_id = resolve_request_hospital_id(request, obj=obj)
         employee = get_active_employee_for_hospital(request.user, hospital_id)
         if not employee:
             return False
-
         request.active_employee = employee
-        allowed_roles = self._allowed_roles_for_method(request, EmployeeRole)
-        return employee.role in allowed_roles
+        return employee.role in self.allowed_roles(request, EmployeeRole, view)
