@@ -391,3 +391,54 @@ Production migrations and security triggers are unchanged.
 Legacy database migration history remains incompatible
 with the new Core authentication model and requires
 a coordinated database migration strategy.
+
+## Common Departmental Billing Foundation
+
+### Supported internal billing adapters
+
+- Clinic: completed OPD appointment and doctor consultation fee.
+- Diagnostic: verified test order item and recorded price.
+- Pharmacy: completed patient-linked medicine sale.
+
+### Validation and financial integrity
+
+- Hospital, patient, visit and department matching.
+- Active Accounting membership and Core employee authorization.
+- Draft invoice enforcement.
+- Duplicate source billing prevention.
+- Centralized invoice total calculation.
+- Atomic pharmacy sale billing and rollback.
+
+### Verification results
+
+| Test suite | Result |
+|---|---|
+| Accounting regression | 382/382 passed |
+| Diagnostic regression | 44 passed, 1 skipped |
+| Clinic regression with test-only cleanup adapter | 58/58 passed |
+| Diagnostic security bridge prototype | 7/7 passed |
+| Diagnostic least-privilege prototype | 9/9 passed |
+| Clinic and Pharmacy security prototype | 17/17 passed |
+| Common billing HTTP prototype | 45/45 passed |
+| Concurrent billing prototype | 6/6 passed |
+
+These results are from separate review test runs.
+Some test cases overlap between suites.
+
+### Deployment limitations
+
+The departmental adapters are internal services.
+The common billing HTTP endpoint is not enabled in production.
+
+Restricted-role source validation functions, function ownership,
+database permissions and departmental billing policies require
+team approval before production deployment.
+
+Historical consultation fees, follow-up fees, pharmacy discounts,
+source lifecycle protection and diagnostic report synchronization
+remain pending.
+
+Blood Bank and Emergency integration require their source modules.
+
+Experimental middleware, migration 0021 and security review
+prototypes are excluded from this commit.

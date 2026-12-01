@@ -94,7 +94,6 @@ def recalculate_invoice_totals(invoice_id, hospital_id):
 
     return invoice
 
-@transaction.atomic
 def add_invoice_item(
     *,
     invoice_id,
@@ -103,6 +102,28 @@ def add_invoice_item(
     description,
     quantity,
     unit_price,
+):
+    """Public manual billing service; never accepts departmental source IDs."""
+    return _add_invoice_item(
+        invoice_id=invoice_id,
+        hospital_id=hospital_id,
+        department_id=department_id,
+        description=description,
+        quantity=quantity,
+        unit_price=unit_price,
+    )
+
+
+@transaction.atomic
+def _add_invoice_item(
+    *,
+    invoice_id,
+    hospital_id,
+    department_id,
+    description,
+    quantity,
+    unit_price,
+    source_fields=None,
 ):
     """
     Add a manual billing item to a draft invoice.
@@ -174,6 +195,7 @@ def add_invoice_item(
         unit_price=price,
         line_total=line_total,
         status=InvoiceItemStatus.ACTIVE,
+        **(source_fields or {}),
     )
 
     # Update subtotal and total automatically.
