@@ -453,6 +453,9 @@ class Payment(HospitalOwnedModel):
     )
 
     reference_no = models.TextField()
+    idempotency_key = models.CharField(
+        max_length=160, null=True, blank=True
+    )
     paid_at = models.DateTimeField()
 
     class Meta:
@@ -461,6 +464,11 @@ class Payment(HospitalOwnedModel):
             models.UniqueConstraint(
                 fields=["hospital_id", "id"],
                 name="uq_payment_hospital_id"
+            ),
+            models.UniqueConstraint(
+                fields=["hospital_id", "idempotency_key"],
+                condition=models.Q(idempotency_key__isnull=False),
+                name="uq_payment_hospital_idempotency"
             ),
 
             models.CheckConstraint(

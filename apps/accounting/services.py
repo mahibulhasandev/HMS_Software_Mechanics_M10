@@ -1,4 +1,4 @@
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import uuid
 
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -9,10 +9,18 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from apps.accounting.models import (
+    Account,
+    IncomeCategory,
     Invoice,
     InvoiceItem,
     InvoiceItemStatus,
     InvoiceStatus,
+    Payment,
+    PaymentKind,
+    PaymentMethod,
+    PaymentStatus,
+    Transaction,
+    TransactionType,
 )
 from apps.accounting.rls import accounting_rls_context, normalize_hospital_uuid
 from apps.patients.models import PatientVisit
@@ -66,6 +74,259 @@ def recalculate_invoice_totals(invoice: Invoice) -> Invoice:
         invoice.total = total
         invoice.save(update_fields=["subtotal", "total"])
         return invoice
+
+
+@transaction.atomic
+def recalculate_invoice_settlement(invoice: Invoice) -> Invoice:
+    """
+    Recalculates Invoice.amount_paid and Invoice.status from confirmed COMPLETED
+    PAYMENT records only. Expects `invoice` to be locked via select_for_update().
+    Does not mutate InvoiceItems or recalculate subtotal/total.
+    """
+    with accounting_rls_context(invoice.hospital_id):
+        agg = Payment.objects.filter(
+            hospital_id=invoice.hospital_id,
+            invoice=invoice,
+            kind=PaymentKind.PAYMENT,
+            status=PaymentStatus.COMPLETED,
+        ).aggregate(paid_sum=Coalesce(Sum("amount"), Decimal("0.00")))
+
+        amount_paid = agg["paid_sum"]
+        if amount_paid > invoice.total:
+            raise ValidationError({"amount": "Confirmed payments cannot exceed invoice total."})
+
+        new_status = invoice.status
+        if invoice.status in (InvoiceStatus.ISSUED, InvoiceStatus.PARTIALLY_PAID, InvoiceStatus.PAID):
+            if amount_paid == Decimal("0.00"):
+                new_status = InvoiceStatus.ISSUED
+            elif amount_paid < invoice.total:
+                new_status = InvoiceStatus.PARTIALLY_PAID
+            else:
+                new_status = InvoiceStatus.PAID
+
+        invoice.amount_paid = amount_paid
+        invoice.status = new_status
+        invoice.save(update_fields=["amount_paid", "status"])
+        return invoice
+
+
+def _is_visit_billing_settled(hospital_id, patient_visit_id) -> bool:
+    """
+    Visit-level billing settlement policy (must run inside accounting_rls_context):
+    - At least one non-VOIDED invoice exists.
+    - Every non-VOIDED invoice is PAID.
+    - No DRAFT, ISSUED, or PARTIALLY_PAID invoice remains.
+    """
+    if not patient_visit_id:
+        return False
+
+    non_voided = list(
+        Invoice.objects.select_for_update()
+        .filter(hospital_id=hospital_id, patient_visit_id=patient_visit_id)
+        .exclude(status=InvoiceStatus.VOIDED)
+        .order_by("id")
+    )
+    if not non_voided:
+        return False
+    return all(inv.status == InvoiceStatus.PAID for inv in non_voided)
+
+
+def _validate_payment_amount(amount) -> Decimal:
+    if isinstance(amount, bool) or isinstance(amount, float):
+        raise ValidationError({"amount": "Payment amount must be a Decimal or string, not float or bool."})
+    try:
+        amount_dec = amount if isinstance(amount, Decimal) else Decimal(str(amount))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValidationError({"amount": "Invalid payment amount."})
+    if not amount_dec.is_finite():
+        raise ValidationError({"amount": "Payment amount must be finite."})
+    if amount_dec <= Decimal("0.00"):
+        raise ValidationError({"amount": "Payment amount must be greater than zero."})
+    if amount_dec.quantize(Decimal("0.01")) != amount_dec:
+        raise ValidationError({"amount": "Payment amount cannot have more than two decimal places."})
+    return amount_dec
+
+
+def _validate_payment_idempotency_match(existing: Payment, *, invoice_id, account_id, amount_dec: Decimal, method: str):
+    if (
+        str(existing.invoice_id) != str(invoice_id)
+        or str(existing.account_id) != str(account_id)
+        or existing.amount != amount_dec
+        or existing.method != method
+    ):
+        raise ValidationError(
+            {"idempotency_key": "Idempotency key already used with different payment parameters."}
+        )
+
+
+@transaction.atomic
+def record_invoice_payment(
+    *,
+    hospital_id,
+    invoice_id,
+    account_id,
+    amount,
+    method,
+    received_by_hospital_user_id,
+    idempotency_key,
+    income_category_id=None,
+    paid_at=None,
+    reference_no="",
+    description="",
+) -> tuple[Payment, bool]:
+    """
+    Records a confirmed PAYMENT, creates its append-only INCOME Transaction,
+    updates Invoice settlement atomically, and emits accounting.payment_recorded
+    to WorkflowOrchestrator in the same outer transaction.
+    """
+    hospital_id = normalize_hospital_uuid(hospital_id)
+    amount_dec = _validate_payment_amount(amount)
+
+    clean_key = str(idempotency_key).strip() if idempotency_key is not None else ""
+    if not clean_key:
+        raise ValidationError({"idempotency_key": "Idempotency key is required."})
+    if len(clean_key) > 160:
+        raise ValidationError({"idempotency_key": "Idempotency key must be at most 160 characters."})
+
+    if method not in PaymentMethod.values:
+        raise ValidationError({"method": f"Invalid payment method '{method}'."})
+
+    if not received_by_hospital_user_id:
+        raise ValidationError({"received_by_hospital_user_id": "Receiver user ID is required."})
+    try:
+        receiver_uuid = uuid.UUID(str(received_by_hospital_user_id))
+    except (ValueError, TypeError, AttributeError):
+        raise ValidationError({"received_by_hospital_user_id": "Invalid receiver user UUID."})
+
+    with accounting_rls_context(hospital_id):
+        invoice_ref = Invoice.objects.filter(id=invoice_id, hospital_id=hospital_id).first()
+        if not invoice_ref:
+            raise ValidationError({"invoice_id": "Invoice was not found in this hospital."})
+        existing = Payment.objects.filter(hospital_id=hospital_id, idempotency_key=clean_key).first()
+        if existing is not None:
+            _validate_payment_idempotency_match(
+                existing,
+                invoice_id=invoice_ref.id,
+                account_id=account_id,
+                amount_dec=amount_dec,
+                method=method,
+            )
+            return existing, False
+
+    _lock_visit_and_workflow(hospital_id, invoice_ref.patient_visit_id)
+
+    effective_paid_at = paid_at or timezone.now()
+    is_visit_settled = False
+    patient_visit_id = invoice_ref.patient_visit_id
+
+    with accounting_rls_context(hospital_id):
+        if patient_visit_id:
+            visit_invoices = list(
+                Invoice.objects.select_for_update()
+                .filter(hospital_id=hospital_id, patient_visit_id=patient_visit_id)
+                .order_by("id")
+            )
+            invoice = next((inv for inv in visit_invoices if str(inv.id) == str(invoice_id)), None)
+            if invoice is None:
+                raise ValidationError({"invoice_id": "Invoice was not found in this hospital."})
+        else:
+            invoice = Invoice.objects.select_for_update().get(id=invoice_id, hospital_id=hospital_id)
+
+        account = Account.objects.select_for_update().filter(id=account_id, hospital_id=hospital_id).first()
+        if not account:
+            raise ValidationError({"account_id": "Account was not found in this hospital."})
+
+        income_category = None
+        if income_category_id is not None:
+            income_category = IncomeCategory.objects.filter(
+                id=income_category_id, hospital_id=hospital_id
+            ).first()
+            if not income_category:
+                raise ValidationError({"income_category_id": "Income category was not found in this hospital."})
+
+        existing = (
+            Payment.objects.select_for_update()
+            .filter(hospital_id=hospital_id, idempotency_key=clean_key)
+            .first()
+        )
+        if existing is not None:
+            _validate_payment_idempotency_match(
+                existing,
+                invoice_id=invoice.id,
+                account_id=account.id,
+                amount_dec=amount_dec,
+                method=method,
+            )
+            return existing, False
+
+        if invoice.status not in (InvoiceStatus.ISSUED, InvoiceStatus.PARTIALLY_PAID):
+            raise ValidationError(
+                {"status": f"Cannot record payment on an invoice with status '{invoice.status}'."}
+            )
+
+        recalculate_invoice_settlement(invoice)
+        outstanding = invoice.total - invoice.amount_paid
+        if outstanding <= Decimal("0.00") or amount_dec > outstanding:
+            raise ValidationError({"amount": "Payment amount exceeds remaining invoice balance."})
+
+        try:
+            with transaction.atomic():
+                payment = Payment.objects.create(
+                    hospital_id=hospital_id,
+                    invoice=invoice,
+                    account=account,
+                    received_by_hospital_user_id=receiver_uuid,
+                    refunded_payment=None,
+                    amount=amount_dec,
+                    method=method,
+                    kind=PaymentKind.PAYMENT,
+                    status=PaymentStatus.COMPLETED,
+                    reference_no=reference_no or "",
+                    idempotency_key=clean_key,
+                    paid_at=effective_paid_at,
+                )
+        except IntegrityError:
+            existing = Payment.objects.select_for_update().get(
+                hospital_id=hospital_id,
+                idempotency_key=clean_key,
+            )
+            _validate_payment_idempotency_match(
+                existing,
+                invoice_id=invoice.id,
+                account_id=account.id,
+                amount_dec=amount_dec,
+                method=method,
+            )
+            return existing, False
+
+        Transaction.objects.create(
+            hospital_id=hospital_id,
+            account=account,
+            income_category=income_category,
+            payment=payment,
+            transaction_type=TransactionType.INCOME,
+            amount=amount_dec,
+            transaction_date=(
+                effective_paid_at.date() if hasattr(effective_paid_at, "date") else effective_paid_at
+            ),
+            description=description or f"Payment for {invoice.invoice_number}",
+        )
+
+        recalculate_invoice_settlement(invoice)
+        is_visit_settled = _is_visit_billing_settled(hospital_id, patient_visit_id)
+
+    if patient_visit_id:
+        from apps.workflow.integrations import on_invoice_payment_recorded
+
+        on_invoice_payment_recorded(
+            hospital_id=hospital_id,
+            patient_visit_id=patient_visit_id,
+            invoice_id=invoice.id,
+            payment_id=payment.id,
+            is_visit_settled=is_visit_settled,
+        )
+
+    return payment, True
 
 
 @transaction.atomic

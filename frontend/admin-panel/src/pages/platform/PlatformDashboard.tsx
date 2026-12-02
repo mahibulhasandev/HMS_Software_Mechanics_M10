@@ -1,108 +1,163 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { Building2, Plus, RefreshCw } from 'lucide-react';
 import { DashboardLayout } from '../../components/layout/DashboardLayout';
-import { MetricCard } from '../../components/dashboard/MetricCard';
-import { ActivityOverviewChart } from '../../components/dashboard/ActivityOverviewChart';
-import { RecentActivityList } from '../../components/dashboard/RecentActivityList';
-import { RecentRecordsTable } from '../../components/dashboard/RecentRecordsTable';
-import { QuickActionsPanel } from '../../components/dashboard/QuickActionsPanel';
 import { Button } from '../../components/common/Button';
-import {
-  platformUserProfile,
-  platformWorkspaceNav,
-  platformManagementNav,
-  platformMetrics,
-  default12MonthsChart,
-  platformRecentActivities,
-  platformRecentHospitals,
-  platformQuickActions,
-} from '../../services/mockData';
+import { HospitalStatusBadge } from '../../components/hospitals/HospitalStatusBadge';
+import { useAuth } from '../../context/AuthContext';
+import { hospitalService } from '../../services/hospitalService';
+import { Hospital } from '../../types';
 
 export const PlatformDashboard: React.FC = () => {
-  const [modalMessage, setModalMessage] = useState<string | null>(null);
+  const { navItems, sidebarUserProfile } = useAuth();
+  const [hospitals, setHospitals] = useState<Hospital[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
-  const handleAction = (actionKey: string) => {
-    setModalMessage(`Action triggered: ${actionKey}`);
-  };
+  const loadHospitals = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await hospitalService.listHospitals({ page_size: 50, ordering: '-created_at' });
+      setHospitals(res.results);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load platform hospitals.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadHospitals();
+  }, [loadHospitals]);
+
+  const stats = useMemo(() => {
+    const active = hospitals.filter((h) => h.status === 'active').length;
+    const suspended = hospitals.filter((h) => h.status === 'suspended').length;
+    return {
+      total: hospitals.length,
+      active,
+      suspended,
+    };
+  }, [hospitals]);
 
   return (
     <DashboardLayout
-      workspaceNav={platformWorkspaceNav}
-      managementNav={platformManagementNav}
-      userProfile={platformUserProfile}
+      workspaceNav={navItems.workspaceNav}
+      managementNav={navItems.managementNav}
+      userProfile={sidebarUserProfile}
+      pageTitle="Platform Overview"
     >
-      <div className="flex flex-col gap-[16px] md:gap-[18px] max-w-[1440px] mx-auto">
-        {/* Welcome Row */}
+      <div className="flex flex-col gap-5 max-w-[1440px] mx-auto">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex flex-col gap-[4px]">
-            <h2 className="text-[#202033] text-[19px] md:text-[21px] font-bold leading-tight">
-              Platform at a glance
+          <div>
+            <h2 className="text-[#202033] text-[20px] font-bold leading-tight">
+              Platform Hospital Registry
             </h2>
-            <p className="text-[#77778b] text-[10px] md:text-[11px] font-normal leading-tight">
-              Monitor hospitals and platform-wide operations.
+            <p className="text-[#77778b] text-[11px]">
+              Live PostgreSQL summary of registered hospital tenants.
             </p>
           </div>
-
-          <Button
-            variant="primary"
-            size="md"
-            onClick={() => handleAction('add-hospital')}
-            className="self-start sm:self-auto shrink-0"
-          >
-            ＋ Add Hospital
-          </Button>
-        </div>
-
-        {/* Metrics Grid (4 items) */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-[10px] md:gap-[13px] w-full">
-          {platformMetrics.map((metric) => (
-            <MetricCard key={metric.id} metric={metric} />
-          ))}
-        </div>
-
-        {/* Analytics Row: Hospital Growth Chart + Recent Activity */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-[14px] w-full">
-          <ActivityOverviewChart
-            title="Hospital Growth"
-            subtitle="Hospital registrations over the last 12 months"
-            data={default12MonthsChart}
-          />
-          <RecentActivityList
-            title="Recent Activity"
-            activities={platformRecentActivities}
-          />
-        </div>
-
-        {/* Records and Actions Row: Recently Added Hospitals + Quick Actions */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-[14px] w-full">
-          <div className="lg:col-span-8">
-            <RecentRecordsTable
-              type="hospitals"
-              title="Recently Added Hospitals"
-              data={platformRecentHospitals}
-            />
+          <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              icon={<RefreshCw className="w-3.5 h-3.5" />}
+              onClick={() => void loadHospitals()}
+              disabled={loading}
+            >
+              Refresh
+            </Button>
+            <Link to="/platform/hospitals/new">
+              <Button variant="primary" icon={<Plus className="w-3.5 h-3.5" />}>
+                Register Hospital
+              </Button>
+            </Link>
           </div>
-          <div className="lg:col-span-4">
-            <QuickActionsPanel
-              title="Quick Actions"
-              actions={platformQuickActions}
-              onActionClick={handleAction}
-            />
+        </div>
+
+        {/* Live Metric Cards */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="bg-white border border-[#eae8f1] rounded-[12px] p-4 shadow-sm">
+            <p className="text-[11px] font-medium text-[#77778b]">Total Hospitals</p>
+            <p className="text-[24px] font-bold text-[#202033] mt-1">
+              {loading ? '—' : stats.total}
+            </p>
           </div>
+          <div className="bg-white border border-[#eae8f1] rounded-[12px] p-4 shadow-sm">
+            <p className="text-[11px] font-medium text-[#77778b]">Active Hospitals</p>
+            <p className="text-[24px] font-bold text-[#159b72] mt-1">
+              {loading ? '—' : stats.active}
+            </p>
+          </div>
+          <div className="bg-white border border-[#eae8f1] rounded-[12px] p-4 shadow-sm">
+            <p className="text-[11px] font-medium text-[#77778b]">Suspended Hospitals</p>
+            <p className="text-[24px] font-bold text-[#d95766] mt-1">
+              {loading ? '—' : stats.suspended}
+            </p>
+          </div>
+        </div>
+
+        {/* Live Hospitals Table */}
+        <div className="bg-white border border-[#eae8f1] rounded-[12px] overflow-hidden shadow-sm">
+          <div className="px-5 py-3.5 border-b border-[#eae8f1] flex items-center justify-between">
+            <div className="flex items-center gap-2 text-[13px] font-bold text-[#202033]">
+              <Building2 className="w-4 h-4 text-[#6d4aff]" />
+              <span>Registered Hospitals</span>
+            </div>
+            <Link to="/platform/hospitals" className="text-[11px] font-semibold text-[#6d4aff] hover:underline">
+              View All
+            </Link>
+          </div>
+
+          {loading ? (
+            <div className="p-8 text-center text-[12px] text-[#77778b]">Loading hospitals...</div>
+          ) : error ? (
+            <div className="p-8 text-center text-[12px] text-[#d95766]">{error}</div>
+          ) : hospitals.length === 0 ? (
+            <div className="p-8 text-center text-[12px] text-[#77778b]">
+              No hospitals registered in PostgreSQL yet.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-[12px]">
+                <thead>
+                  <tr className="bg-[#f8f7fb] border-b border-[#eae8f1] text-[10px] font-semibold uppercase tracking-wider text-[#77778b]">
+                    <th className="py-3 px-4">Hospital</th>
+                    <th className="py-3 px-4">Reg. Number</th>
+                    <th className="py-3 px-4">Contact</th>
+                    <th className="py-3 px-4">Status</th>
+                    <th className="py-3 px-4 text-right">Details</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#eae8f1]">
+                  {hospitals.map((h) => (
+                    <tr key={h.id} className="hover:bg-[#faf9fd]">
+                      <td className="py-3 px-4 font-semibold text-[#202033]">{h.name}</td>
+                      <td className="py-3 px-4 font-mono text-[11px] text-[#77778b]">
+                        {h.registration_number || '—'}
+                      </td>
+                      <td className="py-3 px-4 text-[#77778b]">
+                        {h.email || h.phone || '—'}
+                      </td>
+                      <td className="py-3 px-4">
+                        <HospitalStatusBadge status={h.status} />
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        <Link
+                          to={`/platform/hospitals/${h.id}`}
+                          className="text-[11px] font-semibold text-[#6d4aff] hover:underline"
+                        >
+                          Manage
+                        </Link>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       </div>
-
-      {/* Action Notification Toast/Modal */}
-      {modalMessage && (
-        <div className="fixed bottom-5 right-5 z-50 bg-[#202033] text-white text-[12px] px-4 py-2.5 rounded-[8px] shadow-lg flex items-center gap-3">
-          <span>{modalMessage}</span>
-          <button
-            onClick={() => setModalMessage(null)}
-            className="text-[#a2a0b0] hover:text-white"
-          >
-            ✕
-          </button>
-        </div>
-      )}
     </DashboardLayout>
   );
 };

@@ -389,3 +389,68 @@ def on_diagnostic_order_status_changed(test_order):
         payload={"test_order_id": str(test_order.id), "status": test_order.status},
         handler=_handler,
     )
+
+
+def on_invoice_payment_recorded(
+    *,
+    hospital_id,
+    patient_visit_id,
+    invoice_id,
+    payment_id,
+    is_visit_settled: bool,
+    actor_user=None,
+    actor_employee=None,
+):
+    """
+    Processes an Accounting payment event in WorkflowOrchestrator.
+    Never creates or modifies Payment/Transaction records.
+    Only completes the visit's billing_settlement task when all non-VOIDED
+    visit invoices are PAID (and at least one non-VOIDED invoice exists).
+    """
+    wf = WorkflowInstance.objects.filter(
+        hospital_id=hospital_id,
+        patient_visit_id=patient_visit_id,
+    ).first()
+
+    def _handler(event, workflow):
+        if workflow is None or not event.payload.get("is_visit_settled"):
+            return
+
+        billing_task = (
+            WorkflowTask.objects.select_for_update()
+            .filter(
+                workflow=workflow,
+                task_type=WorkflowTask.TaskType.BILLING_SETTLEMENT,
+            )
+            .first()
+        )
+        if billing_task is not None and billing_task.status in (
+            WorkflowTask.Status.READY,
+            WorkflowTask.Status.IN_PROGRESS,
+        ):
+            WorkflowOrchestrator.complete_task(
+                billing_task.id,
+                actor_user=actor_user,
+                actor_employee=actor_employee,
+                reason="All active visit invoices settled.",
+                check_completion=False,
+            )
+
+        WorkflowOrchestrator.try_complete_visit(workflow.id)
+
+    return WorkflowOrchestrator.handle_event(
+        hospital_id=hospital_id,
+        event_type="accounting.payment_recorded",
+        idempotency_key=f"accounting.payment_recorded:{payment_id}",
+        source_department=DepartmentType.ACCOUNTING,
+        source_object_id=payment_id,
+        workflow_id=wf.id if wf else None,
+        patient_visit_id=patient_visit_id,
+        payload={
+            "invoice_id": str(invoice_id),
+            "payment_id": str(payment_id),
+            "patient_visit_id": str(patient_visit_id),
+            "is_visit_settled": bool(is_visit_settled),
+        },
+        handler=_handler,
+    )

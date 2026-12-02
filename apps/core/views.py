@@ -2,8 +2,10 @@ from django.contrib.auth import login, logout, get_user_model, update_session_au
 from django.contrib.auth.tokens import default_token_generator
 from django.db import transaction
 from django.utils import timezone
+from django.utils.decorators import method_decorator
 from django.utils.http import urlsafe_base64_encode, urlsafe_base64_decode
 from django.utils.encoding import force_bytes, force_str
+from django.views.decorators.csrf import ensure_csrf_cookie
 from django.core.mail import send_mail
 from django.conf import settings
 
@@ -31,8 +33,15 @@ from apps.core.serializers import (
     EmployeeSerializer,
     EmployeeRegistrationSerializer,
     EmployeeStatusUpdateSerializer,
+    StaffOnboardingSerializer,
 )
-from apps.core.permissions import IsHospitalAdmin, IsHospitalStaff, IsHospitalAdminOrReadOnlyStaff
+from apps.core.permissions import (
+    IsHospitalAdmin,
+    IsHospitalStaff,
+    IsHospitalAdminOrReadOnlyStaff,
+    get_active_employee_for_hospital,
+)
+from apps.hospitals.models import Hospital
 
 User = get_user_model()
 
@@ -42,6 +51,19 @@ User = get_user_model()
 # ==============================================================================
 
 from rest_framework.authentication import SessionAuthentication
+
+
+@method_decorator(ensure_csrf_cookie, name="get")
+class CsrfInitView(APIView):
+    """
+    GET /api/auth/csrf/
+    Ensures the Django CSRF cookie is set for the SPA prior to session login.
+    """
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        return Response({"detail": "CSRF cookie set."}, status=status.HTTP_200_OK)
+
 
 class LoginView(APIView):
     """
@@ -393,6 +415,67 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                 )
 
         return super().create(request, *args, **kwargs)
+
+    @action(detail=False, methods=["post"], url_path="onboard", permission_classes=[IsAuthenticated, IsHospitalAdmin])
+    def onboard(self, request):
+        """
+        POST /api/employees/onboard/
+        Atomically creates a non-superuser User and Employee for the Hospital Admin's
+        authorized hospital (resolved from X-Hospital-ID or ?hospital=).
+        """
+        hospital_id = (
+            request.headers.get("X-Hospital-ID")
+            or request.query_params.get("hospital")
+        )
+        if not hospital_id:
+            raise ValidationError({"hospital": "Hospital context (X-Hospital-ID header) is required."})
+
+        hospital = Hospital.objects.filter(id=hospital_id).first()
+        if not hospital:
+            raise ValidationError({"hospital": "Hospital not found."})
+
+        approver = None
+        if not request.user.is_superuser:
+            approver = get_active_employee_for_hospital(request.user, hospital.id)
+            if not approver or approver.role != EmployeeRole.HOSPITAL_ADMIN:
+                raise PermissionDenied("Only an authorized Hospital Administrator in this hospital can onboard staff.")
+
+        serializer = StaffOnboardingSerializer(data=request.data, context={"hospital": hospital})
+        serializer.is_valid(raise_exception=True)
+        v = serializer.validated_data
+
+        with transaction.atomic():
+            user = User.objects.create_user(
+                email=v["email"],
+                phone=v["phone"],
+                password=v["password"],
+                first_name=v["first_name"],
+                last_name=v["last_name"],
+            )
+            auto_approve = v["auto_approve"]
+            employee = Employee(
+                user=user,
+                hospital=hospital,
+                department=v["department_obj"],
+                employee_id=v["employee_id"],
+                designation=v["designation"],
+                role=v["role"],
+                joining_date=v["joining_date"],
+                employment_status=EmploymentStatus.ACTIVE,
+                approval_status=ApprovalStatus.APPROVED if auto_approve else ApprovalStatus.PENDING,
+                approved_by=approver if auto_approve else None,
+                approved_at=timezone.now() if auto_approve else None,
+            )
+            employee.full_clean()
+            employee.save()
+
+        return Response(
+            {
+                "message": f"Staff member {employee.employee_id} onboarded successfully.",
+                "employee": EmployeeSerializer(employee).data,
+            },
+            status=status.HTTP_201_CREATED,
+        )
 
     @action(detail=False, methods=["post"], url_path="register")
     def register(self, request):
