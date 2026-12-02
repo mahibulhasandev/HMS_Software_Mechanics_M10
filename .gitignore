@@ -74,3 +74,5 @@ dist/
 # ==============================
 docker-data/
 postgres-data/
+
+multi_hospital_erd_with_row_separators.drawio
