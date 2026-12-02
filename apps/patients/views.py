@@ -1,8 +1,11 @@
 from rest_framework import viewsets
 from rest_framework.authentication import SessionAuthentication
+from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError, PermissionDenied
-from django.db.models import ProtectedError
+from django.db import transaction
+from django.db.models import Prefetch, ProtectedError
 from django.apps import apps
 
 from .models import Patient, PatientVisit
@@ -126,6 +129,171 @@ class PatientViewSet(viewsets.ModelViewSet):
                 "detail": "Cannot delete this patient because visit records exist."
             })
 
+    @staticmethod
+    def _serialize_diagnostic_order(order):
+        report = getattr(order, "diagnostic_report", None)
+        return {
+            "id": str(order.id),
+            "hospital_id": str(order.hospital_id),
+            "patient_visit_id": str(order.patient_visit_id) if order.patient_visit_id else None,
+            "source_type": order.source_type,
+            "internal_prescription_id": (
+                str(order.internal_prescription_id) if order.internal_prescription_id else None
+            ),
+            "status": order.status,
+            "created_at": order.created_at,
+            "items": [
+                {
+                    "id": str(item.id),
+                    "diagnostic_test_id": str(item.diagnostic_test_id),
+                    "test_code": item.diagnostic_test.test_code,
+                    "test_name": item.diagnostic_test.name,
+                    "status": item.status,
+                    "price_at_order": f"{item.price_at_order:.2f}",
+                    "results": [
+                        {
+                            "id": str(res.id),
+                            "parameter_name": res.parameter_name,
+                            "result_value": res.result_value,
+                            "unit": res.unit,
+                            "reference_range": res.reference_range,
+                            "flag": res.flag,
+                        }
+                        for res in item.results.all()
+                    ],
+                }
+                for item in order.items.all()
+            ],
+            "diagnostic_report": (
+                {
+                    "id": str(report.id),
+                    "report_number": report.report_number,
+                    "status": report.status,
+                    "summary": report.summary,
+                    "released_at": getattr(report, "released_at", None),
+                }
+                if report
+                else None
+            ),
+        }
+
+    @action(detail=True, methods=["get"], url_path="history")
+    def history(self, request, pk=None):
+        """
+        GET /api/patients/<uuid:id>/history/
+        Hospital-scoped longitudinal patient history across PatientVisits,
+        Consultations, Diagnoses, Prescriptions, and Diagnostic orders/results/reports.
+        """
+        patient = self.get_object()
+        hospital_id = patient.hospital_id
+
+        from apps.clinic.models import Consultation, Diagnosis, Prescription
+        from apps.diagnostic.models import TestOrder
+
+        visits = (
+            PatientVisit.objects.filter(hospital_id=hospital_id, patient=patient)
+            .prefetch_related(
+                Prefetch(
+                    "consultations",
+                    queryset=Consultation.objects.filter(hospital_id=hospital_id)
+                    .select_related("doctor")
+                    .prefetch_related(
+                        Prefetch(
+                            "diagnoses",
+                            queryset=Diagnosis.objects.filter(hospital_id=hospital_id).order_by("created_at"),
+                        ),
+                        Prefetch(
+                            "prescriptions",
+                            queryset=Prescription.objects.filter(hospital_id=hospital_id)
+                            .prefetch_related("items")
+                            .order_by("prescribed_at"),
+                        ),
+                    )
+                    .order_by("created_at"),
+                ),
+                Prefetch(
+                    "diagnostic_orders",
+                    queryset=TestOrder.objects.filter(hospital_id=hospital_id)
+                    .prefetch_related("items__diagnostic_test", "items__results", "diagnostic_report")
+                    .order_by("created_at"),
+                ),
+            )
+            .order_by("-visit_date", "-created_at")
+        )
+
+        standalone_orders = (
+            TestOrder.objects.filter(
+                hospital_id=hospital_id,
+                patient=patient,
+                patient_visit__isnull=True,
+            )
+            .prefetch_related("items__diagnostic_test", "items__results", "diagnostic_report")
+            .order_by("-created_at")
+        )
+
+        visit_entries = []
+        for visit in visits:
+            visit_data = PatientVisitSerializer(visit).data
+            visit_data["consultations"] = [
+                {
+                    "id": str(cons.id),
+                    "doctor_id": str(cons.doctor_id),
+                    "doctor_name": cons.doctor.full_name,
+                    "status": cons.status,
+                    "complaints": cons.complaints,
+                    "examination_notes": cons.examination_notes,
+                    "advice": cons.advice,
+                    "follow_up_date": cons.follow_up_date,
+                    "completed_at": cons.completed_at,
+                    "diagnoses": [
+                        {
+                            "id": str(diag.id),
+                            "diagnosis_name": diag.diagnosis_name,
+                            "icd_code": diag.icd_code,
+                            "diagnosis_type": diag.diagnosis_type,
+                            "notes": diag.notes,
+                        }
+                        for diag in cons.diagnoses.all()
+                    ],
+                    "prescriptions": [
+                        {
+                            "id": str(rx.id),
+                            "notes": rx.notes,
+                            "prescribed_at": rx.prescribed_at,
+                            "items": [
+                                {
+                                    "id": str(item.id),
+                                    "medicine_id": str(item.medicine_id),
+                                    "dosage": item.dosage,
+                                    "frequency": item.frequency,
+                                    "duration_days": item.duration_days,
+                                    "quantity": item.quantity,
+                                    "instructions": item.instructions,
+                                }
+                                for item in rx.items.all()
+                            ],
+                        }
+                        for rx in cons.prescriptions.all()
+                    ],
+                }
+                for cons in visit.consultations.all()
+            ]
+            visit_data["diagnostic_orders"] = [
+                self._serialize_diagnostic_order(order)
+                for order in visit.diagnostic_orders.all()
+            ]
+            visit_entries.append(visit_data)
+
+        return Response(
+            {
+                "patient": PatientSerializer(patient).data,
+                "visits": visit_entries,
+                "standalone_diagnostic_orders": [
+                    self._serialize_diagnostic_order(order) for order in standalone_orders
+                ],
+            }
+        )
+
 
 class PatientVisitViewSet(viewsets.ModelViewSet):
     """
@@ -216,7 +384,11 @@ class PatientVisitViewSet(viewsets.ModelViewSet):
                 if not emp:
                     raise PermissionDenied("You are not an authorized staff member for this hospital.")
 
-        serializer.save()
+        with transaction.atomic():
+            visit = serializer.save()
+            from apps.workflow.integrations import on_walk_in_visit_created
+
+            on_walk_in_visit_created(visit)
 
     def perform_update(self, serializer):
         user = self.request.user

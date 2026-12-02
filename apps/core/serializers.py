@@ -6,10 +6,12 @@ from django.utils import timezone
 from apps.hospitals.models import Hospital
 from apps.core.models import (
     Department,
+    DepartmentType,
     Employee,
     EmployeeRole,
     EmploymentStatus,
     ApprovalStatus,
+    phone_validator,
 )
 
 User = get_user_model()
@@ -71,9 +73,10 @@ class UserProfileSerializer(serializers.ModelSerializer):
             "last_name",
             "full_name",
             "is_active",
+            "is_superuser",
             "date_joined",
         ]
-        read_only_fields = ["id", "is_active", "date_joined"]
+        read_only_fields = ["id", "is_active", "is_superuser", "date_joined"]
 
 
 class PasswordChangeSerializer(serializers.Serializer):
@@ -257,3 +260,102 @@ class EmployeeStatusUpdateSerializer(serializers.ModelSerializer):
         if department and department.hospital_id != employee.hospital_id:
             raise serializers.ValidationError("Department must belong to the same hospital.")
         return department
+
+
+ROLE_DEPARTMENT_COMPATIBILITY = {
+    EmployeeRole.DOCTOR: {DepartmentType.CLINICAL},
+    EmployeeRole.NURSE: {DepartmentType.CLINICAL, DepartmentType.NURSING},
+    EmployeeRole.RECEPTIONIST: {DepartmentType.ADMINISTRATIVE, DepartmentType.CLINICAL},
+    EmployeeRole.PHARMACIST: {DepartmentType.PHARMACY},
+    EmployeeRole.LAB_TECHNICIAN: {DepartmentType.DIAGNOSTIC},
+    EmployeeRole.ACCOUNTANT: {DepartmentType.ACCOUNTING},
+    EmployeeRole.BLOOD_BANK_STAFF: {DepartmentType.DIAGNOSTIC, DepartmentType.CLINICAL, DepartmentType.SUPPORT},
+    EmployeeRole.GENERAL_STAFF: set(DepartmentType.values),
+}
+
+
+class StaffOnboardingSerializer(serializers.Serializer):
+    """
+    Creates a User account and an Employee record atomically for the
+    Hospital Administrator's authorized hospital.
+    """
+
+    first_name = serializers.CharField(max_length=100, required=False, allow_blank=True, default="")
+    last_name = serializers.CharField(max_length=100, required=False, allow_blank=True, default="")
+    email = serializers.EmailField(required=False, allow_null=True, allow_blank=True, default=None)
+    phone = serializers.CharField(
+        max_length=20,
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+        default=None,
+        validators=[phone_validator],
+    )
+    password = serializers.CharField(
+        required=True,
+        write_only=True,
+        style={"input_type": "password"},
+    )
+    employee_id = serializers.CharField(max_length=50, required=True)
+    designation = serializers.CharField(max_length=100, required=True)
+    role = serializers.ChoiceField(choices=EmployeeRole.choices, required=True)
+    department = serializers.UUIDField(required=False, allow_null=True, default=None)
+    joining_date = serializers.DateField(required=False, default=timezone.localdate)
+    auto_approve = serializers.BooleanField(required=False, default=True)
+
+    def validate_role(self, value):
+        if value == EmployeeRole.HOSPITAL_ADMIN:
+            raise serializers.ValidationError(
+                "Assigning hospital_admin privileges is not permitted through staff onboarding."
+            )
+        return value
+
+    def validate_password(self, value):
+        validate_password(value)
+        return value
+
+    def validate(self, attrs):
+        hospital = self.context["hospital"]
+
+        raw_email = attrs.get("email")
+        email = raw_email.strip().lower() if isinstance(raw_email, str) and raw_email.strip() else None
+        raw_phone = attrs.get("phone")
+        phone = raw_phone.strip() if isinstance(raw_phone, str) and raw_phone.strip() else None
+
+        if not email and not phone:
+            raise serializers.ValidationError("Either email or phone number is required.")
+
+        if email and User.objects.filter(email__iexact=email).exists():
+            raise serializers.ValidationError({"email": "A user with this email already exists."})
+        if phone and User.objects.filter(phone=phone).exists():
+            raise serializers.ValidationError({"phone": "A user with this phone number already exists."})
+
+        employee_id = attrs["employee_id"].strip()
+        if not employee_id:
+            raise serializers.ValidationError({"employee_id": "Employee ID is required."})
+        if Employee.objects.filter(hospital=hospital, employee_id=employee_id).exists():
+            raise serializers.ValidationError({
+                "employee_id": "An employee with this Employee ID already exists in this hospital."
+            })
+
+        dept_obj = None
+        dept_id = attrs.get("department")
+        if dept_id is not None:
+            dept_obj = Department.objects.filter(id=dept_id, hospital=hospital, is_active=True).first()
+            if not dept_obj:
+                raise serializers.ValidationError({
+                    "department": "Active department not found in this hospital."
+                })
+            allowed_types = ROLE_DEPARTMENT_COMPATIBILITY.get(attrs["role"], set())
+            if dept_obj.department_type not in allowed_types:
+                raise serializers.ValidationError({
+                    "department": (
+                        f"Role '{attrs['role']}' is incompatible with department type '{dept_obj.department_type}'."
+                    )
+                })
+
+        attrs["email"] = email
+        attrs["phone"] = phone
+        attrs["employee_id"] = employee_id
+        attrs["department_obj"] = dept_obj
+        return attrs

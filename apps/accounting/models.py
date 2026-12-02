@@ -198,6 +198,9 @@ class InvoiceItem(HospitalOwnedModel):
     appointment_id = models.UUIDField(
         null=True, blank=True
     )
+    consultation_id = models.UUIDField(
+        null=True, blank=True
+    )
     test_order_item_id = models.UUIDField(
         null=True, blank=True
     )
@@ -238,6 +241,10 @@ class InvoiceItem(HospitalOwnedModel):
                 condition=(
                     ~(
                         models.Q(appointment_id__isnull=False)
+                        & models.Q(consultation_id__isnull=False)
+                    )
+                    & ~(
+                        models.Q(appointment_id__isnull=False)
                         & models.Q(test_order_item_id__isnull=False)
                     )
                     & ~(
@@ -250,6 +257,22 @@ class InvoiceItem(HospitalOwnedModel):
                     )
                     & ~(
                         models.Q(appointment_id__isnull=False)
+                        & models.Q(emergency_case_id__isnull=False)
+                    )
+                    & ~(
+                        models.Q(consultation_id__isnull=False)
+                        & models.Q(test_order_item_id__isnull=False)
+                    )
+                    & ~(
+                        models.Q(consultation_id__isnull=False)
+                        & models.Q(medicine_sale_item_id__isnull=False)
+                    )
+                    & ~(
+                        models.Q(consultation_id__isnull=False)
+                        & models.Q(blood_issue_id__isnull=False)
+                    )
+                    & ~(
+                        models.Q(consultation_id__isnull=False)
                         & models.Q(emergency_case_id__isnull=False)
                     )
                     & ~(
@@ -297,6 +320,17 @@ class InvoiceItem(HospitalOwnedModel):
                     )
                 ),
                 name="uq_inv_item_appt_active"
+            ),
+
+            models.UniqueConstraint(
+                fields=["hospital_id", "consultation_id"],
+                condition=(
+                    models.Q(consultation_id__isnull=False)
+                    & ~models.Q(
+                        status=InvoiceItemStatus.VOIDED
+                    )
+                ),
+                name="uq_inv_item_consultation_active"
             ),
 
             models.UniqueConstraint(
@@ -419,6 +453,9 @@ class Payment(HospitalOwnedModel):
     )
 
     reference_no = models.TextField()
+    idempotency_key = models.CharField(
+        max_length=160, null=True, blank=True
+    )
     paid_at = models.DateTimeField()
 
     class Meta:
@@ -427,6 +464,11 @@ class Payment(HospitalOwnedModel):
             models.UniqueConstraint(
                 fields=["hospital_id", "id"],
                 name="uq_payment_hospital_id"
+            ),
+            models.UniqueConstraint(
+                fields=["hospital_id", "idempotency_key"],
+                condition=models.Q(idempotency_key__isnull=False),
+                name="uq_payment_hospital_idempotency"
             ),
 
             models.CheckConstraint(

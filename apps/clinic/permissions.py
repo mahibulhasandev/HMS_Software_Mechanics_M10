@@ -172,3 +172,31 @@ class IsClinicStaff(BaseHospitalScopedPermission):
                 "nurse",
                 "receptionist",
             }
+
+
+class IsClinicalOrPharmacyStaff(BaseHospitalScopedPermission):
+    """
+    Grants access to clinical and pharmacy staff for prescription viewing/dispensing:
+    - Hospital Admin
+    - Doctor
+    - Nurse
+    - Pharmacist
+    (Receptionists are strictly excluded)
+    """
+
+    def __init__(self):
+        Employee, EmployeeRole, ApprovalStatus, EmploymentStatus = get_employee_model_and_enums()
+        if EmployeeRole:
+            self.allowed_roles = {
+                EmployeeRole.HOSPITAL_ADMIN,
+                EmployeeRole.DOCTOR,
+                EmployeeRole.NURSE,
+                EmployeeRole.PHARMACIST,
+            }
+        else:
+            self.allowed_roles = {
+                "hospital_admin",
+                "doctor",
+                "nurse",
+                "pharmacist",
+            }

@@ -5,6 +5,8 @@ from django.core.exceptions import ValidationError
 from django.db import models
 from django.utils import timezone
 
+from apps.patients.models import PatientVisit
+
 
 class TestCategory(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -144,6 +146,13 @@ class TestOrder(models.Model):
                 errors["patient_visit"] = "Visit must belong to the same hospital."
             elif self.patient_id and self.patient_visit.patient_id != self.patient_id:
                 errors["patient_visit"] = "Visit must belong to the selected patient."
+            elif self._state.adding and self.patient_visit.status in (
+                PatientVisit.Status.COMPLETED,
+                PatientVisit.Status.CANCELLED,
+            ):
+                errors["patient_visit"] = (
+                    f"Cannot create a diagnostic test order for a {self.patient_visit.status} patient visit."
+                )
 
         if self.source_type == self.SourceType.INTERNAL_PRESCRIPTION:
             if not self.internal_prescription_id:

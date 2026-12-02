@@ -176,6 +176,10 @@ class Appointment(models.Model):
 
 class Consultation(models.Model):
 
+    class Status(models.TextChoices):
+        IN_PROGRESS = "in_progress", "In Progress"
+        COMPLETED = "completed", "Completed"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
 
     hospital = models.ForeignKey(
@@ -210,6 +214,14 @@ class Consultation(models.Model):
 
     follow_up_date = models.DateField(null=True, blank=True)
 
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.IN_PROGRESS,
+        db_index=True,
+    )
+    completed_at = models.DateTimeField(null=True, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -219,6 +231,7 @@ class Consultation(models.Model):
         indexes = [
             models.Index(fields=["hospital", "created_at"]),
             models.Index(fields=["doctor", "created_at"]),
+            models.Index(fields=["hospital", "status"]),
         ]
 
     def clean(self):
@@ -240,10 +253,13 @@ class Consultation(models.Model):
     @property
     def is_completed(self):
         """
-        Reliable completion-state check:
-        A consultation is completed if either its linked appointment or patient visit is COMPLETED.
+        Authoritative completion-state check:
+        1. Consultation.status == COMPLETED (primary authoritative state)
+        2. Fallback for legacy/fixture records: linked Appointment or PatientVisit is COMPLETED.
         Handles walk-in consultations where appointment is None.
         """
+        if self.status == self.Status.COMPLETED:
+            return True
         if self.appointment_id and self.appointment.status == Appointment.Status.COMPLETED:
             return True
         if self.patient_visit_id and self.patient_visit.status == "completed":
@@ -331,6 +347,20 @@ class Prescription(models.Model):
             if self.consultation.hospital_id != self.hospital_id:
                 raise ValidationError("Consultation and hospital must match.")
 
+    @property
+    def is_completed(self):
+        return self.consultation.is_completed if self.consultation_id else False
+
+    @property
+    def doctor(self):
+        return self.consultation.doctor if self.consultation_id else None
+
+    @property
+    def patient(self):
+        if self.consultation_id and self.consultation.patient_visit:
+            return self.consultation.patient_visit.patient
+        return None
+
     def __str__(self):
         return f"Prescription - {self.consultation}"
 
@@ -379,6 +409,10 @@ class PrescriptionItem(models.Model):
         if self.prescription_id and self.hospital_id:
             if self.prescription.hospital_id != self.hospital_id:
                 raise ValidationError("Prescription and hospital must match.")
+
+    @property
+    def is_completed(self):
+        return self.prescription.is_completed if self.prescription_id else False
 
     def __str__(self):
         return f"{self.dosage} - {self.frequency}"

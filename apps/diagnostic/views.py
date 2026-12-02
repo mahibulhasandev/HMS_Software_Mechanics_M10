@@ -1,5 +1,8 @@
+from django.db import transaction
 from django.db.models import ProtectedError
 from django.utils import timezone
+
+from apps.patients.models import PatientVisit
 from rest_framework import status, viewsets
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import action
@@ -188,9 +191,41 @@ class TestOrderViewSet(BaseDiagnosticViewSet):
         if not hospital_id:
             raise ValidationError({"hospital_id": "Hospital ID is required."})
         self._ensure_hospital_access(hospital_id)
-        serializer.save(
-            created_by_hospital_user_id=get_hospital_user_id(self.request.user, hospital_id)
-        )
+        visit = serializer.validated_data.get("patient_visit")
+        with transaction.atomic():
+            if visit is not None:
+                from apps.workflow.models import WorkflowInstance
+
+                WorkflowInstance.objects.select_for_update().filter(patient_visit_id=visit.pk).first()
+                locked_visit = PatientVisit.objects.select_for_update().get(pk=visit.pk)
+                if locked_visit.status in (PatientVisit.Status.COMPLETED, PatientVisit.Status.CANCELLED):
+                    raise ValidationError({
+                        "patient_visit": f"Cannot create a diagnostic test order for a {locked_visit.status} patient visit."
+                    })
+            order = serializer.save(
+                created_by_hospital_user_id=get_hospital_user_id(self.request.user, hospital_id)
+            )
+            from apps.workflow.integrations import on_diagnostic_order_created
+
+            on_diagnostic_order_created(order)
+
+    def perform_update(self, serializer):
+        hospital_id = serializer.instance.hospital_id
+        self._ensure_hospital_access(hospital_id)
+        with transaction.atomic():
+            if serializer.instance.patient_visit_id:
+                from apps.workflow.models import WorkflowInstance
+
+                WorkflowInstance.objects.select_for_update().filter(
+                    patient_visit_id=serializer.instance.patient_visit_id
+                ).first()
+                PatientVisit.objects.select_for_update().get(pk=serializer.instance.patient_visit_id)
+            old_status = serializer.instance.status
+            order = serializer.save()
+            if order.status != old_status:
+                from apps.workflow.integrations import on_diagnostic_order_status_changed
+
+                on_diagnostic_order_status_changed(order)
 
     @action(detail=False, methods=["get"], url_path="patient-history")
     def patient_history(self, request):

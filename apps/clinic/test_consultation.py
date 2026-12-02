@@ -1,6 +1,6 @@
 import datetime
 import uuid
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase
 from django.contrib.auth import get_user_model
 from django.utils import timezone
 from rest_framework import status
@@ -15,7 +15,8 @@ from apps.core.models import (
 )
 from apps.doctors.models import Doctor, DoctorDepartment
 from apps.patients.models import Patient, PatientVisit
-from apps.clinic.models import Appointment, Consultation, Diagnosis
+from apps.clinic.models import Appointment, Consultation, Diagnosis, Prescription
+from apps.diagnostic.models import TestOrder
 
 User = get_user_model()
 
@@ -501,8 +502,30 @@ class ConsultationAndDiagnosisAPITests(TestCase):
         # Verify linked status transitions
         appt.refresh_from_db()
         visit.refresh_from_db()
+        consultation.refresh_from_db()
         self.assertEqual(appt.status, Appointment.Status.COMPLETED)
+        # Phase 2D.4.1: Consultation completion creates a required billing_settlement task
+        # keeping PatientVisit IN_PROGRESS until billing settlement completes.
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+        from apps.workflow.models import WorkflowTask
+        from apps.workflow.services import WorkflowOrchestrator
+
+        billing_task = WorkflowTask.objects.get(
+            patient_visit=visit,
+            task_type=WorkflowTask.TaskType.BILLING_SETTLEMENT,
+        )
+        self.assertTrue(billing_task.is_required)
+        self.assertEqual(billing_task.status, WorkflowTask.Status.READY)
+        WorkflowOrchestrator.complete_task(
+            billing_task.id,
+            actor_user=self.user_doc1,
+            reason="Test billing settlement completion",
+        )
+        visit.refresh_from_db()
         self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
+        self.assertEqual(consultation.status, Consultation.Status.COMPLETED)
+        self.assertIsNotNone(consultation.completed_at)
+        self.assertTrue(consultation.is_completed)
 
         # Attempt to modify clinical notes on completed consultation must fail
         res_patch = self.client.patch(
@@ -667,8 +690,24 @@ class ConsultationAndDiagnosisAPITests(TestCase):
         self.assertEqual(res.status_code, status.HTTP_200_OK)
 
         visit.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+        from apps.workflow.models import WorkflowTask
+        from apps.workflow.services import WorkflowOrchestrator
+
+        billing_task = WorkflowTask.objects.get(
+            patient_visit=visit,
+            task_type=WorkflowTask.TaskType.BILLING_SETTLEMENT,
+        )
+        WorkflowOrchestrator.complete_task(
+            billing_task.id,
+            actor_user=self.user_doc1,
+            reason="Test billing settlement completion",
+        )
+        visit.refresh_from_db()
         self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
         consultation.refresh_from_db()
+        self.assertEqual(consultation.status, Consultation.Status.COMPLETED)
+        self.assertIsNotNone(consultation.completed_at)
         self.assertTrue(consultation.is_completed)
 
     def test_concurrent_duplicate_consultation_rejection_under_lock(self):
@@ -711,3 +750,282 @@ class ConsultationAndDiagnosisAPITests(TestCase):
         self.assertEqual(res2.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("patient_visit", res2.data)
         self.assertEqual(Consultation.objects.filter(patient_visit=visit).count(), 1)
+
+    def test_complete_consultation_with_prescription_keeps_visit_in_progress(self):
+        """
+        Completing a consultation that has a Prescription marks the Consultation and
+        Appointment COMPLETED, while keeping PatientVisit IN_PROGRESS for downstream Pharmacy.
+        """
+        appt = Appointment.objects.create(
+            hospital=self.hospital_a,
+            doctor=self.doctor1,
+            patient=self.patient_a,
+            appointment_date=timezone.localdate(),
+            appointment_time=datetime.time(17, 0),
+            status=Appointment.Status.CHECKED_IN,
+        )
+        visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        appt.patient_visit = visit
+        appt.save()
+
+        consultation = Consultation.objects.create(
+            hospital=self.hospital_a,
+            doctor=self.doctor1,
+            patient_visit=visit,
+            appointment=appt,
+            complaints="Prescribed medication",
+        )
+        Prescription.objects.create(
+            hospital=self.hospital_a,
+            consultation=consultation,
+            notes="Take after meals",
+        )
+
+        self.client.force_authenticate(user=self.user_doc1)
+        res = self.client.post(
+            f"/api/clinic/consultations/{consultation.id}/complete/",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK, res.data)
+
+        consultation.refresh_from_db()
+        appt.refresh_from_db()
+        visit.refresh_from_db()
+
+        self.assertEqual(consultation.status, Consultation.Status.COMPLETED)
+        self.assertIsNotNone(consultation.completed_at)
+        self.assertTrue(consultation.is_completed)
+        self.assertEqual(appt.status, Appointment.Status.COMPLETED)
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+
+    def test_complete_consultation_with_diagnostic_order_keeps_visit_in_progress(self):
+        """
+        Completing a consultation when an active diagnostic TestOrder exists on the
+        PatientVisit keeps PatientVisit IN_PROGRESS for downstream Diagnostic execution.
+        """
+        visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        consultation = Consultation.objects.create(
+            hospital=self.hospital_a,
+            doctor=self.doctor1,
+            patient_visit=visit,
+            appointment=None,
+            complaints="Ordered blood panel",
+        )
+        TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            patient_visit=visit,
+            source_type=TestOrder.SourceType.INTERNAL_PRESCRIPTION,
+            status=TestOrder.Status.PENDING,
+        )
+
+        self.client.force_authenticate(user=self.user_doc1)
+        res = self.client.post(
+            f"/api/clinic/consultations/{consultation.id}/complete/",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK, res.data)
+
+        consultation.refresh_from_db()
+        visit.refresh_from_db()
+
+        self.assertEqual(consultation.status, Consultation.Status.COMPLETED)
+        self.assertIsNotNone(consultation.completed_at)
+        self.assertTrue(consultation.is_completed)
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+
+    def test_complete_consultation_keeps_visit_in_progress_when_sibling_consultation_is_open(self):
+        """
+        If multiple Consultations exist on a PatientVisit, completing one keeps
+        PatientVisit IN_PROGRESS while a sibling consultation is still IN_PROGRESS.
+        """
+        visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-MULTI-CONS-01",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        c1 = Consultation.objects.create(
+            hospital=self.hospital_a,
+            doctor=self.doctor1,
+            patient_visit=visit,
+            complaints="Primary consult",
+        )
+        Consultation.objects.create(
+            hospital=self.hospital_a,
+            doctor=self.doctor2,
+            patient_visit=visit,
+            complaints="Sibling open consult",
+            status=Consultation.Status.IN_PROGRESS,
+        )
+
+        self.client.force_authenticate(user=self.user_doc1)
+        res = self.client.post(
+            f"/api/clinic/consultations/{c1.id}/complete/",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK, res.data)
+
+        c1.refresh_from_db()
+        visit.refresh_from_db()
+        self.assertEqual(c1.status, Consultation.Status.COMPLETED)
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+
+
+class ConsultationAndTestOrderConcurrencyTests(TransactionTestCase):
+    available_apps = [
+        "django.contrib.auth",
+        "django.contrib.contenttypes",
+        "django.contrib.sessions",
+        "apps.core",
+        "apps.hospitals",
+        "apps.doctors",
+        "apps.patients",
+        "apps.clinic",
+        "apps.diagnostic",
+        "apps.pharmacy",
+        "apps.workflow",
+    ]
+    """PostgreSQL row-level locking test for concurrent Consultation completion and TestOrder creation."""
+
+    def setUp(self):
+        self.hospital = Hospital.objects.create(
+            registration_number="HOSP-CONC-11",
+            name="Concurrency Safety Hospital",
+            address="Dhaka",
+            phone="01788888888",
+        )
+        self.user_doc = User.objects.create_user(
+            email="doc.conc11@example.com",
+            password="Password123!",
+        )
+        self.emp_doc = Employee.objects.create(
+            user=self.user_doc,
+            hospital=self.hospital,
+            employee_id="DOC-CONC-11",
+            role=EmployeeRole.DOCTOR,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        )
+        self.user_tech = User.objects.create_user(
+            email="tech.conc11@example.com",
+            password="Password123!",
+        )
+        Employee.objects.create(
+            user=self.user_tech,
+            hospital=self.hospital,
+            employee_id="TECH-CONC-11",
+            role=EmployeeRole.LAB_TECHNICIAN,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        )
+        self.dept = DoctorDepartment.objects.create(
+            hospital=self.hospital,
+            name="Medicine",
+        )
+        self.doctor = Doctor.objects.create(
+            hospital=self.hospital,
+            department=self.dept,
+            employee=self.emp_doc,
+            doctor_code="DOC-C11-01",
+            first_name="Tariq",
+            last_name="Ahmed",
+            gender=Doctor.Gender.MALE,
+            phone="+8801788888889",
+            status=Doctor.Status.ACTIVE,
+        )
+        self.patient = Patient.objects.create(
+            hospital=self.hospital,
+            patient_number="PAT-CONC-11",
+            first_name="Salma",
+            last_name="Begum",
+            gender="female",
+            phone="01788888880",
+        )
+
+    def test_concurrent_consultation_completion_and_test_order_creation_consistency(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from django.db import connections
+
+        visit = PatientVisit.objects.create(
+            hospital=self.hospital,
+            patient=self.patient,
+            visit_number="VIS-CONC-11-01",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        consultation = Consultation.objects.create(
+            hospital=self.hospital,
+            doctor=self.doctor,
+            patient_visit=visit,
+            complaints="Concurrent test",
+        )
+
+        barrier = threading.Barrier(2)
+
+        def complete_consultation():
+            client = APIClient()
+            client.force_authenticate(user=self.user_doc)
+            try:
+                barrier.wait(timeout=10)
+                return client.post(
+                    f"/api/clinic/consultations/{consultation.id}/complete/",
+                    HTTP_X_HOSPITAL_ID=str(self.hospital.id),
+                )
+            finally:
+                connections.close_all()
+
+        def create_test_order():
+            client = APIClient()
+            client.force_authenticate(user=self.user_tech)
+            try:
+                barrier.wait(timeout=10)
+                return client.post(
+                    "/api/diagnostic/test-orders/",
+                    {
+                        "hospital_id": str(self.hospital.id),
+                        "patient": str(self.patient.id),
+                        "patient_visit": str(visit.id),
+                        "source_type": TestOrder.SourceType.SELF_REQUEST,
+                    },
+                    format="json",
+                    HTTP_X_HOSPITAL_ID=str(self.hospital.id),
+                )
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            fut_complete = executor.submit(complete_consultation)
+            fut_order = executor.submit(create_test_order)
+            res_complete = fut_complete.result()
+            res_order = fut_order.result()
+
+        self.assertEqual(res_complete.status_code, status.HTTP_200_OK)
+        visit.refresh_from_db()
+        consultation.refresh_from_db()
+        self.assertEqual(consultation.status, Consultation.Status.COMPLETED)
+
+        active_orders = TestOrder.objects.filter(patient_visit=visit).exclude(status="cancelled").count()
+        if res_order.status_code == status.HTTP_201_CREATED:
+            self.assertEqual(active_orders, 1)
+            self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+        else:
+            self.assertEqual(res_order.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(active_orders, 0)
+            self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)

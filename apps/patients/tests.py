@@ -473,3 +473,211 @@ class PatientSecurityAndRBACTests(APITestCase):
         )
         self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("patient", res.data)
+
+    def test_visit_number_is_server_generated_on_create(self):
+        """POST /api/patient-visits/ generates VIS-YYYYMMDD-0001 on the backend."""
+        self.client.force_authenticate(user=self.receptionist_a_user)
+        now = timezone.now()
+        res = self.client.post(
+            reverse("patient-visit-list"),
+            {
+                "hospital": str(self.hospital_a.id),
+                "patient": str(self.patient_a.id),
+                "visit_type": "opd",
+                "visit_date": now.isoformat(),
+                "status": "registered",
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        expected_prefix = f"VIS-{timezone.localdate().strftime('%Y%m%d')}-"
+        self.assertEqual(res.data["visit_number"], f"{expected_prefix}0001")
+
+    def test_client_supplied_visit_number_is_ignored(self):
+        """Client-supplied visit_number cannot override backend sequence generation."""
+        self.client.force_authenticate(user=self.receptionist_a_user)
+        now = timezone.now()
+        res = self.client.post(
+            reverse("patient-visit-list"),
+            {
+                "hospital": str(self.hospital_a.id),
+                "patient": str(self.patient_a.id),
+                "visit_number": "CLIENT-SPOOF-9999",
+                "visit_type": "opd",
+                "visit_date": now.isoformat(),
+                "status": "registered",
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertNotEqual(res.data["visit_number"], "CLIENT-SPOOF-9999")
+        expected_prefix = f"VIS-{timezone.localdate().strftime('%Y%m%d')}-"
+        self.assertTrue(res.data["visit_number"].startswith(expected_prefix))
+
+    def test_same_day_visits_in_different_hospitals_start_at_0001(self):
+        """Hospital-specific sequences start independently at 0001 on the same day."""
+        today_str = timezone.localdate().strftime("%Y%m%d")
+        now = timezone.now()
+
+        self.client.force_authenticate(user=self.receptionist_a_user)
+        res_a = self.client.post(
+            reverse("patient-visit-list"),
+            {
+                "hospital": str(self.hospital_a.id),
+                "patient": str(self.patient_a.id),
+                "visit_type": "opd",
+                "visit_date": now.isoformat(),
+                "status": "registered",
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(res_a.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res_a.data["visit_number"], f"VIS-{today_str}-0001")
+
+        self.client.force_authenticate(user=self.admin_b_user)
+        res_b = self.client.post(
+            reverse("patient-visit-list"),
+            {
+                "hospital": str(self.hospital_b.id),
+                "patient": str(self.patient_b.id),
+                "visit_type": "opd",
+                "visit_date": now.isoformat(),
+                "status": "registered",
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_b.id),
+        )
+        self.assertEqual(res_b.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res_b.data["visit_number"], f"VIS-{today_str}-0001")
+
+    def test_creating_consultation_on_completed_patient_visit_is_rejected(self):
+        """Creating a Consultation on a COMPLETED PatientVisit returns 400 Bad Request."""
+        from apps.doctors.models import Doctor, DoctorDepartment
+
+        dept = DoctorDepartment.objects.create(
+            hospital=self.hospital_a,
+            name="General Medicine",
+        )
+        doctor = Doctor.objects.create(
+            hospital=self.hospital_a,
+            department=dept,
+            employee=self.doctor_a_emp,
+            doctor_code="DOC-PAT-TEST-01",
+            first_name="Doctor",
+            last_name="Alpha",
+            gender=Doctor.Gender.MALE,
+            phone="+8801710000002",
+            status=Doctor.Status.ACTIVE,
+        )
+        completed_visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.COMPLETED,
+        )
+
+        self.client.force_authenticate(user=self.doctor_a_user)
+        res = self.client.post(
+            "/api/clinic/consultations/",
+            {
+                "hospital": str(self.hospital_a.id),
+                "doctor": str(doctor.id),
+                "patient_visit": str(completed_visit.id),
+                "complaints": "Should not be allowed on completed visit",
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("patient_visit", res.data)
+
+    def test_cannot_manually_mark_active_visit_completed_via_api(self):
+        """Ordinary API users cannot manually PATCH PatientVisit.status to COMPLETED."""
+        visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-STAT-001",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        self.client.force_authenticate(user=self.doctor_a_user)
+        res = self.client.patch(
+            reverse("patient-visit-detail", args=[visit.id]),
+            {"status": PatientVisit.Status.COMPLETED},
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("status", res.data)
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+
+    def test_cannot_reopen_completed_patient_visit_via_api(self):
+        """Terminal COMPLETED PatientVisit cannot be reopened via PATCH/PUT."""
+        visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-STAT-002",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.COMPLETED,
+        )
+        self.client.force_authenticate(user=self.doctor_a_user)
+        res = self.client.patch(
+            reverse("patient-visit-detail", args=[visit.id]),
+            {"status": PatientVisit.Status.IN_PROGRESS},
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("status", res.data)
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
+
+    def test_cannot_reopen_cancelled_patient_visit_via_api(self):
+        """Terminal CANCELLED PatientVisit cannot be reopened via PATCH/PUT."""
+        visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-STAT-003",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.CANCELLED,
+        )
+        self.client.force_authenticate(user=self.doctor_a_user)
+        res = self.client.patch(
+            reverse("patient-visit-detail", args=[visit.id]),
+            {"status": PatientVisit.Status.REGISTERED},
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("status", res.data)
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.CANCELLED)
+
+    def test_legitimate_visit_cancellation_via_api_still_works(self):
+        """Registered or in-progress PatientVisit can still be legitimately cancelled via PATCH."""
+        visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-STAT-004",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.REGISTERED,
+        )
+        self.client.force_authenticate(user=self.doctor_a_user)
+        res = self.client.patch(
+            reverse("patient-visit-detail", args=[visit.id]),
+            {"status": PatientVisit.Status.CANCELLED},
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.CANCELLED)
