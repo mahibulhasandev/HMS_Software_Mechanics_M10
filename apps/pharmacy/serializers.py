@@ -223,6 +223,14 @@ class PharmacyPrescriptionSerializer(serializers.ModelSerializer):
     dispensing_summary = serializers.SerializerMethodField()
     items = serializers.SerializerMethodField()
 
+    def _get_dispensing_summary(self, obj):
+        cache = getattr(self, "_dispensing_summary_cache", None)
+        if cache is None:
+            cache = self._dispensing_summary_cache = {}
+        if obj.pk not in cache:
+            cache[obj.pk] = get_prescription_dispensing_summary(obj)
+        return cache[obj.pk]
+
     class Meta:
         model = Prescription
         fields = [
@@ -258,29 +266,40 @@ class PharmacyPrescriptionSerializer(serializers.ModelSerializer):
         return str(doctor) if doctor else None
 
     def get_dispensing_summary(self, obj):
-        summary = get_prescription_dispensing_summary(obj)
+        summary = self._get_dispensing_summary(obj)
         return {
             "status": summary["status"],
             "items_count": len(summary["items"]),
+            "items": summary["items"],
         }
 
     def get_items(self, obj):
-        summary = get_prescription_dispensing_summary(obj)
-        items_map = summary["items_by_id"]
+        """Return medicine details; dispensing quantities live in dispensing_summary.items."""
         result = []
-        for item in obj.items.all():
-            sum_data = items_map.get(str(item.id), {})
+        prescription_items = list(obj.items.all())
+        medicine_ids = [item.medicine_id for item in prescription_items if item.medicine_id]
+        catalog_medicines = {
+            str(medicine.id): medicine
+            for medicine in Medicine.objects.filter(
+                id__in=medicine_ids, hospital_id=obj.hospital_id
+            )
+        }
+        for item in prescription_items:
+            medicine = catalog_medicines.get(str(item.medicine_id)) if item.medicine_id else None
+            catalog_name = medicine.name if medicine else ""
+            catalog_generic_name = medicine.generic_name if medicine else ""
             result.append({
                 "id": str(item.id),
                 "medicine_id": str(item.medicine_id) if item.medicine_id else None,
+                "medicine_name": item.manual_medicine_name or catalog_name,
+                "medicine_generic_name": catalog_generic_name,
+                "manual_medicine_name": item.manual_medicine_name,
+                "manual_medicine_details": item.manual_medicine_details,
                 "dosage": item.dosage,
                 "frequency": item.frequency,
                 "duration_days": item.duration_days,
                 "quantity": item.quantity,
                 "instructions": item.instructions,
-                "dispensed_quantity": sum_data.get("dispensed_quantity", 0),
-                "remaining_quantity": sum_data.get("remaining_quantity", item.quantity),
-                "is_fully_dispensed": sum_data.get("is_fully_dispensed", False),
             })
         return result
 

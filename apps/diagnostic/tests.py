@@ -1,3 +1,4 @@
+import datetime
 import uuid
 from decimal import Decimal
 from django.utils import timezone
@@ -21,7 +22,8 @@ from apps.diagnostic.models import (
     TestResult,
 )
 from apps.hospitals.models import Hospital
-from apps.patients.models import Patient
+from apps.patients.models import Patient, PatientVisit
+from apps.workflow.models import WorkflowTask
 
 User = get_user_model()
 
@@ -526,6 +528,394 @@ class DiagnosticPatientAndClinicIntegrationTests(BaseDiagnosticTestCase):
             response.status_code,
             [status.HTTP_400_BAD_REQUEST, status.HTTP_403_FORBIDDEN],
         )
+
+
+class AtomicDoctorDiagnosticOrderTests(BaseDiagnosticTestCase):
+    url = "/api/diagnostic/test-orders/create-with-items/"
+
+    def setUp(self):
+        super().setUp()
+        self.client.force_authenticate(user=self.doctor_a)
+        self.visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number=f"VIS-ATOMIC-{uuid.uuid4().hex[:8]}",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        self.headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+
+    def _post(self, items, **overrides):
+        payload = {
+            "hospital_id": str(self.hospital_a.id),
+            "patient": str(self.patient_a.id),
+            "patient_visit": str(self.visit.id),
+            "source_type": TestOrder.SourceType.SELF_REQUEST,
+            "items": items,
+            **overrides,
+        }
+        return self.client.post(self.url, payload, format="json", **self.headers)
+
+    def test_atomic_order_accepts_catalog_item_and_creates_one_workflow_task(self):
+        response = self._post([{"diagnostic_test": str(self.test_a.id)}])
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        order = TestOrder.objects.get(pk=response.data["id"])
+        self.assertEqual(order.items.count(), 1)
+        self.assertEqual(response.data["items"][0]["test_name"], self.test_a.name)
+        self.assertEqual(
+            WorkflowTask.objects.filter(
+                patient_visit=self.visit,
+                reference_id=order.id,
+                task_type=WorkflowTask.TaskType.DIAGNOSTIC_ORDER,
+            ).count(),
+            1,
+        )
+
+    def test_atomic_order_accepts_manual_and_multiple_items_without_price(self):
+        response = self._post([
+            {"diagnostic_test": str(self.test_a.id)},
+            {
+                "manual_test_name": "Manual blood culture",
+                "manual_test_details": "Aerobic and anaerobic bottles",
+            },
+        ])
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(len(response.data["items"]), 2)
+        manual = next(item for item in response.data["items"] if item["diagnostic_test"] is None)
+        self.assertEqual(manual["manual_test_name"], "Manual blood culture")
+        self.assertEqual(manual["manual_test_details"], "Aerobic and anaerobic bottles")
+        self.assertIsNone(manual["price_at_order"])
+
+    def test_invalid_item_rolls_back_order_and_does_not_create_workflow_task(self):
+        response = self._post([
+            {"diagnostic_test": str(self.test_a.id)},
+            {
+                "diagnostic_test": str(self.test_a.id),
+                "manual_test_name": "Conflicting source",
+            },
+        ])
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(TestOrder.objects.filter(patient_visit=self.visit).exists())
+        self.assertFalse(WorkflowTask.objects.filter(patient_visit=self.visit).exists())
+
+    def test_empty_item_list_is_rejected_without_creating_order(self):
+        response = self._post([])
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(TestOrder.objects.filter(patient_visit=self.visit).exists())
+
+    def test_hospital_isolation_and_unauthorized_hospital_user(self):
+        cross_hospital = self._post(
+            [{"diagnostic_test": str(self.test_a.id)}],
+            patient=str(self.patient_b.id),
+        )
+        self.assertEqual(cross_hospital.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(TestOrder.objects.filter(patient_visit=self.visit).exists())
+
+        self.client.force_authenticate(user=self.admin_b)
+        denied = self._post(
+            [{"diagnostic_test": str(self.test_a.id)}],
+        )
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertFalse(TestOrder.objects.filter(patient_visit=self.visit).exists())
+
+
+class ManualDiagnosticTestEntryTests(BaseDiagnosticTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client.force_authenticate(user=self.doctor_a)
+        self.url = "/api/diagnostic/test-order-items/"
+        self.base_payload = {
+            "hospital_id": str(self.hospital_a.id),
+            "test_order": str(self.order_a.id),
+        }
+        self.headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+
+    def test_catalog_test_item_remains_supported(self):
+        response = self.client.post(
+            self.url,
+            {**self.base_payload, "diagnostic_test": str(self.test_a.id)},
+            format="json",
+            **self.headers,
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["test_name"], self.test_a.name)
+        self.assertEqual(str(response.data["price_at_order"]), str(self.test_a.price))
+        self.assertEqual(response.data["manual_test_name"], "")
+
+    def test_manual_test_item_is_visible_through_diagnostic_apis(self):
+        response = self.client.post(
+            self.url,
+            {
+                **self.base_payload,
+                "manual_test_name": "Manual blood culture",
+                "manual_test_details": "Aerobic and anaerobic bottles",
+            },
+            format="json",
+            **self.headers,
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertIsNone(response.data["diagnostic_test"])
+        self.assertIsNone(response.data["price_at_order"])
+        self.assertEqual(response.data["manual_test_name"], "Manual blood culture")
+        self.assertEqual(response.data["test_name"], "Manual blood culture")
+        self.assertEqual(response.data["manual_test_details"], "Aerobic and anaerobic bottles")
+
+        order_response = self.client.get(
+            f"/api/diagnostic/test-orders/{self.order_a.id}/",
+            **self.headers,
+        )
+        self.assertEqual(order_response.status_code, status.HTTP_200_OK)
+        nested_item = next(
+            item for item in order_response.data["items"]
+            if item["id"] == response.data["id"]
+        )
+        self.assertEqual(nested_item["manual_test_name"], "Manual blood culture")
+        self.assertEqual(nested_item["manual_test_details"], "Aerobic and anaerobic bottles")
+        self.assertIsNone(nested_item["diagnostic_test"])
+        self.assertIsNone(nested_item["price_at_order"])
+
+        list_response = self.client.get(
+            f"{self.url}?test_order={self.order_a.id}", **self.headers,
+        )
+        self.assertEqual(list_response.status_code, status.HTTP_200_OK)
+        listed_item = next(
+            item for item in self._extract_results(list_response)
+            if item["id"] == response.data["id"]
+        )
+        self.assertEqual(listed_item["manual_test_details"], "Aerobic and anaerobic bottles")
+        self.assertIsNone(listed_item["diagnostic_test"])
+        self.assertIsNone(listed_item["price_at_order"])
+
+        detail_response = self.client.get(
+            f"{self.url}{response.data['id']}/", **self.headers,
+        )
+        self.assertEqual(detail_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(detail_response.data["manual_test_name"], "Manual blood culture")
+        self.assertEqual(detail_response.data["manual_test_details"], "Aerobic and anaerobic bottles")
+        self.assertIsNone(detail_response.data["diagnostic_test"])
+        self.assertIsNone(detail_response.data["price_at_order"])
+
+    def test_test_item_requires_catalog_or_manual_name(self):
+        response = self.client.post(
+            self.url, self.base_payload, format="json", **self.headers,
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_test_item_rejects_catalog_and_manual_combination(self):
+        response = self.client.post(
+            self.url,
+            {
+                **self.base_payload,
+                "diagnostic_test": str(self.test_a.id),
+                "manual_test_name": "Another test",
+            },
+            format="json",
+            **self.headers,
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+
+class DiagnosticQueueAndItemStatusSyncTests(BaseDiagnosticTestCase):
+    def _make_order_with_workflow(self, suffix):
+        visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number=f"VIS-DIAG-SYNC-{suffix}-{uuid.uuid4().hex[:6]}",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        order = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            patient_visit=visit,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        from apps.workflow.integrations import on_diagnostic_order_created
+
+        on_diagnostic_order_created(order)
+        task = WorkflowTask.objects.get(
+            patient_visit=visit,
+            task_type=WorkflowTask.TaskType.DIAGNOSTIC_ORDER,
+            reference_id=order.id,
+        )
+        return order, task
+
+    def _make_manual_item(self, order, name, status_value=TestOrderItem.Status.ORDERED):
+        return TestOrderItem.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=order,
+            manual_test_name=name,
+            status=status_value,
+        )
+
+    def test_queue_status_and_date_filters_validate_and_preserve_hospital_scope(self):
+        old_date = timezone.localdate() - datetime.timedelta(days=4)
+        TestOrder.objects.filter(pk=self.order_a.pk).update(
+            created_at=timezone.make_aware(
+                datetime.datetime.combine(old_date, datetime.time.min)
+            )
+        )
+        self.client.force_authenticate(user=self.lab_tech_a)
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+
+        status_response = self.client.get(
+            "/api/diagnostic/test-orders/?status=pending", **headers,
+        )
+        self.assertEqual(status_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            {row["id"] for row in self._extract_results(status_response)},
+            {str(self.order_a.id)},
+        )
+
+        end_date_response = self.client.get(
+            f"/api/diagnostic/test-orders/?date_to={timezone.localdate().isoformat()}",
+            **headers,
+        )
+        self.assertEqual(end_date_response.status_code, status.HTTP_200_OK)
+        self.assertIn(
+            str(self.order_a.id),
+            {row["id"] for row in self._extract_results(end_date_response)},
+        )
+
+        start_date_response = self.client.get(
+            f"/api/diagnostic/test-orders/?date_from={timezone.localdate().isoformat()}",
+            **headers,
+        )
+        self.assertEqual(start_date_response.status_code, status.HTTP_200_OK)
+        self.assertNotIn(
+            str(self.order_a.id),
+            {row["id"] for row in self._extract_results(start_date_response)},
+        )
+
+        invalid_date = self.client.get(
+            "/api/diagnostic/test-orders/?date_from=not-a-date", **headers,
+        )
+        self.assertEqual(invalid_date.status_code, status.HTTP_400_BAD_REQUEST)
+        reversed_dates = self.client.get(
+            f"/api/diagnostic/test-orders/?date_from={timezone.localdate().isoformat()}&date_to={(timezone.localdate() - datetime.timedelta(days=1)).isoformat()}",
+            **headers,
+        )
+        self.assertEqual(reversed_dates.status_code, status.HTTP_400_BAD_REQUEST)
+        invalid_status = self.client.get(
+            "/api/diagnostic/test-orders/?status=unknown", **headers,
+        )
+        self.assertEqual(invalid_status.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # A Hospital A user cannot use a filter to retrieve Hospital B orders.
+        cross_hospital = self.client.get(
+            "/api/diagnostic/test-orders/",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+            HTTP_HOST="testserver",
+        )
+        self.assertEqual(cross_hospital.status_code, status.HTTP_200_OK)
+        self.assertNotIn(
+            str(self.order_b.id),
+            {row["id"] for row in self._extract_results(cross_hospital)},
+        )
+
+    def test_item_completion_syncs_parent_and_workflow_and_blocks_premature_completion(self):
+        order, task = self._make_order_with_workflow("COMPLETE")
+        first = self._make_manual_item(order, "Manual chemistry panel")
+        remaining = self._make_manual_item(order, "Manual electrolyte panel")
+        self.client.force_authenticate(user=self.lab_tech_a)
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+
+        first_complete = self.client.patch(
+            f"/api/diagnostic/test-order-items/{first.id}/",
+            {"status": TestOrderItem.Status.COMPLETED},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(first_complete.status_code, status.HTTP_200_OK, first_complete.data)
+        order.refresh_from_db()
+        task.refresh_from_db()
+        self.assertEqual(order.status, TestOrder.Status.PROCESSING)
+        self.assertEqual(task.status, WorkflowTask.Status.IN_PROGRESS)
+
+        premature_order_completion = self.client.patch(
+            f"/api/diagnostic/test-orders/{order.id}/",
+            {"status": TestOrder.Status.COMPLETED},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(premature_order_completion.status_code, status.HTTP_400_BAD_REQUEST)
+        order.refresh_from_db()
+        self.assertEqual(order.status, TestOrder.Status.PROCESSING)
+
+        cancel_remaining = self.client.patch(
+            f"/api/diagnostic/test-order-items/{remaining.id}/",
+            {"status": TestOrderItem.Status.CANCELLED},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(cancel_remaining.status_code, status.HTTP_200_OK, cancel_remaining.data)
+        order.refresh_from_db()
+        task.refresh_from_db()
+        self.assertEqual(order.status, TestOrder.Status.COMPLETED)
+        self.assertEqual(task.status, WorkflowTask.Status.COMPLETED)
+
+    def test_partial_item_cancellation_keeps_order_open_until_all_items_cancelled(self):
+        order, task = self._make_order_with_workflow("CANCEL")
+        first = self._make_manual_item(order, "Manual microscopy")
+        second = self._make_manual_item(order, "Manual culture")
+        self.client.force_authenticate(user=self.lab_tech_a)
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+
+        response = self.client.patch(
+            f"/api/diagnostic/test-order-items/{first.id}/",
+            {"status": TestOrderItem.Status.CANCELLED},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        order.refresh_from_db()
+        task.refresh_from_db()
+        self.assertEqual(order.status, TestOrder.Status.PENDING)
+        self.assertEqual(task.status, WorkflowTask.Status.READY)
+
+        response = self.client.patch(
+            f"/api/diagnostic/test-order-items/{second.id}/",
+            {"status": TestOrderItem.Status.CANCELLED},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        order.refresh_from_db()
+        task.refresh_from_db()
+        self.assertEqual(order.status, TestOrder.Status.CANCELLED)
+        self.assertEqual(task.status, WorkflowTask.Status.CANCELLED)
+
+    def test_receptionist_cannot_complete_items_or_enter_results(self):
+        item = self._make_manual_item(self.order_a, "Manual urinalysis")
+        self.client.force_authenticate(user=self.receptionist_a)
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+
+        item_response = self.client.patch(
+            f"/api/diagnostic/test-order-items/{item.id}/",
+            {"status": TestOrderItem.Status.COMPLETED},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(item_response.status_code, status.HTTP_403_FORBIDDEN)
+
+        result_response = self.client.post(
+            "/api/diagnostic/test-results/",
+            {
+                "hospital_id": str(self.hospital_a.id),
+                "test_order_item": str(item.id),
+                "parameter_name": "Observation",
+                "result_value": "Clear",
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(result_response.status_code, status.HTTP_403_FORBIDDEN)
 
 
 class DiagnosticLabResultAndReportWorkflowTests(BaseDiagnosticTestCase):
@@ -2179,6 +2569,24 @@ class DiagnosticReportAPIPermissionTests(TestCase):
 
     def test_creating_result_transitions_item_to_processing_and_syncs_order(self):
         from apps.diagnostic.models import TestResult
+        from django.apps import apps
+        from apps.core.models import ApprovalStatus, EmploymentStatus
+
+        if not self.has_employee_model:
+            self.skipTest("core.Employee model is not available in this test setup")
+
+        lab_tech = self.User.objects.create_user(
+            email=f"lab_result_{uuid.uuid4().hex[:6]}@example.com",
+            password="StrongPassword123!",
+        )
+        apps.get_model("core", "Employee").objects.create(
+            user=lab_tech,
+            hospital_id=self.hospital_id,
+            employee_id=f"EMP-{uuid.uuid4().hex[:8]}",
+            role=self.EmployeeRole.LAB_TECHNICIAN,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        )
 
         item = self.active_item
         item.status = TestOrderItem.Status.SAMPLE_COLLECTED
@@ -2186,7 +2594,7 @@ class DiagnosticReportAPIPermissionTests(TestCase):
 
         url = "/api/diagnostic/test-results/"
         headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_id)}
-        self.client.force_authenticate(user=self.doctor)
+        self.client.force_authenticate(user=lab_tech)
 
         resp = self.client.post(
             url,

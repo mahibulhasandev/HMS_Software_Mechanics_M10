@@ -81,6 +81,25 @@ class IsHospitalStaffForDiagnostic(permissions.BasePermission):
 
     def allowed_roles(self, request, EmployeeRole, view=None):
         action_name = getattr(view, "action", None)
+        view_name = view.__class__.__name__ if view is not None else ""
+        lab_processing_roles = {
+            EmployeeRole.HOSPITAL_ADMIN,
+            EmployeeRole.LAB_TECHNICIAN,
+        }
+
+        # Result entry and item processing are Diagnostic department actions.
+        # Doctors may create orders, but must not enter lab results or complete
+        # order items through generic model endpoints.
+        if view_name == "TestResultViewSet" and request.method == "DELETE":
+            return {EmployeeRole.HOSPITAL_ADMIN}
+        if view_name == "TestResultViewSet" and request.method not in permissions.SAFE_METHODS:
+            return lab_processing_roles
+        if view_name == "TestOrderItemViewSet" and action_name in ("update", "partial_update"):
+            return lab_processing_roles
+        if view_name == "TestOrderViewSet" and action_name in ("update", "partial_update"):
+            if "status" in getattr(request, "data", {}):
+                return lab_processing_roles
+
         if action_name == "attach_to_invoice":
             return {
                 EmployeeRole.HOSPITAL_ADMIN,

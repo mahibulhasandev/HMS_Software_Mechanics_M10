@@ -5,7 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
-from django.db import connections
+from django.db import connection, connections
+from django.test.utils import CaptureQueriesContext
 from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
@@ -336,6 +337,12 @@ class AccountingInvoiceAndChargeServiceTests(TestCase):
         self.assertEqual(len(items), 1)
         self.assertEqual(updated_inv.total, Decimal("350.00"))
 
+        repeated_inv, repeated_items = post_test_order_to_invoice(
+            test_order=order, invoice_id=inv.id, department_id=self.dept_diag.id
+        )
+        self.assertEqual(repeated_items, [])
+        self.assertEqual(repeated_inv.total, Decimal("350.00"))
+
         # Posting same TestOrderItem to another invoice rejected
         inv2 = create_visit_invoice(
             hospital_id=self.hospital_a.id,
@@ -354,6 +361,127 @@ class AccountingInvoiceAndChargeServiceTests(TestCase):
         )
         with self.assertRaises(ValidationError):
             post_test_order_to_invoice(test_order=order, invoice_id=inv_b.id, department_id=self.dept_diag.id)
+
+    def test_manual_diagnostic_item_is_rejected_from_invoice(self):
+        invoice = create_visit_invoice(
+            hospital_id=self.hospital_a.id,
+            patient_visit_id=self.visit_a.id,
+            created_by_hospital_user_id=self.doc_emp.id,
+        )
+        order = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            patient_visit=self.visit_a,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        TestOrderItem.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=order,
+            manual_test_name="Manual blood culture",
+            price_at_order=None,
+            status=TestOrderItem.Status.ORDERED,
+        )
+
+        with self.assertRaisesMessage(ValidationError, "Manual diagnostic test items"):
+            post_test_order_to_invoice(
+                test_order=order,
+                invoice_id=invoice.id,
+                department_id=self.dept_diag.id,
+            )
+        invoice.refresh_from_db()
+        self.assertEqual(invoice.total, Decimal("0.00"))
+        self.assertEqual(invoice.items.count(), 0)
+
+    def test_postgres_diagnostic_item_lock_targets_only_item_row(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("PostgreSQL-specific FOR UPDATE behavior")
+
+        order = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        item = TestOrderItem.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=order,
+            diagnostic_test=self.diag_test,
+            price_at_order=Decimal("350.00"),
+        )
+        queryset = (
+            TestOrderItem.objects.select_for_update(of=("self",))
+            .select_related("diagnostic_test")
+            .filter(pk=item.pk)
+        )
+        with CaptureQueriesContext(connection) as queries:
+            locked_item = list(queryset)[0]
+
+        self.assertEqual(locked_item.pk, item.pk)
+        select_sql = next(q["sql"] for q in queries.captured_queries if "FOR UPDATE" in q["sql"])
+        self.assertIn('FOR UPDATE OF "test_order_items"', select_sql)
+
+    def test_test_order_attachment_scopes_diagnostic_lock_outside_accounting_role(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("PostgreSQL role and row-lock behavior")
+
+        invoice = create_visit_invoice(
+            hospital_id=self.hospital_a.id,
+            patient_visit_id=self.visit_a.id,
+            created_by_hospital_user_id=self.doc_emp.id,
+        )
+        order = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            patient_visit=self.visit_a,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        TestOrderItem.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=order,
+            diagnostic_test=self.diag_test,
+            price_at_order=Decimal("350.00"),
+        )
+
+        with CaptureQueriesContext(connection) as queries:
+            updated_invoice, created_items = post_test_order_to_invoice(
+                test_order=order,
+                invoice_id=invoice.id,
+                department_id=self.dept_diag.id,
+            )
+
+        self.assertEqual(len(created_items), 1)
+        self.assertEqual(updated_invoice.total, Decimal("350.00"))
+
+        role_active = False
+        statement_roles = []
+        for query in queries.captured_queries:
+            sql = query["sql"]
+            if "SET LOCAL ROLE hms_app" in sql:
+                role_active = True
+            elif "RESET ROLE" in sql:
+                role_active = False
+            statement_roles.append((sql, role_active))
+
+        invoice_lock = next(
+            index for index, (sql, active) in enumerate(statement_roles)
+            if 'FROM "invoices"' in sql and "FOR UPDATE" in sql
+        )
+        item_lock = next(
+            index for index, (sql, active) in enumerate(statement_roles)
+            if 'FROM "test_order_items"' in sql and "FOR UPDATE OF " in sql
+        )
+        invoice_item_queries = [
+            active for sql, active in statement_roles
+            if '"invoice_items"' in sql
+        ]
+        self.assertTrue(statement_roles[invoice_lock][1])
+        self.assertFalse(statement_roles[item_lock][1])
+        self.assertLess(invoice_lock, item_lock)
+        self.assertTrue(invoice_item_queries)
+        self.assertTrue(all(invoice_item_queries))
+        self.assertFalse(any(
+            active and ('"test_order_items"' in sql or '"diagnostic_tests"' in sql)
+            for sql, active in statement_roles
+        ))
 
     def test_pharmacy_charge_posting_and_validations(self):
         cons = Consultation.objects.create(

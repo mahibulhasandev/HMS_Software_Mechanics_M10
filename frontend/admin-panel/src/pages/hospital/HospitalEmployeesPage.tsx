@@ -16,8 +16,16 @@ import { Button } from '../../components/common/Button';
 import { Badge, BadgeVariant } from '../../components/common/Badge';
 import { useAuth } from '../../context/AuthContext';
 import { StaffServiceError, staffService } from '../../services/staffService';
+import { createDoctorProfileAndRefresh, getDoctorProfileRowState } from '../../services/doctorProfileFlow.js';
 import { EmployeeRole } from '../../types/auth';
-import { DepartmentItem, EmployeeItem, EmploymentStatus } from '../../types/staff';
+import {
+  CreateDoctorProfilePayload,
+  DepartmentItem,
+  DoctorDepartmentItem,
+  DoctorProfileItem,
+  EmployeeItem,
+  EmploymentStatus,
+} from '../../types/staff';
 
 const ONBOARDABLE_ROLES: Array<{ value: Exclude<EmployeeRole, 'hospital_admin'>; label: string }> = [
   { value: 'doctor', label: 'Doctor' },
@@ -56,6 +64,8 @@ export const HospitalEmployeesPage: React.FC = () => {
 
   const [employees, setEmployees] = useState<EmployeeItem[]>([]);
   const [departments, setDepartments] = useState<DepartmentItem[]>([]);
+  const [doctorDepartments, setDoctorDepartments] = useState<DoctorDepartmentItem[]>([]);
+  const [doctorProfiles, setDoctorProfiles] = useState<DoctorProfileItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
@@ -80,11 +90,19 @@ export const HospitalEmployeesPage: React.FC = () => {
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [profileEmployee, setProfileEmployee] = useState<EmployeeItem | null>(null);
+  const [profileDraft, setProfileDraft] = useState({
+    doctorCode: '', firstName: '', lastName: '', gender: '', phone: '', department: '',
+  });
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const [creatingProfile, setCreatingProfile] = useState(false);
 
   const fetchStaffData = useCallback(async () => {
     if (!activeHospitalId) {
       setEmployees([]);
       setDepartments([]);
+      setDoctorDepartments([]);
+      setDoctorProfiles([]);
       setLoadError('No active hospital selected. Please select an authorized hospital context to manage staff.');
       setLoading(false);
       return;
@@ -92,12 +110,16 @@ export const HospitalEmployeesPage: React.FC = () => {
     setLoading(true);
     setLoadError(null);
     try {
-      const [empList, deptList] = await Promise.all([
+      const [empList, deptList, doctorDeptList, doctorProfileList] = await Promise.all([
         staffService.listEmployees(activeHospitalId),
         staffService.listDepartments(activeHospitalId),
+        staffService.listDoctorDepartments(activeHospitalId),
+        staffService.listDoctorProfiles(activeHospitalId),
       ]);
       setEmployees(empList);
       setDepartments(deptList.filter((d) => d.is_active));
+      setDoctorDepartments(doctorDeptList.filter((d) => d.is_active));
+      setDoctorProfiles(doctorProfileList);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Failed to load hospital staff.');
     } finally {
@@ -189,6 +211,55 @@ export const HospitalEmployeesPage: React.FC = () => {
       }
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const openDoctorProfileSetup = (emp: EmployeeItem) => {
+    setProfileEmployee(emp);
+    setProfileDraft({
+      doctorCode: emp.employee_id,
+      firstName: emp.user_details?.first_name || '',
+      lastName: emp.user_details?.last_name || '',
+      gender: '',
+      phone: emp.user_details?.phone || '',
+      department: '',
+    });
+    setProfileError(null);
+  };
+
+  const handleDoctorProfileCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!profileEmployee || !activeHospitalId) return;
+    if (doctorProfiles.some((doctor) => doctor.employee === profileEmployee.id)) {
+      setProfileError('This employee already has a Doctor profile. Refresh the staff list.');
+      return;
+    }
+    setCreatingProfile(true);
+    setProfileError(null);
+    try {
+      const payload: CreateDoctorProfilePayload = {
+        employee: profileEmployee.id,
+        doctor_code: profileDraft.doctorCode.trim(),
+        first_name: profileDraft.firstName.trim(),
+        last_name: profileDraft.lastName.trim(),
+        gender: profileDraft.gender as CreateDoctorProfilePayload['gender'],
+        phone: profileDraft.phone.trim(),
+        department: profileDraft.department,
+      };
+      await createDoctorProfileAndRefresh(
+        payload,
+        (doctorPayload) => staffService.createDoctorProfile(
+          doctorPayload as CreateDoctorProfilePayload,
+          activeHospitalId
+        ),
+        fetchStaffData
+      );
+      setProfileEmployee(null);
+      setBannerSuccess(`Doctor profile created for ${profileEmployee.employee_id}.`);
+    } catch (err) {
+      setProfileError(err instanceof Error ? err.message : 'Failed to create Doctor profile.');
+    } finally {
+      setCreatingProfile(false);
     }
   };
 
@@ -540,6 +611,7 @@ export const HospitalEmployeesPage: React.FC = () => {
                     <th className="py-3 px-4">Role</th>
                     <th className="py-3 px-4">Employment</th>
                     <th className="py-3 px-4">Approval</th>
+                    <th className="py-3 px-4">Doctor Profile</th>
                     <th className="py-3 px-4 text-right">Actions</th>
                   </tr>
                 </thead>
@@ -547,6 +619,11 @@ export const HospitalEmployeesPage: React.FC = () => {
                   {filteredEmployees.map((emp) => {
                     const isSelf = emp.user === user?.id;
                     const isBusy = busyEmployeeId === emp.id;
+                    const doctorProfile = doctorProfiles.find((doctor) => doctor.employee === emp.id);
+                    const profileRowState = getDoctorProfileRowState(emp, doctorProfile);
+                    const doctorDepartmentName = doctorProfile
+                      ? doctorDepartments.find((department) => department.id === doctorProfile.department)?.name
+                      : undefined;
                     return (
                       <tr key={emp.id} className="hover:bg-[#faf9fd]">
                         <td className="py-3 px-4">
@@ -575,6 +652,27 @@ export const HospitalEmployeesPage: React.FC = () => {
                           <Badge variant={approvalVariant(emp.approval_status)}>
                             {emp.approval_status}
                           </Badge>
+                        </td>
+                        <td className="py-3 px-4">
+                          {profileRowState.kind === 'profile' && doctorProfile ? (
+                            <div>
+                              <div className="font-medium text-[#202033]">
+                                {profileRowState.name} ({profileRowState.doctorCode})
+                              </div>
+                              <div className="text-[10px] text-[#77778b]">
+                                {doctorDepartmentName || 'Doctor department'} · {profileRowState.status.replace(/_/g, ' ')}
+                              </div>
+                            </div>
+                          ) : profileRowState.kind === 'create' ? (
+                              <Button size="sm" variant="secondary" disabled={isBusy || creatingProfile}
+                                onClick={() => openDoctorProfileSetup(emp)}>
+                                Create Doctor Profile
+                              </Button>
+                          ) : profileRowState.kind === 'ineligible' ? (
+                            <span className="text-[10px] text-[#77778b]">
+                              Available after Employee approval and activation
+                            </span>
+                          ) : <span className="text-[#a2a0b0]">—</span>}
                         </td>
                         <td className="py-3 px-4 text-right">
                           <div className="inline-flex items-center gap-1.5 justify-end">
@@ -627,6 +725,82 @@ export const HospitalEmployeesPage: React.FC = () => {
             </div>
           )}
         </div>
+
+        {profileEmployee && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+            <form onSubmit={handleDoctorProfileCreate} className="w-full max-w-xl rounded-xl bg-white p-5 shadow-xl">
+              <div className="mb-4 flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-[16px] font-bold text-[#202033]">Create Doctor Profile</h3>
+                  <p className="text-[11px] text-[#77778b]">Linked to Employee {profileEmployee.employee_id}.</p>
+                </div>
+                <Button type="button" variant="ghost" disabled={creatingProfile}
+                  onClick={() => setProfileEmployee(null)} aria-label="Close Doctor profile form">
+                  <X className="h-4 w-4" />
+                </Button>
+              </div>
+              {profileError && (
+                <div className="mb-3 rounded-lg border border-[#f8d7da] bg-[#fdf2f3] p-3 text-[12px] text-[#d95766]">
+                  {profileError}
+                </div>
+              )}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="text-[11px] font-semibold text-[#202033]">Doctor code
+                  <input required value={profileDraft.doctorCode}
+                    onChange={(e) => setProfileDraft({ ...profileDraft, doctorCode: e.target.value })}
+                    className="mt-1 h-[38px] w-full rounded-lg border border-[#dad7e8] px-3 text-[12px]" />
+                </label>
+                <label className="text-[11px] font-semibold text-[#202033]">Doctor department
+                  <select required value={profileDraft.department}
+                    onChange={(e) => setProfileDraft({ ...profileDraft, department: e.target.value })}
+                    className="mt-1 h-[38px] w-full rounded-lg border border-[#dad7e8] bg-white px-3 text-[12px]">
+                    <option value="">Select Doctor department...</option>
+                    {doctorDepartments.map((department) => (
+                      <option key={department.id} value={department.id}>{department.name}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="text-[11px] font-semibold text-[#202033]">First name
+                  <input required value={profileDraft.firstName}
+                    onChange={(e) => setProfileDraft({ ...profileDraft, firstName: e.target.value })}
+                    className="mt-1 h-[38px] w-full rounded-lg border border-[#dad7e8] px-3 text-[12px]" />
+                </label>
+                <label className="text-[11px] font-semibold text-[#202033]">Last name
+                  <input value={profileDraft.lastName}
+                    onChange={(e) => setProfileDraft({ ...profileDraft, lastName: e.target.value })}
+                    className="mt-1 h-[38px] w-full rounded-lg border border-[#dad7e8] px-3 text-[12px]" />
+                </label>
+                <label className="text-[11px] font-semibold text-[#202033]">Gender
+                  <select required value={profileDraft.gender}
+                    onChange={(e) => setProfileDraft({ ...profileDraft, gender: e.target.value })}
+                    className="mt-1 h-[38px] w-full rounded-lg border border-[#dad7e8] bg-white px-3 text-[12px]">
+                    <option value="">Select gender...</option>
+                    <option value="female">Female</option>
+                    <option value="male">Male</option>
+                    <option value="other">Other</option>
+                  </select>
+                </label>
+                <label className="text-[11px] font-semibold text-[#202033]">Phone
+                  <input required type="tel" value={profileDraft.phone}
+                    onChange={(e) => setProfileDraft({ ...profileDraft, phone: e.target.value })}
+                    className="mt-1 h-[38px] w-full rounded-lg border border-[#dad7e8] px-3 text-[12px]" />
+                </label>
+              </div>
+              <div className="mt-5 flex justify-end gap-2">
+                <Button type="button" variant="outline" disabled={creatingProfile}
+                  onClick={() => setProfileEmployee(null)}>Cancel</Button>
+                <Button type="submit" variant="primary" disabled={creatingProfile || !doctorDepartments.length}>
+                  {creatingProfile ? 'Creating Profile...' : 'Create Profile'}
+                </Button>
+              </div>
+              {!doctorDepartments.length && (
+                <p className="mt-2 text-right text-[10px] text-[#d95766]">
+                  No active Doctor departments are available for this hospital.
+                </p>
+              )}
+            </form>
+          </div>
+        )}
       </div>
     </DashboardLayout>
   );

@@ -8,11 +8,13 @@ import { apiFetch, unwrapList } from '../../services/apiClient';
 
 interface TestOrderItem {
   id: string;
-  diagnostic_test: string;
+  diagnostic_test: string | null;
+  manual_test_name: string;
+  manual_test_details: string;
   test_name: string;
   test_code: string;
-  price_at_order: string;
-  status: string;
+  price_at_order: string | null;
+  status: 'ordered' | 'sample_collected' | 'processing' | 'completed' | 'cancelled';
   sample_collected_at: string | null;
 }
 
@@ -22,26 +24,51 @@ interface TestOrder {
   patient_name: string;
   patient_visit: string | null;
   visit_number: string | null;
-  source_type: string;
-  status: string;
+  source_type: 'internal_prescription' | 'external_prescription' | 'self_request';
+  status: 'pending' | 'sample_collected' | 'processing' | 'completed' | 'cancelled';
   created_at: string;
   items: TestOrderItem[];
 }
 
 interface DiagnosticReport {
   id: string;
+  hospital_id: string;
   test_order: string;
   report_number: string;
   summary: string;
-  status: string;
+  status: 'draft' | 'ready_for_verification' | 'verified' | 'rejected';
+  verified_by_hospital_user_id: string | null;
   verified_at: string | null;
+  released_at: string | null;
+  file_url: string;
+}
+
+interface TestResult {
+  id: string;
+  hospital_id: string;
+  test_order_item: string;
+  entered_by_hospital_user_id: string | null;
+  parameter_name: string;
+  result_value: string;
+  unit: string;
+  reference_range: string;
+  flag: 'normal' | 'high' | 'low' | 'critical';
 }
 
 export const DiagnosticPage: React.FC = () => {
-  const { navItems, sidebarUserProfile, activeHospitalId } = useAuth();
+  const { navItems, sidebarUserProfile, activeHospitalId, activeEmployment, isPlatformSuperAdmin } = useAuth();
   const [orders, setOrders] = useState<TestOrder[]>([]);
   const [reports, setReports] = useState<DiagnosticReport[]>([]);
   const [loading, setLoading] = useState(true);
+  const [filters, setFilters] = useState({
+    status: '',
+    date_from: '',
+    date_to: '',
+    patient: '',
+    patient_visit: '',
+    source_type: '',
+  });
+  const [appliedFilters, setAppliedFilters] = useState(filters);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
@@ -57,6 +84,12 @@ export const DiagnosticPage: React.FC = () => {
   const [reportOrderId, setReportOrderId] = useState('');
   const [reportSummary, setReportSummary] = useState('All diagnostic parameters reviewed.');
 
+  const role = isPlatformSuperAdmin ? 'platform_admin' : activeEmployment?.role;
+  const canCollectSamples = role === 'platform_admin' || role === 'hospital_admin' || role === 'lab_technician' || role === 'nurse';
+  const canProcessItems = role === 'platform_admin' || role === 'hospital_admin' || role === 'lab_technician';
+  const canManageReports = role === 'platform_admin' || role === 'hospital_admin' || role === 'lab_technician';
+  const canVerifyReports = role === 'platform_admin' || role === 'hospital_admin' || role === 'doctor';
+
   const loadData = useCallback(async () => {
     if (!activeHospitalId) {
       setLoading(false);
@@ -66,8 +99,14 @@ export const DiagnosticPage: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
+      const query = new URLSearchParams();
+      Object.entries(appliedFilters).forEach(([key, value]) => {
+        if (value.trim()) query.set(key, value.trim());
+      });
+      const queryString = query.toString();
+      const orderPath = `/api/diagnostic/test-orders/${queryString ? `?${queryString}` : ''}`;
       const [oRes, rRes] = await Promise.all([
-        apiFetch<TestOrder[] | { results: TestOrder[] }>('/api/diagnostic/test-orders/', { method: 'GET' }, { hospitalId: activeHospitalId }),
+        apiFetch<TestOrder[] | { results: TestOrder[] }>(orderPath, { method: 'GET' }, { hospitalId: activeHospitalId }),
         apiFetch<DiagnosticReport[] | { results: DiagnosticReport[] }>('/api/diagnostic/diagnostic-reports/', { method: 'GET' }, { hospitalId: activeHospitalId }),
       ]);
       setOrders(unwrapList(oRes));
@@ -77,7 +116,7 @@ export const DiagnosticPage: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [activeHospitalId]);
+  }, [activeHospitalId, appliedFilters]);
 
   useEffect(() => {
     void loadData();
@@ -87,7 +126,7 @@ export const DiagnosticPage: React.FC = () => {
     setError(null);
     setSuccess(null);
     try {
-      await apiFetch(
+      await apiFetch<TestOrderItem>(
         `/api/diagnostic/test-order-items/${itemId}/collect-sample/`,
         { method: 'POST' },
         { hospitalId: activeHospitalId }
@@ -103,7 +142,7 @@ export const DiagnosticPage: React.FC = () => {
     setError(null);
     setSuccess(null);
     try {
-      await apiFetch(
+      await apiFetch<TestOrderItem>(
         `/api/diagnostic/test-order-items/${itemId}/`,
         {
           method: 'PATCH',
@@ -124,7 +163,7 @@ export const DiagnosticPage: React.FC = () => {
     setError(null);
     setSuccess(null);
     try {
-      await apiFetch(
+      await apiFetch<TestResult>(
         '/api/diagnostic/test-results/',
         {
           method: 'POST',
@@ -220,6 +259,32 @@ export const DiagnosticPage: React.FC = () => {
             <FlaskConical className="w-4 h-4 text-[#6d4aff]" />
             <span>Test Orders ({orders.length})</span>
           </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-8 gap-2 p-3 border-b border-[#eae8f1]">
+            <select aria-label="Order status filter" value={filters.status} onChange={(e) => setFilters((current) => ({ ...current, status: e.target.value }))} className="h-[36px] px-2 rounded-[8px] border border-[#dad7e8] bg-white text-[12px]">
+              <option value="">All statuses</option>
+              <option value="pending">Pending</option>
+              <option value="sample_collected">Sample collected</option>
+              <option value="processing">Processing</option>
+              <option value="completed">Completed</option>
+              <option value="cancelled">Cancelled</option>
+            </select>
+            <input aria-label="Orders from date" type="date" value={filters.date_from} onChange={(e) => setFilters((current) => ({ ...current, date_from: e.target.value }))} className="h-[36px] px-2 rounded-[8px] border border-[#dad7e8] text-[12px]" />
+            <input aria-label="Orders to date" type="date" value={filters.date_to} onChange={(e) => setFilters((current) => ({ ...current, date_to: e.target.value }))} className="h-[36px] px-2 rounded-[8px] border border-[#dad7e8] text-[12px]" />
+            <input aria-label="Patient ID filter" value={filters.patient} onChange={(e) => setFilters((current) => ({ ...current, patient: e.target.value }))} placeholder="Patient ID" className="h-[36px] px-2 rounded-[8px] border border-[#dad7e8] text-[12px]" />
+            <input aria-label="Patient visit ID filter" value={filters.patient_visit} onChange={(e) => setFilters((current) => ({ ...current, patient_visit: e.target.value }))} placeholder="Patient visit ID" className="h-[36px] px-2 rounded-[8px] border border-[#dad7e8] text-[12px]" />
+            <select aria-label="Order source filter" value={filters.source_type} onChange={(e) => setFilters((current) => ({ ...current, source_type: e.target.value }))} className="h-[36px] px-2 rounded-[8px] border border-[#dad7e8] bg-white text-[12px]">
+              <option value="">All sources</option>
+              <option value="internal_prescription">Internal prescription</option>
+              <option value="external_prescription">External prescription</option>
+              <option value="self_request">Self request</option>
+            </select>
+            <Button size="sm" onClick={() => setAppliedFilters(filters)}>Apply filters</Button>
+            <Button size="sm" variant="outline" onClick={() => {
+              const cleared = { status: '', date_from: '', date_to: '', patient: '', patient_visit: '', source_type: '' };
+              setFilters(cleared);
+              setAppliedFilters(cleared);
+            }}>Clear</Button>
+          </div>
           {loading ? (
             <div className="p-6 text-center text-[12px] text-[#77778b]">Loading test orders...</div>
           ) : orders.length === 0 ? (
@@ -236,28 +301,31 @@ export const DiagnosticPage: React.FC = () => {
                     </div>
                     <div className="flex items-center gap-2">
                       <Badge variant={order.status === 'completed' ? 'active' : 'neutral'}>{order.status}</Badge>
-                      <Button size="sm" variant="outline" onClick={() => setReportOrderId(order.id)}>
-                        Draft Report
-                      </Button>
+                      {canManageReports && order.status === 'completed' && <Button size="sm" variant="outline" onClick={() => setReportOrderId(order.id)}>Draft Report</Button>}
                     </div>
                   </div>
                   <div className="grid grid-cols-1 gap-2">
                     {order.items.map((item) => (
                       <div key={item.id} className="flex flex-wrap items-center justify-between gap-2 bg-[#f8f7fb] rounded-[8px] px-3 py-2 text-[12px]">
                         <div>
-                          <span className="font-semibold">{item.test_name}</span>{' '}
-                          <span className="text-[#77778b]">({item.test_code}) — {item.price_at_order}</span>
+                          <span className="font-semibold">{item.test_name || 'Unnamed test'}</span>{' '}
+                          {item.diagnostic_test ? (
+                            <span className="text-[#77778b]">{item.test_code ? `(${item.test_code}) · ` : ''}{item.price_at_order == null ? 'Price unavailable' : item.price_at_order}</span>
+                          ) : (
+                            <span className="text-[#77778b]">Manually entered · Price unavailable</span>
+                          )}
+                          {item.manual_test_details && <p className="mt-1 text-[#77778b]">Details: {item.manual_test_details}</p>}
                         </div>
                         <div className="flex items-center gap-2">
                           <Badge variant={item.status === 'completed' ? 'active' : item.status === 'cancelled' ? 'suspended' : 'inactive'}>
                             {item.status}
                           </Badge>
-                          {item.status === 'ordered' && (
+                          {canCollectSamples && item.status === 'ordered' && (
                             <Button size="sm" variant="outline" icon={<TestTube2 className="w-3 h-3" />} onClick={() => void handleCollectSample(item.id)}>
                               Collect Sample
                             </Button>
                           )}
-                          {item.status !== 'completed' && item.status !== 'cancelled' && (
+                          {canProcessItems && item.status !== 'completed' && item.status !== 'cancelled' && (
                             <>
                               <Button size="sm" variant="outline" onClick={() => setResultItemId(item.id)}>
                                 Enter Result
@@ -318,7 +386,9 @@ export const DiagnosticPage: React.FC = () => {
             <FileText className="w-4 h-4 text-[#6d4aff]" />
             <span>Diagnostic Reports ({reports.length})</span>
           </div>
-          {reports.length === 0 ? (
+          {loading ? (
+            <div className="p-6 text-center text-[12px] text-[#77778b]">Loading diagnostic reports...</div>
+          ) : reports.length === 0 ? (
             <div className="p-6 text-center text-[12px] text-[#77778b]">No diagnostic reports created yet.</div>
           ) : (
             <div className="overflow-x-auto">
@@ -338,12 +408,12 @@ export const DiagnosticPage: React.FC = () => {
                       <td className="py-2.5 px-4">{r.summary}</td>
                       <td className="py-2.5 px-4"><Badge variant={r.status === 'verified' ? 'active' : 'neutral'}>{r.status}</Badge></td>
                       <td className="py-2.5 px-4 text-right space-x-2">
-                        {r.status === 'draft' && (
+                        {canManageReports && r.status === 'draft' && (
                           <Button size="sm" variant="outline" onClick={() => void handleReportAction(r.id, 'submit-for-verification')}>
                             Submit for Verification
                           </Button>
                         )}
-                        {r.status === 'ready_for_verification' && (
+                        {canVerifyReports && r.status === 'ready_for_verification' && (
                           <Button size="sm" variant="secondary" onClick={() => void handleReportAction(r.id, 'verify')}>
                             Verify &amp; Release
                           </Button>

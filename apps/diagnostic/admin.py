@@ -182,11 +182,12 @@ class TestOrderItemAdmin(BaseHospitalScopedAdmin):
         "hospital_id",
         "test_order",
         "diagnostic_test",
+        "manual_test_name",
         "status",
         "sample_collected_at",
     )
     list_filter = ("hospital_id", "status")
-    search_fields = ("id", "diagnostic_test__name", "diagnostic_test__test_code")
+    search_fields = ("id", "diagnostic_test__name", "diagnostic_test__test_code", "manual_test_name")
 
 
 @admin.register(TestResult)

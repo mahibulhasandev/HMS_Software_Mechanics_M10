@@ -247,6 +247,16 @@ def attach_test_order_to_invoice(test_order, invoice_id, department_id):
     """
     from apps.accounting.services import post_test_order_to_invoice
 
+    manual_items = TestOrderItem.objects.filter(
+        hospital_id=test_order.hospital_id,
+        test_order=test_order,
+        diagnostic_test__isnull=True,
+    ).exclude(status=TestOrderItem.Status.CANCELLED)
+    if manual_items.exists():
+        raise ValidationError(
+            "Manual diagnostic test items cannot be invoiced until billing supports manual tests."
+        )
+
     return post_test_order_to_invoice(
         test_order=test_order,
         invoice_id=invoice_id,

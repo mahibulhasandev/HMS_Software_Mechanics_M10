@@ -60,8 +60,12 @@ function resolvePortalsForRole(role: EmployeeRole | null, isSuperUser: boolean):
       break;
     case 'doctor':
       portals.add('doctor');
+      portals.add('diagnostic');
       portals.add('clinic');
       portals.add('patients');
+      break;
+    case 'nurse':
+      portals.add('diagnostic');
       break;
     case 'receptionist':
       portals.add('clinic');

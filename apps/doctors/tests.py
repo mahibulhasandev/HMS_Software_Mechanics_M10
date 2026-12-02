@@ -512,6 +512,14 @@ class DoctorAPISecurityTests(TestCase):
         # Must NOT see Hospital B doctors
         self.assertNotIn(str(self.doctor_b.id), ids)
 
+    def test_non_admin_cannot_request_inactive_doctor_profiles(self):
+        self.client.force_login(self.user_staff_a)
+        response = self.client.get(
+            f"{self.BASE_URL}?include_inactive=true",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(response.status_code, drf_status.HTTP_403_FORBIDDEN)
+
     def test_staff_can_retrieve_own_hospital_doctor(self):
         """Staff can retrieve a doctor from their own hospital."""
         self.client.force_login(self.user_staff_a)
@@ -768,3 +776,266 @@ class DoctorAPISecurityTests(TestCase):
         )
         self.assertEqual(res.status_code, drf_status.HTTP_200_OK)
         self.assertEqual(str(res.data["id"]), str(self.doctor_b.id))
+
+
+class StaffToDoctorProfileAPITests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.hospital_a = Hospital.objects.create(
+            registration_number="HOSP-DOC-FLOW-A",
+            name="Doctor Flow Hospital A",
+            address="Dhaka",
+            phone="01712345001",
+        )
+        cls.hospital_b = Hospital.objects.create(
+            registration_number="HOSP-DOC-FLOW-B",
+            name="Doctor Flow Hospital B",
+            address="Sylhet",
+            phone="01712345002",
+        )
+        cls.department_a = DoctorDepartment.objects.create(
+            hospital=cls.hospital_a, name="General Medicine"
+        )
+        cls.department_b = DoctorDepartment.objects.create(
+            hospital=cls.hospital_b, name="Cardiology"
+        )
+        cls.admin_user = User.objects.create_user(
+            email="doctor-flow-admin@example.com", password="AdminPass123!"
+        )
+        Employee.objects.create(
+            user=cls.admin_user,
+            hospital=cls.hospital_a,
+            employee_id="DOC-FLOW-ADMIN",
+            designation="Administrator",
+            role=EmployeeRole.HOSPITAL_ADMIN,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        )
+        cls.other_admin_user = User.objects.create_user(
+            email="doctor-flow-admin-b@example.com", password="AdminPass123!"
+        )
+        Employee.objects.create(
+            user=cls.other_admin_user,
+            hospital=cls.hospital_b,
+            employee_id="DOC-FLOW-ADMIN-B",
+            designation="Administrator",
+            role=EmployeeRole.HOSPITAL_ADMIN,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        )
+
+    def setUp(self):
+        self.client = APIClient()
+        self.client.force_login(self.admin_user)
+        self.headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+
+    def create_employee(self, *, role=EmployeeRole.DOCTOR,
+                        approval=ApprovalStatus.APPROVED,
+                        employment=EmploymentStatus.ACTIVE,
+                        hospital=None, suffix="1"):
+        hospital = hospital or self.hospital_a
+        user = User.objects.create_user(
+            email=f"doctor-flow-{suffix}-{uuid.uuid4().hex[:6]}@example.com",
+            password="DoctorPass123!",
+        )
+        return Employee.objects.create(
+            user=user,
+            hospital=hospital,
+            employee_id=f"DOC-FLOW-{suffix}-{uuid.uuid4().hex[:6]}",
+            designation="Consultant",
+            role=role,
+            approval_status=approval,
+            employment_status=employment,
+        )
+
+    def doctor_payload(self, employee, department=None, **overrides):
+        payload = {
+            "employee": str(employee.id),
+            "department": str(department or self.department_a),
+            "doctor_code": f"DOC-{uuid.uuid4().hex[:8]}",
+            "first_name": employee.user.first_name or "New",
+            "last_name": employee.user.last_name or "Doctor",
+            "gender": "female",
+            "phone": "+8801700001234",
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_eligible_employee_can_receive_doctor_profile_and_see_it_in_hospital_list(self):
+        employee = self.create_employee()
+        response = self.client.post(
+            "/api/doctors/", self.doctor_payload(employee), format="json", **self.headers
+        )
+        self.assertEqual(response.status_code, drf_status.HTTP_201_CREATED, response.data)
+        doctor = Doctor.objects.get(employee=employee)
+        self.assertEqual(str(response.data["id"]), str(doctor.id))
+        self.assertEqual(doctor.hospital_id, self.hospital_a.id)
+        self.assertEqual(doctor.department_id, self.department_a.id)
+        self.assertEqual(doctor.status, Doctor.Status.ACTIVE)
+
+        listed = self.client.get("/api/doctors/", **self.headers)
+        self.assertEqual(listed.status_code, drf_status.HTTP_200_OK)
+        self.assertIn(str(doctor.id), {str(row["id"]) for row in listed.data})
+
+        departments = self.client.get("/api/doctor-departments/", **self.headers)
+        self.assertEqual(departments.status_code, drf_status.HTTP_200_OK)
+        self.assertIn(str(self.department_a.id), {str(row["id"]) for row in departments.data})
+
+    def test_staff_onboarding_then_doctor_profile_setup_is_two_step_and_linked(self):
+        onboarded = self.client.post(
+            "/api/employees/onboard/",
+            {
+                "first_name": "Rina",
+                "last_name": "Sultana",
+                "email": "doctor-flow-two-step@example.com",
+                "phone": "+8801700001255",
+                "password": "StrongStaffPassword123!",
+                "employee_id": "DOC-FLOW-TWO-STEP",
+                "designation": "Consultant",
+                "role": EmployeeRole.DOCTOR,
+                "auto_approve": True,
+            },
+            format="json",
+            **self.headers,
+        )
+        self.assertEqual(onboarded.status_code, drf_status.HTTP_201_CREATED, onboarded.data)
+        employee = Employee.objects.get(pk=onboarded.data["employee"]["id"])
+        self.assertFalse(Doctor.objects.filter(employee=employee).exists())
+
+        response = self.client.post(
+            "/api/doctors/",
+            self.doctor_payload(employee, first_name="Rina", last_name="Sultana"),
+            format="json",
+            **self.headers,
+        )
+        self.assertEqual(response.status_code, drf_status.HTTP_201_CREATED, response.data)
+        self.assertEqual(Doctor.objects.get(employee=employee).hospital_id, self.hospital_a.id)
+
+    def test_non_doctor_employee_cannot_receive_doctor_profile(self):
+        employee = self.create_employee(role=EmployeeRole.NURSE, suffix="nurse")
+        response = self.client.post(
+            "/api/doctors/", self.doctor_payload(employee), format="json", **self.headers
+        )
+        self.assertEqual(response.status_code, drf_status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(Doctor.objects.filter(employee=employee).exists())
+
+    def test_pending_or_inactive_doctor_employee_cannot_receive_profile(self):
+        cases = [
+            (ApprovalStatus.PENDING, EmploymentStatus.ACTIVE, "pending"),
+            (ApprovalStatus.APPROVED, EmploymentStatus.SUSPENDED, "inactive"),
+        ]
+        for approval, employment, suffix in cases:
+            with self.subTest(suffix=suffix):
+                employee = self.create_employee(
+                    approval=approval, employment=employment, suffix=suffix
+                )
+                response = self.client.post(
+                    "/api/doctors/", self.doctor_payload(employee),
+                    format="json", **self.headers
+                )
+                self.assertEqual(response.status_code, drf_status.HTTP_400_BAD_REQUEST)
+                self.assertFalse(Doctor.objects.filter(employee=employee).exists())
+
+    def test_cross_hospital_employee_and_department_are_rejected(self):
+        employee_b = self.create_employee(hospital=self.hospital_b, suffix="hospital-b")
+        response = self.client.post(
+            "/api/doctors/", self.doctor_payload(employee_b), format="json", **self.headers
+        )
+        self.assertEqual(response.status_code, drf_status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(Doctor.objects.filter(employee=employee_b).exists())
+
+        employee_a = self.create_employee(suffix="hospital-a")
+        response = self.client.post(
+            "/api/doctors/",
+            self.doctor_payload(employee_a, department=self.department_b),
+            format="json",
+            **self.headers,
+        )
+        self.assertEqual(response.status_code, drf_status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(Doctor.objects.filter(employee=employee_a).exists())
+
+        inactive_department = DoctorDepartment.objects.create(
+            hospital=self.hospital_a,
+            name="Inactive Department",
+            is_active=False,
+        )
+        employee_inactive_department = self.create_employee(suffix="inactive-dept")
+        response = self.client.post(
+            "/api/doctors/",
+            self.doctor_payload(employee_inactive_department, department=inactive_department),
+            format="json",
+            **self.headers,
+        )
+        self.assertEqual(response.status_code, drf_status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(Doctor.objects.filter(employee=employee_inactive_department).exists())
+
+    def test_employee_cannot_receive_duplicate_doctor_profile(self):
+        employee = self.create_employee(suffix="duplicate")
+        doctor = Doctor.objects.create(
+            hospital=self.hospital_a,
+            department=self.department_a,
+            employee=employee,
+            doctor_code="DOC-DUPLICATE-1",
+            first_name="Existing",
+            gender="male",
+            phone="+8801700001200",
+        )
+        response = self.client.post(
+            "/api/doctors/", self.doctor_payload(employee), format="json", **self.headers
+        )
+        self.assertEqual(response.status_code, drf_status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(Doctor.objects.filter(employee=employee).count(), 1)
+        self.assertEqual(str(doctor.employee_id), str(employee.id))
+
+    def test_inactive_doctors_are_excluded_by_default_but_admin_can_request_them(self):
+        inactive = Doctor.objects.create(
+            hospital=self.hospital_a,
+            department=self.department_a,
+            doctor_code="DOC-INACTIVE-1",
+            first_name="Inactive",
+            gender="male",
+            phone="+8801700001299",
+            status=Doctor.Status.INACTIVE,
+        )
+        active = Doctor.objects.create(
+            hospital=self.hospital_a,
+            department=self.department_a,
+            doctor_code="DOC-ACTIVE-1",
+            first_name="Active",
+            gender="female",
+            phone="+8801700001298",
+        )
+
+        response = self.client.get("/api/doctors/", **self.headers)
+        self.assertEqual(response.status_code, drf_status.HTTP_200_OK)
+        listed_ids = {str(row["id"]) for row in response.data}
+        self.assertIn(str(active.id), listed_ids)
+        self.assertNotIn(str(inactive.id), listed_ids)
+
+        admin_response = self.client.get(
+            "/api/doctors/?include_inactive=true", **self.headers
+        )
+        self.assertEqual(admin_response.status_code, drf_status.HTTP_200_OK)
+        self.assertIn(str(inactive.id), {str(row["id"]) for row in admin_response.data})
+
+    def test_other_hospital_cannot_list_created_doctor_or_department(self):
+        employee = self.create_employee(suffix="tenant-list")
+        created = self.client.post(
+            "/api/doctors/", self.doctor_payload(employee), format="json", **self.headers
+        )
+        self.assertEqual(created.status_code, drf_status.HTTP_201_CREATED, created.data)
+
+        self.client.force_login(self.other_admin_user)
+        response = self.client.get(
+            "/api/doctors/", HTTP_X_HOSPITAL_ID=str(self.hospital_b.id)
+        )
+        self.assertEqual(response.status_code, drf_status.HTTP_200_OK)
+        self.assertNotIn(str(created.data["id"]), {str(row["id"]) for row in response.data})
+
+        departments = self.client.get(
+            "/api/doctor-departments/", HTTP_X_HOSPITAL_ID=str(self.hospital_b.id)
+        )
+        self.assertEqual(departments.status_code, drf_status.HTTP_200_OK)
+        self.assertNotIn(
+            str(self.department_a.id), {str(row["id"]) for row in departments.data}
+        )

@@ -351,7 +351,7 @@ export const AppRoutes: React.FC = () => {
       <Route
         path="/diagnostic"
         element={
-          <ProtectedRoute allowedRoles={['lab_technician', 'hospital_admin']}>
+          <ProtectedRoute allowedRoles={['lab_technician', 'hospital_admin', 'nurse', 'doctor']}>
             <DiagnosticPage />
           </ProtectedRoute>
         }

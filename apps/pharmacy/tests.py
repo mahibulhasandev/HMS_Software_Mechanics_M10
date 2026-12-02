@@ -1,6 +1,7 @@
 import datetime
 from decimal import Decimal
 import uuid
+from unittest.mock import patch
 
 from django.test import TestCase
 from django.utils import timezone
@@ -324,6 +325,56 @@ class PharmacyClinicIntegrationTestCase(TestCase):
         self.assertEqual(item["dispensing_summary"]["status"], "pending")
         self.assertEqual(len(item["items"]), 2)
 
+    def test_pharmacy_api_exposes_manual_medicine_details(self):
+        manual_item = PrescriptionItem.objects.create(
+            hospital=self.hospital_a,
+            prescription=self.prescription_a,
+            manual_medicine_name="Custom cough mixture",
+            manual_medicine_details="Prepare as directed by doctor",
+            dosage="5 ml", frequency="TID", duration_days=4, quantity=60,
+        )
+        self.client.force_login(self.user_pharm_a)
+        response = self.client.get(
+            "/api/pharmacy/prescriptions/",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.data.get("results", response.data) if isinstance(response.data, dict) else response.data
+        item = next(i for i in data[0]["items"] if i["id"] == str(manual_item.id))
+        self.assertEqual(item["medicine_name"], "Custom cough mixture")
+        self.assertEqual(item["manual_medicine_details"], "Prepare as directed by doctor")
+        self.assertIsNone(item["medicine_id"])
+
+    def test_manual_medicine_cannot_be_dispensed_against_catalog_batch(self):
+        manual_item = PrescriptionItem.objects.create(
+            hospital=self.hospital_a,
+            prescription=self.prescription_a,
+            manual_medicine_name="Uncatalogued medicine",
+            manual_medicine_details="Doctor supplied details",
+            dosage="5 ml", frequency="TID", duration_days=4, quantity=12,
+        )
+        self.client.force_login(self.user_pharm_a)
+        response = self.client.post(
+            "/api/pharmacy/prescriptions/dispense/",
+            {
+                "prescription_id": str(self.prescription_a.id),
+                "items": [{
+                    "prescription_item_id": str(manual_item.id),
+                    "batch_id": str(self.batch_amox_1.id),
+                    "quantity": 2,
+                }],
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("manual medicine", str(response.data).lower())
+        self.batch_amox_1.refresh_from_db()
+        self.assertEqual(self.batch_amox_1.quantity_available, 100)
+        self.assertEqual(MedicineSale.objects.count(), 0)
+        self.assertEqual(MedicineSaleItem.objects.count(), 0)
+        self.assertEqual(StockTransaction.objects.count(), 0)
+
     def test_pharmacist_can_get_dispensing_status(self):
         """Pharmacist can check real-time remaining quantities via dispensing-status endpoint."""
         self.client.force_login(self.user_pharm_a)
@@ -339,6 +390,77 @@ class PharmacyClinicIntegrationTestCase(TestCase):
         self.assertEqual(amox_data["prescribed_quantity"], 21)
         self.assertEqual(amox_data["dispensed_quantity"], 0)
         self.assertEqual(amox_data["remaining_quantity"], 21)
+
+    def test_partial_dispensing_api_has_one_canonical_progress_location(self):
+        self.client.force_login(self.user_pharm_a)
+        response = self.client.post(
+            "/api/pharmacy/prescriptions/dispense/",
+            {
+                "prescription_id": str(self.prescription_a.id),
+                "items": [{
+                    "prescription_item_id": str(self.p_item_amox.id),
+                    "batch_id": str(self.batch_amox_1.id),
+                    "quantity": 8,
+                }],
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+
+        queue_response = self.client.get(
+            "/api/pharmacy/prescriptions/?completed_only=false&dispensing_status=partially_dispensed",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(queue_response.status_code, status.HTTP_200_OK)
+        rows = queue_response.data.get("results", queue_response.data) if isinstance(queue_response.data, dict) else queue_response.data
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        progress = next(
+            entry for entry in row["dispensing_summary"]["items"]
+            if entry["prescription_item_id"] == str(self.p_item_amox.id)
+        )
+        self.assertEqual(progress["prescribed_quantity"], 21)
+        self.assertEqual(progress["dispensed_quantity"], 8)
+        self.assertEqual(progress["remaining_quantity"], 13)
+        amox = next(entry for entry in row["items"] if entry["id"] == str(self.p_item_amox.id))
+        self.assertEqual(amox["quantity"], 21)
+        self.assertNotIn("remaining_quantity", amox)
+
+    def test_prescription_queue_date_and_status_filters(self):
+        today = timezone.localdate()
+        old_date = today - datetime.timedelta(days=3)
+        Prescription.objects.filter(pk=self.prescription_a.pk).update(
+            prescribed_at=timezone.make_aware(datetime.datetime.combine(old_date, datetime.time.min))
+        )
+        empty_prescription = Prescription.objects.create(
+            hospital=self.hospital_a,
+            consultation=self.consultation_a,
+            notes="No item prescription",
+        )
+        self.client.force_login(self.user_pharm_a)
+
+        response = self.client.get(
+            f"/api/pharmacy/prescriptions/?completed_only=false&dispensing_status=pending&date_from={today.isoformat()}",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        rows = response.data.get("results", response.data) if isinstance(response.data, dict) else response.data
+        self.assertEqual(rows, [])
+
+        response = self.client.get(
+            f"/api/pharmacy/prescriptions/?completed_only=false&dispensing_status=no_items&date_from={today.isoformat()}",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        rows = response.data.get("results", response.data) if isinstance(response.data, dict) else response.data
+        self.assertEqual([row["id"] for row in rows], [str(empty_prescription.id)])
+
+        invalid_date = self.client.get(
+            "/api/pharmacy/prescriptions/?date_from=not-a-date",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(invalid_date.status_code, status.HTTP_400_BAD_REQUEST)
 
     # ==========================================================================
     # 2. HOSPITAL TENANT ISOLATION
@@ -649,6 +771,29 @@ class PharmacyClinicIntegrationTestCase(TestCase):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("Cannot dispense medicines for an uncompleted consultation", str(response.data))
 
+    def test_empty_prescription_cannot_be_dispensed_through_service(self):
+        from rest_framework.exceptions import ValidationError
+
+        empty_prescription = Prescription.objects.create(
+            hospital=self.hospital_a,
+            consultation=self.consultation_a,
+            notes="Diagnostic-only consultation",
+        )
+        self.consultation_a.status = Consultation.Status.COMPLETED
+        self.consultation_a.save(update_fields=["status", "updated_at"])
+
+        sales_before = MedicineSale.objects.count()
+        stock_transactions_before = StockTransaction.objects.count()
+        with self.assertRaises(ValidationError):
+            dispense_prescription(
+                prescription_id=empty_prescription.id,
+                hospital_id=self.hospital_a.id,
+                items_data=[],
+            )
+
+        self.assertEqual(MedicineSale.objects.count(), sales_before)
+        self.assertEqual(StockTransaction.objects.count(), stock_transactions_before)
+
     # ==========================================================================
     # 8. ROLE-BASED ACCESS CONTROL (RECEPTIONIST DENIAL)
     # ==========================================================================
@@ -673,6 +818,92 @@ class PharmacyClinicIntegrationTestCase(TestCase):
             HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
         )
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_hospital_context_is_enforced_for_medicine_and_batch_creation(self):
+        category_b = MedicineCategory.objects.create(hospital=self.hospital_b, name="Hospital B category")
+        medicine_b = Medicine.objects.create(
+            hospital=self.hospital_b,
+            category=category_b,
+            medicine_code="MED-B-001",
+            name="Hospital B medicine",
+        )
+        self.client.force_login(self.user_pharm_a)
+
+        medicine_count = Medicine.objects.count()
+        medicine_response = self.client.post(
+            "/api/pharmacy/medicines/",
+            {
+                "hospital": str(self.hospital_b.id),
+                "category": str(category_b.id),
+                "medicine_code": "SPOOF-B-001",
+                "name": "Wrong tenant medicine",
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(medicine_response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(Medicine.objects.count(), medicine_count)
+
+        batch_count = MedicineBatch.objects.count()
+        batch_response = self.client.post(
+            "/api/pharmacy/batches/",
+            {
+                "hospital": str(self.hospital_b.id),
+                "medicine": str(medicine_b.id),
+                "batch_number": "SPOOF-B-BATCH",
+                "expiry_date": (timezone.localdate() + datetime.timedelta(days=180)).isoformat(),
+                "quantity_received": 10,
+                "quantity_available": 10,
+                "purchase_price": "1.00",
+                "selling_price": "2.00",
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(batch_response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(MedicineBatch.objects.count(), batch_count)
+
+        related_medicine_response = self.client.post(
+            "/api/pharmacy/medicines/",
+            {
+                "hospital": str(self.hospital_a.id),
+                "category": str(category_b.id),
+                "medicine_code": "FOREIGN-CATEGORY",
+                "name": "Wrong tenant category",
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(related_medicine_response.status_code, status.HTTP_400_BAD_REQUEST)
+        related_batch_response = self.client.post(
+            "/api/pharmacy/batches/",
+            {
+                "hospital": str(self.hospital_a.id),
+                "medicine": str(medicine_b.id),
+                "batch_number": "FOREIGN-MEDICINE",
+                "expiry_date": (timezone.localdate() + datetime.timedelta(days=180)).isoformat(),
+                "quantity_received": 10,
+                "quantity_available": 10,
+                "purchase_price": "1.00",
+                "selling_price": "2.00",
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(related_batch_response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_pharmacy_dispensing_preserves_workflow_event(self):
+        with patch("apps.workflow.integrations.on_pharmacy_dispensed") as event:
+            sale = dispense_prescription(
+                prescription_id=self.prescription_a.id,
+                hospital_id=self.hospital_a.id,
+                items_data=[{
+                    "prescription_item_id": str(self.p_item_amox.id),
+                    "batch_id": str(self.batch_amox_1.id),
+                    "quantity": 5,
+                }],
+            )
+        event.assert_called_once_with(sale, self.prescription_a, "partially_dispensed")
 
     # ==========================================================================
     # 9. COMPLETED CONSULTATION WITH IN_PROGRESS VISIT (PHASE 1)

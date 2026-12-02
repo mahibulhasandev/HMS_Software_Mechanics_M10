@@ -47,7 +47,14 @@ interface DiagnosticTestOption {
   id: string;
   test_code: string;
   name: string;
-  price: string;
+  price: string | null;
+}
+
+interface DiagnosticItemDraft {
+  diagnostic_test?: string;
+  manual_test_name?: string;
+  manual_test_details?: string;
+  label: string;
 }
 
 interface ConsultationDetail {
@@ -72,6 +79,8 @@ interface ConsultationDetail {
     items: Array<{
       id: string;
       medicine_name: string;
+      manual_medicine_name: string;
+      manual_medicine_details: string;
       dosage: string;
       frequency: string;
       duration_days: number;
@@ -102,7 +111,10 @@ export const DoctorPortalPage: React.FC = () => {
   const [diagnosisType, setDiagnosisType] = useState<'primary' | 'secondary' | 'provisional'>('primary');
 
   // Prescription Item form
+  const [medicineEntryMode, setMedicineEntryMode] = useState<'catalog' | 'manual'>('catalog');
   const [selectedMedicineId, setSelectedMedicineId] = useState('');
+  const [manualMedicineName, setManualMedicineName] = useState('');
+  const [manualMedicineDetails, setManualMedicineDetails] = useState('');
   const [dosage, setDosage] = useState('500mg');
   const [frequency, setFrequency] = useState('1-0-1');
   const [durationDays, setDurationDays] = useState(5);
@@ -110,7 +122,11 @@ export const DoctorPortalPage: React.FC = () => {
   const [medInstructions, setMedInstructions] = useState('After meals');
 
   // Diagnostic Test Order form
+  const [diagnosticEntryMode, setDiagnosticEntryMode] = useState<'catalog' | 'manual'>('catalog');
   const [selectedTestId, setSelectedTestId] = useState('');
+  const [manualTestName, setManualTestName] = useState('');
+  const [manualTestDetails, setManualTestDetails] = useState('');
+  const [pendingDiagnosticItems, setPendingDiagnosticItems] = useState<DiagnosticItemDraft[]>([]);
 
   const loadQueue = useCallback(async () => {
     if (!activeHospitalId) {
@@ -271,8 +287,17 @@ export const DoctorPortalPage: React.FC = () => {
 
   const handleAddPrescriptionItem = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeHospitalId || !activeConsultation || !selectedMedicineId) return;
+    if (!activeHospitalId || !activeConsultation) return;
+    if (medicineEntryMode === 'catalog' && !selectedMedicineId) {
+      setError('Select a catalog medicine.');
+      return;
+    }
+    if (medicineEntryMode === 'manual' && !manualMedicineName.trim()) {
+      setError('Enter a medicine name.');
+      return;
+    }
     setError(null);
+    setSuccess(null);
     try {
       const prescriptionId = await ensurePrescriptionId();
       await apiFetch(
@@ -282,7 +307,12 @@ export const DoctorPortalPage: React.FC = () => {
           body: JSON.stringify({
             hospital: activeHospitalId,
             prescription: prescriptionId,
-            medicine_id: selectedMedicineId,
+            ...(medicineEntryMode === 'catalog'
+              ? { medicine_id: selectedMedicineId }
+              : {
+                  manual_medicine_name: manualMedicineName.trim(),
+                  manual_medicine_details: manualMedicineDetails.trim(),
+                }),
             dosage,
             frequency,
             duration_days: Number(durationDays),
@@ -294,6 +324,8 @@ export const DoctorPortalPage: React.FC = () => {
       );
       setSuccess('Medicine added to prescription.');
       setSelectedMedicineId('');
+      setManualMedicineName('');
+      setManualMedicineDetails('');
       await loadConsultationDetail(activeConsultation.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to add medicine to prescription.');
@@ -302,12 +334,17 @@ export const DoctorPortalPage: React.FC = () => {
 
   const handleOrderDiagnosticTest = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeHospitalId || !activeConsultation || !selectedTestId) return;
+    if (!activeHospitalId || !activeConsultation) return;
+    if (!pendingDiagnosticItems.length) {
+      setError('Add at least one diagnostic test before creating the order.');
+      return;
+    }
     setError(null);
+    setSuccess(null);
     try {
       const prescriptionId = await ensurePrescriptionId();
-      const order = await apiFetch<{ id: string }>(
-        '/api/diagnostic/test-orders/',
+      await apiFetch(
+        '/api/diagnostic/test-orders/create-with-items/',
         {
           method: 'POST',
           body: JSON.stringify({
@@ -316,28 +353,51 @@ export const DoctorPortalPage: React.FC = () => {
             patient_visit: activeConsultation.patient_visit,
             source_type: 'internal_prescription',
             internal_prescription: prescriptionId,
+            items: pendingDiagnosticItems.map(({ label: _label, ...item }) => item),
           }),
         },
         { hospitalId: activeHospitalId }
       );
-      await apiFetch(
-        '/api/diagnostic/test-order-items/',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            hospital_id: activeHospitalId,
-            test_order: order.id,
-            diagnostic_test: selectedTestId,
-          }),
-        },
-        { hospitalId: activeHospitalId }
-      );
-      setSuccess('Diagnostic test ordered and linked to PatientVisit.');
+      setSuccess(`Diagnostic order with ${pendingDiagnosticItems.length} item(s) created and linked to PatientVisit.`);
+      setPendingDiagnosticItems([]);
       setSelectedTestId('');
+      setManualTestName('');
+      setManualTestDetails('');
       await loadConsultationDetail(activeConsultation.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to order diagnostic test.');
     }
+  };
+
+  const handleAddDiagnosticItem = () => {
+    setError(null);
+    if (diagnosticEntryMode === 'catalog') {
+      const test = diagTests.find((candidate) => candidate.id === selectedTestId);
+      if (!test) {
+        setError('Select a catalog diagnostic test.');
+        return;
+      }
+      setPendingDiagnosticItems((current) => [
+        ...current,
+        { diagnostic_test: test.id, label: `${test.name}${test.test_code ? ` (${test.test_code})` : ''}` },
+      ]);
+      setSelectedTestId('');
+      return;
+    }
+    if (!manualTestName.trim()) {
+      setError('Enter a manual diagnostic test name.');
+      return;
+    }
+    setPendingDiagnosticItems((current) => [
+      ...current,
+      {
+        manual_test_name: manualTestName.trim(),
+        ...(manualTestDetails.trim() ? { manual_test_details: manualTestDetails.trim() } : {}),
+        label: `${manualTestName.trim()} (Manual)`,
+      },
+    ]);
+    setManualTestName('');
+    setManualTestDetails('');
   };
 
   const handleCompleteConsultation = async (consultationId: string) => {
@@ -485,26 +545,45 @@ export const DoctorPortalPage: React.FC = () => {
               <h4 className="text-[12px] font-bold text-[#202033] flex items-center gap-1.5">
                 <Pill className="w-3.5 h-3.5 text-[#6d4aff]" /> Prescription Medicines
               </h4>
-              <div className="grid grid-cols-1 sm:grid-cols-6 gap-2">
-                <select required value={selectedMedicineId} onChange={(e) => setSelectedMedicineId(e.target.value)} className="sm:col-span-2 h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] bg-white text-[12px]">
-                  <option value="">Select Medicine...</option>
-                  {medicines.map((m) => (
-                    <option key={m.id} value={m.id}>{m.name} {m.strength} (Stock: {m.total_stock})</option>
-                  ))}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <select aria-label="Medicine source" value={medicineEntryMode} onChange={(e) => {
+                  setMedicineEntryMode(e.target.value as 'catalog' | 'manual');
+                  setSelectedMedicineId('');
+                  setManualMedicineName('');
+                  setManualMedicineDetails('');
+                }} className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] bg-white text-[12px]">
+                  <option value="catalog">Catalog medicine</option>
+                  <option value="manual">Manual medicine</option>
                 </select>
+                {medicineEntryMode === 'catalog' ? (
+                  <select required value={selectedMedicineId} onChange={(e) => setSelectedMedicineId(e.target.value)} className="sm:col-span-2 h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] bg-white text-[12px]">
+                    <option value="">Select hospital catalog medicine...</option>
+                    {medicines.map((m) => (
+                      <option key={m.id} value={m.id}>{m.name} {m.strength} (Stock: {m.total_stock})</option>
+                    ))}
+                  </select>
+                ) : (
+                  <>
+                    <input required value={manualMedicineName} onChange={(e) => setManualMedicineName(e.target.value)} placeholder="Medicine name" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
+                    <input value={manualMedicineDetails} onChange={(e) => setManualMedicineDetails(e.target.value)} placeholder="Optional medicine details" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
+                  </>
+                )}
                 <input required value={dosage} onChange={(e) => setDosage(e.target.value)} placeholder="Dosage" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
-                <input required value={frequency} onChange={(e) => setFrequency(e.target.value)} placeholder="Freq (1-0-1)" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
-                <input type="number" min={1} value={durationDays} onChange={(e) => setDurationDays(Number(e.target.value))} placeholder="Days" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
-                <div className="flex gap-2">
-                  <input type="number" min={1} value={medQuantity} onChange={(e) => setMedQuantity(Number(e.target.value))} placeholder="Qty" className="w-16 h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
-                  <input value={medInstructions} onChange={(e) => setMedInstructions(e.target.value)} placeholder="Instructions" className="flex-1 min-w-0 h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
-                  <Button type="submit" size="sm">Prescribe</Button>
-                </div>
+                <input required value={frequency} onChange={(e) => setFrequency(e.target.value)} placeholder="Frequency (1-0-1)" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
+                <input required type="number" min={1} value={durationDays} onChange={(e) => setDurationDays(Number(e.target.value))} placeholder="Days" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
+                <input required type="number" min={1} value={medQuantity} onChange={(e) => setMedQuantity(Number(e.target.value))} placeholder="Quantity" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
+                <input value={medInstructions} onChange={(e) => setMedInstructions(e.target.value)} placeholder="Instructions" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px] sm:col-span-2" />
+                <Button type="submit" size="sm">Add prescription item</Button>
               </div>
               {activeConsultation.prescriptions.flatMap((p) => p.items).length > 0 && (
                 <ul className="text-[11px] text-[#55556b] list-disc pl-5">
                   {activeConsultation.prescriptions.flatMap((p) => p.items).map((item) => (
-                    <li key={item.id}>{item.medicine_name || 'Medicine'} — {item.dosage}, {item.frequency} for {item.duration_days}d (Qty: {item.quantity})</li>
+                    <li key={item.id}>
+                      {item.medicine_name || item.manual_medicine_name || 'Medicine'}
+                      {item.manual_medicine_name && <span className="text-[#77778b]"> (Manual)</span>}
+                      {' — '}{item.dosage}, {item.frequency} for {item.duration_days}d (Qty: {item.quantity})
+                      {item.manual_medicine_details && <span className="text-[#77778b]"> · {item.manual_medicine_details}</span>}
+                    </li>
                   ))}
                 </ul>
               )}
@@ -515,15 +594,42 @@ export const DoctorPortalPage: React.FC = () => {
               <h4 className="text-[12px] font-bold text-[#202033] flex items-center gap-1.5">
                 <FlaskConical className="w-3.5 h-3.5 text-[#6d4aff]" /> Order Diagnostic Test (Optional)
               </h4>
-              <div className="flex flex-wrap gap-2">
-                <select required value={selectedTestId} onChange={(e) => setSelectedTestId(e.target.value)} className="min-w-[260px] h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] bg-white text-[12px]">
-                  <option value="">Select Diagnostic Test...</option>
-                  {diagTests.map((t) => (
-                    <option key={t.id} value={t.id}>{t.name} ({t.test_code}) — {t.price}</option>
-                  ))}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <select aria-label="Diagnostic test source" value={diagnosticEntryMode} onChange={(e) => {
+                  setDiagnosticEntryMode(e.target.value as 'catalog' | 'manual');
+                  setSelectedTestId('');
+                  setManualTestName('');
+                  setManualTestDetails('');
+                }} className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] bg-white text-[12px]">
+                  <option value="catalog">Catalog test</option>
+                  <option value="manual">Manual test</option>
                 </select>
-                <Button type="submit" size="sm" variant="outline">Order Test</Button>
+                {diagnosticEntryMode === 'catalog' ? (
+                  <select value={selectedTestId} onChange={(e) => setSelectedTestId(e.target.value)} className="sm:col-span-2 h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] bg-white text-[12px]">
+                    <option value="">Select hospital catalog test...</option>
+                    {diagTests.map((t) => (
+                      <option key={t.id} value={t.id}>{t.name} {t.test_code ? `(${t.test_code})` : ''}{t.price == null ? '' : ` — ${t.price}`}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <>
+                    <input value={manualTestName} onChange={(e) => setManualTestName(e.target.value)} placeholder="Manual test name" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
+                    <input value={manualTestDetails} onChange={(e) => setManualTestDetails(e.target.value)} placeholder="Optional test details" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
+                  </>
+                )}
+                <Button type="button" size="sm" variant="outline" onClick={handleAddDiagnosticItem}>Add Test</Button>
+                <Button type="submit" size="sm" disabled={!pendingDiagnosticItems.length}>Create Order ({pendingDiagnosticItems.length})</Button>
               </div>
+              {pendingDiagnosticItems.length > 0 && (
+                <ul className="text-[11px] text-[#55556b] list-disc pl-5">
+                  {pendingDiagnosticItems.map((item, index) => (
+                    <li key={`${item.label}-${index}`} className="flex items-center gap-2">
+                      <span>{item.label}</span>
+                      <button type="button" className="text-[#d95766]" onClick={() => setPendingDiagnosticItems((current) => current.filter((_, itemIndex) => itemIndex !== index))}>Remove</button>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </form>
           </div>
         )}

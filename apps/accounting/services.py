@@ -555,24 +555,9 @@ def post_test_order_to_invoice(*, test_order, invoice_id, department_id):
     if test_order.patient_visit_id:
         _lock_visit_and_workflow(test_order.hospital_id, test_order.patient_visit_id)
 
-    order_items = list(
-        TestOrderItem.objects.select_for_update()
-        .select_related("diagnostic_test")
-        .filter(
-            hospital_id=test_order.hospital_id,
-            test_order=test_order,
-        )
-        .exclude(status=TestOrderItem.Status.CANCELLED)
-        .order_by("id")
-    )
-    if not order_items:
-        raise ValidationError("This TestOrder has no billable test items.")
-
-    item_specs = [
-        (oi.id, oi.diagnostic_test.name, Decimal(oi.price_at_order))
-        for oi in order_items
-    ]
-
+    # Accounting rows are always read and written under the hms_app role and
+    # tenant context. Keep the invoice lock while leaving that role temporarily
+    # to lock the non-Accounting source rows below.
     with accounting_rls_context(test_order.hospital_id):
         try:
             invoice = Invoice.objects.select_for_update().get(
@@ -598,6 +583,36 @@ def post_test_order_to_invoice(*, test_order, invoice_id, department_id):
             invoice.patient_visit_id = test_order.patient_visit_id
         invoice.save(update_fields=["patient_id", "patient_visit_id"])
 
+    # Diagnostic tables are outside Accounting RLS and are not granted to
+    # hms_app. The outer atomic transaction retains the invoice lock across the
+    # context exit/re-entry. Lock only source rows; the nullable catalog join is
+    # used to read the existing description and is not itself locked.
+    order_items = list(
+        TestOrderItem.objects.select_for_update(of=("self",))
+        .select_related("diagnostic_test")
+        .filter(
+            hospital_id=test_order.hospital_id,
+            test_order=test_order,
+        )
+        .exclude(status=TestOrderItem.Status.CANCELLED)
+        .order_by("id")
+    )
+    if not order_items:
+        raise ValidationError("This TestOrder has no billable test items.")
+
+    if any(item.diagnostic_test_id is None or item.price_at_order is None for item in order_items):
+        raise ValidationError(
+            "Manual diagnostic test items cannot be invoiced without catalog billing support."
+        )
+
+    item_specs = [
+        (item.id, item.diagnostic_test.name, Decimal(item.price_at_order))
+        for item in order_items
+    ]
+
+    # Re-enter the tenant role for every InvoiceItem lookup/write and for total
+    # recalculation. No Diagnostic ORM query runs in this block.
+    with accounting_rls_context(test_order.hospital_id):
         created_items = []
         for oi_id, test_name, price in item_specs:
             existing = InvoiceItem.objects.filter(

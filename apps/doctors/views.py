@@ -12,18 +12,36 @@ Security model
   because has_permission() will reject their Employee check first.
 - Serializer context always includes the request so DoctorSerializer can
   perform its own tenant-aware field validation.
-- No perform_create() / perform_update() overrides are needed: DoctorSerializer
-  already handles hospital assignment from the request context.
+- Doctor profile creation translates a concurrent duplicate employee linkage
+  into a validation response while retaining the model OneToOne constraint.
 """
 
+from django.db import IntegrityError, transaction
 from rest_framework import viewsets, status
 from rest_framework.authentication import SessionAuthentication
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from apps.doctors.models import Doctor
-from apps.doctors.serializers import DoctorSerializer
+from apps.doctors.models import Doctor, DoctorDepartment
+from apps.doctors.serializers import DoctorDepartmentSerializer, DoctorSerializer
 from apps.doctors.permissions import IsDoctorTenantPermission
+from apps.core.models import EmployeeRole
+
+
+class DoctorDepartmentViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = DoctorDepartmentSerializer
+    authentication_classes = [SessionAuthentication]
+    permission_classes = [IsAuthenticated, IsDoctorTenantPermission]
+
+    def get_queryset(self):
+        hospital_id = getattr(self.request, "resolved_hospital_id", None)
+        if not hospital_id:
+            return DoctorDepartment.objects.none()
+        return DoctorDepartment.objects.filter(
+            hospital_id=hospital_id,
+            is_active=True,
+        ).order_by("name")
 
 
 class DoctorViewSet(viewsets.ModelViewSet):
@@ -68,8 +86,21 @@ class DoctorViewSet(viewsets.ModelViewSet):
         if not hospital_id:
             return Doctor.objects.none()
 
+        queryset = Doctor.objects.filter(hospital_id=hospital_id)
+        include_inactive = self.request.query_params.get("include_inactive", "").lower() in {
+            "1", "true", "yes",
+        }
+        if include_inactive:
+            employee = getattr(self.request, "active_employee", None)
+            if not self.request.user.is_superuser and (
+                not employee or employee.role != EmployeeRole.HOSPITAL_ADMIN
+            ):
+                raise PermissionDenied("Only hospital administrators may include inactive doctors.")
+        else:
+            queryset = queryset.filter(status=Doctor.Status.ACTIVE)
+
         return (
-            Doctor.objects.filter(hospital_id=hospital_id)
+            queryset
             .select_related("hospital", "department", "specialization", "employee")
             .order_by("first_name", "last_name")
         )
@@ -83,6 +114,19 @@ class DoctorViewSet(viewsets.ModelViewSet):
         context = super().get_serializer_context()
         context["request"] = self.request
         return context
+
+    def perform_create(self, serializer):
+        employee = serializer.validated_data.get("employee")
+        try:
+            with transaction.atomic():
+                serializer.save()
+        except IntegrityError:
+            # The OneToOne database constraint is the final concurrent-request
+            # guard. Convert a duplicate Employee profile race into a validation
+            # response instead of an unhandled server error.
+            if employee and Doctor.objects.filter(employee_id=employee.id).exists():
+                raise ValidationError({"employee": "Employee already has a Doctor profile."})
+            raise
 
     # ------------------------------------------------------------------ #
     # Object-level permission enforcement                                  #

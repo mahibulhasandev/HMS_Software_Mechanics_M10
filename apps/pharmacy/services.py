@@ -147,24 +147,9 @@ def dispense_prescription(
     summary = get_prescription_dispensing_summary(prescription)
     items_by_id = summary["items_by_id"]
 
-    # Generate sale number if not provided
-    if not sale_number:
-        sale_number = f"SALE-{timezone.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
-
-    # Pre-fetch and lock batches
-    batch_ids = [item["batch_id"] for item in items_data]
-    batches = {
-        str(b.id): b
-        for b in MedicineBatch.objects.select_for_update()
-        .filter(id__in=batch_ids, hospital_id=hospital_id)
-    }
-
-    # Verify all requested batches were found
-    for b_id in batch_ids:
-        if str(b_id) not in batches:
-            raise ValidationError(
-                {"items": f"MedicineBatch '{b_id}' not found or belongs to another hospital."}
-            )
+    # Manual prescriptions have no inventory identity. Reject them before creating
+    # any sale, sale item, stock transaction, or stock mutation.
+    p_items_map = {str(item.id): item for item in prescription.items.all()}
 
     sale_items_to_create = []
     stock_txs_to_create = []
@@ -184,6 +169,15 @@ def dispense_prescription(
             raise ValidationError(
                 {"items": f"Prescription item '{p_item_id}' does not belong to this prescription."}
             )
+        if p_items_map[p_item_id].medicine_id is None:
+            raise ValidationError(
+                {
+                    "items": (
+                        f"Prescription item '{p_item_id}' is a manual medicine and cannot be "
+                        "dispensed until a manual medicine inventory policy is defined."
+                    )
+                }
+            )
         remaining = items_by_id[p_item_id]["remaining_quantity"]
         if remaining <= 0:
             raise ValidationError(
@@ -199,9 +193,25 @@ def dispense_prescription(
                 }
             )
 
-    # Validate batches match the prescribed medicine and have sufficient quantity
-    p_items_map = {str(item.id): item for item in prescription.items.all()}
+    # Manual-item and prescription-quantity validation completes before we lock
+    # inventory batches, and all validation still precedes any sale or stock write.
+    # Generate sale number if not provided
+    if not sale_number:
+        sale_number = f"SALE-{timezone.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
 
+    batch_ids = [item["batch_id"] for item in items_data]
+    batches = {
+        str(b.id): b
+        for b in MedicineBatch.objects.select_for_update()
+        .filter(id__in=batch_ids, hospital_id=hospital_id)
+    }
+    for b_id in batch_ids:
+        if str(b_id) not in batches:
+            raise ValidationError(
+                {"items": f"MedicineBatch '{b_id}' not found or belongs to another hospital."}
+            )
+
+    # Validate batches match the prescribed medicine and have sufficient quantity
     for entry in items_data:
         p_item_id = str(entry["prescription_item_id"])
         b_id = str(entry["batch_id"])
@@ -209,8 +219,8 @@ def dispense_prescription(
         p_item = p_items_map[p_item_id]
         batch = batches[b_id]
 
-        # Check medicine identity match if p_item has medicine_id
-        if p_item.medicine_id and str(batch.medicine_id) != str(p_item.medicine_id):
+        # Catalog prescriptions must match the batch's catalog medicine.
+        if str(batch.medicine_id) != str(p_item.medicine_id):
             raise ValidationError(
                 {
                     "items": (

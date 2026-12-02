@@ -5,6 +5,7 @@ import { Button } from '../../components/common/Button';
 import { Badge } from '../../components/common/Badge';
 import { useAuth } from '../../context/AuthContext';
 import { apiFetch, unwrapList } from '../../services/apiClient';
+import { doctorDropdownPlaceholder, toActiveDoctorOptions } from '../../services/doctorProfileFlow.js';
 
 interface AppointmentItem {
   id: string;
@@ -64,13 +65,19 @@ export const ClinicPortalPage: React.FC = () => {
         apiFetch<AppointmentItem[] | { results: AppointmentItem[] }>('/api/clinic/appointments/', { method: 'GET' }, { hospitalId: activeHospitalId }),
         apiFetch<PatientVisitItem[] | { results: PatientVisitItem[] }>('/api/patient-visits/', { method: 'GET' }, { hospitalId: activeHospitalId }),
         apiFetch<Array<{ id: string; first_name: string; last_name: string; patient_number: string }> | { results: Array<{ id: string; first_name: string; last_name: string; patient_number: string }> }>('/api/patients/', { method: 'GET' }, { hospitalId: activeHospitalId }),
-        apiFetch<Array<{ id: string; first_name: string; last_name: string; doctor_code: string }> | { results: Array<{ id: string; first_name: string; last_name: string; doctor_code: string }> }>('/api/doctors/', { method: 'GET' }, { hospitalId: activeHospitalId }),
+        apiFetch<Array<{ id: string; first_name: string; last_name: string; doctor_code: string; status: string }> | { results: Array<{ id: string; first_name: string; last_name: string; doctor_code: string; status: string }> }>('/api/doctors/', { method: 'GET' }, { hospitalId: activeHospitalId }),
       ]);
       setAppointments(unwrapList(apptRes));
       setVisits(unwrapList(visitRes));
       setPatients(unwrapList(patRes).map((p) => ({ id: p.id, label: `${p.first_name} ${p.last_name} (${p.patient_number})` })));
-      setDoctors(unwrapList(docRes).map((d) => ({ id: d.id, label: `Dr. ${d.first_name} ${d.last_name} (${d.doctor_code})` })));
+      const activeDoctorOptions = toActiveDoctorOptions(unwrapList(docRes));
+      setDoctors(activeDoctorOptions);
+      setSelectedDoctor((selected) =>
+        activeDoctorOptions.some((doctor) => doctor.id === selected) ? selected : ''
+      );
     } catch (err) {
+      setDoctors([]);
+      setSelectedDoctor('');
       setError(err instanceof Error ? err.message : 'Failed to load clinic appointments.');
     } finally {
       setLoading(false);
@@ -196,7 +203,9 @@ export const ClinicPortalPage: React.FC = () => {
           <div>
             <label className="block text-[10px] font-semibold text-[#77778b] mb-1">Doctor</label>
             <select required value={selectedDoctor} onChange={(e) => setSelectedDoctor(e.target.value)} className="w-full h-[38px] px-2.5 rounded-[8px] border border-[#dad7e8] bg-white text-[12px]">
-              <option value="">Select Doctor...</option>
+              <option value="">
+                {doctorDropdownPlaceholder({ loading, error: Boolean(error), doctors })}
+              </option>
               {doctors.map((d) => <option key={d.id} value={d.id}>{d.label}</option>)}
             </select>
           </div>

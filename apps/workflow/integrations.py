@@ -171,9 +171,14 @@ def on_consultation_completed(consultation, *, actor_user=None, actor_employee=N
             if sib_task.status in (WorkflowTask.Status.PENDING, WorkflowTask.Status.READY):
                 WorkflowOrchestrator.start_task(sib_task.id, assigned_employee=sib_doc_emp)
 
+        # A prescription is only a Pharmacy work item when it contains at least
+        # one medicine item. Doctor Portal may create an empty Prescription as
+        # the source reference for a diagnostic-only order; keep that record but
+        # do not create a required, undispensable Pharmacy task for it.
         prescriptions = Prescription.objects.select_related("consultation").filter(
-            consultation__patient_visit_id=workflow.patient_visit_id
-        )
+            consultation__patient_visit_id=workflow.patient_visit_id,
+            items__isnull=False,
+        ).distinct()
         for rx in prescriptions:
             if rx.consultation.patient_visit_id == workflow.patient_visit_id:
                 WorkflowOrchestrator.create_task(

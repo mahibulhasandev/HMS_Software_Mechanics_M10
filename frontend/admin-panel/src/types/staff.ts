@@ -14,6 +14,38 @@ export interface DepartmentItem {
   is_active: boolean;
 }
 
+export interface DoctorDepartmentItem {
+  id: string;
+  hospital_id: string;
+  name: string;
+  description: string;
+  is_active: boolean;
+}
+
+export interface DoctorProfileItem {
+  id: string;
+  hospital: string;
+  department: string;
+  employee: string | null;
+  doctor_code: string;
+  first_name: string;
+  last_name: string;
+  gender: 'male' | 'female' | 'other';
+  phone: string;
+  email: string;
+  status: 'active' | 'inactive' | 'on_leave' | 'suspended';
+}
+
+export interface CreateDoctorProfilePayload {
+  employee: string;
+  department: string;
+  doctor_code: string;
+  first_name: string;
+  last_name: string;
+  gender: DoctorProfileItem['gender'];
+  phone: string;
+}
+
 export interface EmployeeItem {
   id: string;
   user: string;

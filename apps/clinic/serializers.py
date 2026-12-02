@@ -323,6 +323,8 @@ class PrescriptionItemSerializer(serializers.ModelSerializer):
             "hospital",
             "prescription",
             "medicine_id",
+            "manual_medicine_name",
+            "manual_medicine_details",
             "medicine_name",
             "medicine_generic_name",
             "dosage",
@@ -386,6 +388,8 @@ class PrescriptionItemSerializer(serializers.ModelSerializer):
         hospital = attrs.get("hospital", getattr(self.instance, "hospital", None))
         prescription = attrs.get("prescription", getattr(self.instance, "prescription", None))
         medicine_id = attrs.get("medicine_id", getattr(self.instance, "medicine_id", None))
+        manual_name = attrs.get("manual_medicine_name", getattr(self.instance, "manual_medicine_name", ""))
+        manual_details = attrs.get("manual_medicine_details", getattr(self.instance, "manual_medicine_details", ""))
 
         if not hospital:
             raise serializers.ValidationError({"hospital": "Hospital is required."})
@@ -413,6 +417,15 @@ class PrescriptionItemSerializer(serializers.ModelSerializer):
         if prescription.is_completed:
             raise serializers.ValidationError({
                 "non_field_errors": ["Cannot add or edit prescription items on a completed consultation."]
+            })
+
+        if medicine_id and (manual_name.strip() or manual_details.strip()):
+            raise serializers.ValidationError({
+                "manual_medicine_name": "Manual medicine details cannot be combined with a catalog medicine."
+            })
+        if not medicine_id and not manual_name.strip():
+            raise serializers.ValidationError({
+                "manual_medicine_name": "Provide a catalog medicine or a manual medicine name."
             })
 
         # Pharmacy Medicine validation if medicine_id is provided
