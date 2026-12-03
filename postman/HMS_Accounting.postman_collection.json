@@ -1,0 +1,2120 @@
+{
+  "info": {
+    "_postman_id": "a22d464a-ee54-4b0d-9cf3-262116d4cb50",
+    "name": "HMS Accounting - API handoff (local only)",
+    "description": "Source-derived from HMS Accounting 0ab9867 + Develop 1ce8525 review. 22 Accounting paths / 27 method-path operations + 4 Core helpers. Import the paired local environment. No production writes. Read API Guide first. Send individually; alternate lifecycle branches are mutually exclusive. Cookie jar + CSRF; no bearer token. Source-items prototype is NOT exposed.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "noauth"
+  },
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Local disposable database only. Do not run against real financial records.",
+          "const base = String(pm.variables.get('base_url') || '');",
+          "const url = pm.variables.replaceIn(pm.request.url.toString());",
+          "const isAccounting = url.startsWith(base + '/api/accounting/');",
+          "const isPost = pm.request.method === 'POST';",
+          "function skip(reason) { console.warn(reason); pm.execution.skipRequest(); }",
+          "if (!/^http:\\/\\/(127\\.0\\.0\\.1|localhost):[0-9]{1,5}$/.test(base) || !url.startsWith(base + '/api/')) {",
+          "  skip('Use an explicit loopback HTTP base_url with port, no trailing slash.');",
+          "} else if (pm.environment.get('base_url') !== base) {",
+          "  skip('Select the imported local environment first.');",
+          "} else if (isAccounting && isPost && String(pm.variables.get('allow_financial_writes')) !== 'true') {",
+          "  skip('Financial writes disabled. Enable only after confirming disposable data.');",
+          "} else if (isAccounting && isPost && (!pm.environment.get('hospital_id') || pm.environment.get('observed_hospital_id') !== pm.environment.get('hospital_id'))) {",
+          "  skip('Run List accounts and manually confirm expected hospital_id first.');",
+          "} else if (isAccounting && isPost && !['admin','accountant'].includes(pm.environment.get('observed_role'))) {",
+          "  skip('A verified accounting admin/accountant session is required.');",
+          "} else if (isAccounting && isPost && !pm.environment.get('csrf_token')) {",
+          "  skip('Copy the current csrftoken cookie into local csrf_token first.');",
+          "} else {",
+          "  if (isPost) {",
+          "    const csrf = pm.environment.get('csrf_token');",
+          "    if (csrf) pm.request.headers.upsert({key:'X-CSRFToken',value:csrf});",
+          "  }",
+          "  const today = new Date().toISOString().slice(0,10);",
+          "  if (!pm.environment.get('date_from')) pm.environment.set('date_from',today);",
+          "  if (!pm.environment.get('date_to')) pm.environment.set('date_to',today);",
+          "}"
+        ]
+      }
+    }
+  ],
+  "item": [
+    {
+      "name": "00 Authentication and context",
+      "item": [
+        {
+          "name": "01 Login (clear cookies first for new session)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/core/auth/login/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "core",
+                "auth",
+                "login",
+                ""
+              ]
+            },
+            "description": "Core session login: email/phone in identifier; use a pre-provisioned local user. Cookie jar enabled. Login rotates CSRF; verify Cookies after login.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"identifier\": \"{{login_identifier}}\",\n  \"password\": \"{{login_password}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.variables.get('login_identifier') || !pm.variables.get('login_password')) {",
+                  "  console.warn('Enter local login credentials.'); pm.execution.skipRequest();",
+                  "} else {",
+                  "  pm.environment.unset('observed_hospital_id'); pm.environment.unset('observed_role');",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Response contains user', () => pm.expect(data).to.have.property(\"user\"));",
+                  "  pm.expect(data).to.have.property('employments');",
+                  "  pm.environment.unset('csrf_token');",
+                  "  const cookie = pm.cookies.get('csrftoken');",
+                  "  if (cookie) pm.environment.set('csrf_token', cookie);",
+                  "  else console.warn('Copy csrftoken from Cookies into local csrf_token.');",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "02 Current user",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/core/auth/me/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "core",
+                "auth",
+                "me",
+                ""
+              ]
+            },
+            "description": "Check user and employment; employment alone does not grant Accounting access."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Response contains user', () => pm.expect(data).to.have.property(\"user\"));",
+                  "  pm.expect(data.employments).to.be.an('array');",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "03 Logout (use before switching user)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/core/auth/logout/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "core",
+                "auth",
+                "logout",
+                ""
+              ]
+            },
+            "description": "Session logout. Supply current CSRF token if required. Log in again and List accounts after role change.",
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Response contains message', () => pm.expect(data).to.have.property(\"message\"));",
+                  "  pm.environment.unset('observed_hospital_id'); pm.environment.unset('observed_role'); pm.environment.unset('csrf_token');",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "04 List Core departments (optional lookup)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Hospital-ID",
+                "value": "{{hospital_id}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/core/departments/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "core",
+                "departments",
+                ""
+              ]
+            },
+            "description": "Optional Core lookup; requires appropriate Core permission and selected hospital. Copy an actual department UUID manually."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const requiredIds = [\"hospital_id\"];",
+                  "if (requiredIds.some(k => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(pm.variables.get(k) || '')))) {",
+                  "  console.warn('Set required UUIDs: ' + requiredIds.join(', '));",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "01 Accounts",
+      "item": [
+        {
+          "name": "01 List accounts / confirm tenant and role",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/accounts/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "accounts",
+                ""
+              ]
+            },
+            "description": "Read accounts and confirm hospital and Accounting role. Set hospital_id manually to the expected disposable hospital UUID. Re-run after each login."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.environment.unset('observed_hospital_id'); pm.environment.unset('observed_role');"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains accounts', () => pm.expect(data).to.have.property(\"accounts\"));",
+                  "  if (data.hospital_id) pm.environment.set(\"observed_hospital_id\", String(data.hospital_id));",
+                  "  if (data.role) pm.environment.set(\"observed_role\", String(data.role));",
+                  "  pm.expect(data.accounts).to.be.an('array'); pm.expect(['admin','accountant','staff']).to.include(data.role);",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "02 Create cash account",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/accounts/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "accounts",
+                ""
+              ]
+            },
+            "description": "Creates a fresh disposable cash account. Not idempotent; do not blindly retry. Saves account_id.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Postman Demo Cash {{$guid}}\",\n  \"account_type\": \"cash\",\n  \"account_number\": \"PM-{{$guid}}\",\n  \"opening_balance\": \"1000.00\",\n  \"is_active\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [201];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains account', () => pm.expect(data).to.have.property(\"account\"));",
+                  "  if (data.account && data.account.id) pm.environment.set(\"account_id\", String(data.account && data.account.id));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "02 Categories",
+      "item": [
+        {
+          "name": "01 List income categories",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/income-categories/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "income-categories",
+                ""
+              ]
+            },
+            "description": "Hospital-scoped category list."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains income_categories', () => pm.expect(data).to.have.property(\"income_categories\"));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "02 Create income category",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/income-categories/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "income-categories",
+                ""
+              ]
+            },
+            "description": "Requires a department UUID for this example; use actual same-hospital department. Saves income_category_id.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Postman Income {{$guid}}\",\n  \"department_id\": \"{{department_id}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const requiredIds = [\"department_id\"];",
+                  "if (requiredIds.some(k => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(pm.variables.get(k) || '')))) {",
+                  "  console.warn('Set required UUIDs: ' + requiredIds.join(', '));",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [201];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains category', () => pm.expect(data).to.have.property(\"category\"));",
+                  "  if (data.category && data.category.id) pm.environment.set(\"income_category_id\", String(data.category && data.category.id));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "03 List expense categories",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/expense-categories/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "expense-categories",
+                ""
+              ]
+            },
+            "description": "Hospital-scoped category list."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains expense_categories', () => pm.expect(data).to.have.property(\"expense_categories\"));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "04 Create expense category",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/expense-categories/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "expense-categories",
+                ""
+              ]
+            },
+            "description": "Use a unique name. Saves expense_category_id.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Postman Supplies {{$guid}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [201];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains category', () => pm.expect(data).to.have.property(\"category\"));",
+                  "  if (data.category && data.category.id) pm.environment.set(\"expense_category_id\", String(data.category && data.category.id));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "03 Invoices",
+      "item": [
+        {
+          "name": "01 List invoices",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/invoices/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "invoices",
+                ""
+              ]
+            },
+            "description": "Returns latest 100 invoices; no pagination in this view."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains invoices', () => pm.expect(data).to.have.property(\"invoices\"));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "02 Create draft invoice",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/invoices/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "invoices",
+                ""
+              ]
+            },
+            "description": "Manual demo invoice; patient_id and patient_visit_id are optional and omitted here. Saves invoice_id. Not an automatic departmental source charge.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"invoice_number\": \"PM-INV-{{$guid}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [201];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains invoice', () => pm.expect(data).to.have.property(\"invoice\"));",
+                  "  if (data.invoice && data.invoice.id) pm.environment.set(\"invoice_id\", String(data.invoice && data.invoice.id));",
+                  "  pm.test('Draft invoice', () => pm.expect(data.invoice.status).to.eql('draft'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "03 Add manual invoice item",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/invoices/{{invoice_id}}/items/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "invoices",
+                "{{invoice_id}}",
+                "items",
+                ""
+              ]
+            },
+            "description": "Adds a manual item to draft invoice. Example 1 x 500.00. Never submit clinical source IDs or use this to simulate verified source charges. Repeated sends add another item.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"department_id\": \"{{department_id}}\",\n  \"description\": \"Disposable test service\",\n  \"quantity\": 1,\n  \"unit_price\": \"500.00\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const requiredIds = [\"invoice_id\", \"department_id\"];",
+                  "if (requiredIds.some(k => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(pm.variables.get(k) || '')))) {",
+                  "  console.warn('Set required UUIDs: ' + requiredIds.join(', '));",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [201];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains item', () => pm.expect(data).to.have.property(\"item\"));",
+                  "  if (data.item && data.item.id) pm.environment.set(\"invoice_item_id\", String(data.item && data.item.id));",
+                  "  pm.test('Example line total', () => pm.expect(Number(data.item.line_total)).to.eql(Number(data.item.quantity)*Number(data.item.unit_price)));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "04 Issue invoice",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/invoices/{{invoice_id}}/issue/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "invoices",
+                "{{invoice_id}}",
+                "issue",
+                ""
+              ]
+            },
+            "description": "Draft with items becomes issued. Body must be empty object.",
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const requiredIds = [\"invoice_id\"];",
+                  "if (requiredIds.some(k => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(pm.variables.get(k) || '')))) {",
+                  "  console.warn('Set required UUIDs: ' + requiredIds.join(', '));",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains invoice', () => pm.expect(data).to.have.property(\"invoice\"));",
+                  "  pm.test('Issued', () => pm.expect(data.invoice.status).to.eql('issued'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "05 Void separate unpaid invoice (alternative)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/invoices/{{void_invoice_id}}/void/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "invoices",
+                "{{void_invoice_id}}",
+                "void",
+                ""
+              ]
+            },
+            "description": "Alternative path: manually set void_invoice_id to a different eligible draft/issued invoice without payment history. Never void the invoice you intend to pay.",
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const requiredIds = [\"void_invoice_id\"];",
+                  "if (requiredIds.some(k => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(pm.variables.get(k) || '')))) {",
+                  "  console.warn('Set required UUIDs: ' + requiredIds.join(', '));",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains invoice', () => pm.expect(data).to.have.property(\"invoice\"));",
+                  "  pm.test('Voided', () => pm.expect(data.invoice.status).to.eql('voided'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "04 Payments and refunds",
+      "item": [
+        {
+          "name": "01 Record payment / exact retry",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/payments/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "payments",
+                ""
+              ]
+            },
+            "description": "Records a confirmed payment; this is not a payment gateway. Re-send identical ID/body to retry, never regenerate IDs after ambiguous timeout. Reset payment_id and payment_reference only for a new intended operation.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"payment_id\": \"{{payment_id}}\",\n  \"invoice_id\": \"{{invoice_id}}\",\n  \"account_id\": \"{{account_id}}\",\n  \"amount\": \"{{payment_amount}}\",\n  \"method\": \"{{payment_method}}\",\n  \"reference_no\": \"{{payment_reference}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.environment.get('payment_id')) pm.environment.set('payment_id', pm.variables.replaceIn('{{$guid}}'));",
+                  "if (!pm.environment.get('payment_reference')) pm.environment.set('payment_reference', 'PM-PAY-' + pm.environment.get('payment_id'));",
+                  "const requiredIds = [\"invoice_id\", \"account_id\", \"payment_id\"];",
+                  "if (requiredIds.some(k => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(pm.variables.get(k) || '')))) {",
+                  "  console.warn('Set required UUIDs: ' + requiredIds.join(', '));",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains payment', () => pm.expect(data).to.have.property(\"payment\"));",
+                  "  pm.test('Payment ID matches request', () => pm.expect(data.payment.id).to.eql(pm.environment.get('payment_id'))); pm.test('Recorded amount', () => pm.expect(Number(data.payment.amount)).to.eql(Number(pm.variables.get('payment_amount'))));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "02 Record refund / exact retry",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/refunds/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "refunds",
+                ""
+              ]
+            },
+            "description": "Records a confirmed refund against original payment. Keep refund_id and reference stable for retries; total refunds must not exceed original payment.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refund_id\": \"{{refund_id}}\",\n  \"original_payment_id\": \"{{payment_id}}\",\n  \"amount\": \"{{refund_amount}}\",\n  \"method\": \"{{payment_method}}\",\n  \"reference_no\": \"{{refund_reference}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.environment.get('refund_id')) pm.environment.set('refund_id', pm.variables.replaceIn('{{$guid}}'));",
+                  "if (!pm.environment.get('refund_reference')) pm.environment.set('refund_reference', 'PM-REF-' + pm.environment.get('refund_id'));",
+                  "const requiredIds = [\"payment_id\", \"refund_id\"];",
+                  "if (requiredIds.some(k => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(pm.variables.get(k) || '')))) {",
+                  "  console.warn('Set required UUIDs: ' + requiredIds.join(', '));",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains payment', () => pm.expect(data).to.have.property(\"payment\"));",
+                  "  pm.test('Refund ID matches request', () => pm.expect(data.payment.id).to.eql(pm.environment.get('refund_id'))); pm.test('Refund amount', () => pm.expect(Number(data.payment.amount)).to.eql(Number(pm.variables.get('refund_amount'))));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "05 Expenses",
+      "item": [
+        {
+          "name": "01 List expenses",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/expenses/?limit={{page_limit}}&offset={{page_offset}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "expenses",
+                ""
+              ],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "{{page_limit}}"
+                },
+                {
+                  "key": "offset",
+                  "value": "{{page_offset}}"
+                },
+                {
+                  "key": "status",
+                  "value": "pending_approval",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Limit/offset pagination; optional status filter."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains expenses', () => pm.expect(data).to.have.property(\"expenses\"));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "02 Create expense / exact idempotency retry",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{expense_idempotency_key}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/expenses/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "expenses",
+                ""
+              ]
+            },
+            "description": "Uses UUID Idempotency-Key. 201 new, 200 replay. Same actor and unchanged payload required; 409 on conflicting reuse. Saves expense_id. Date omitted so default server date applies.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"expense_category_id\": \"{{expense_category_id}}\",\n  \"account_id\": \"{{account_id}}\",\n  \"amount\": \"{{expense_amount}}\",\n  \"description\": \"Disposable supplies purchase\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.environment.get('expense_idempotency_key')) pm.environment.set('expense_idempotency_key', pm.variables.replaceIn('{{$guid}}'));",
+                  "const requiredIds = [\"expense_category_id\", \"account_id\", \"expense_idempotency_key\"];",
+                  "if (requiredIds.some(k => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(pm.variables.get(k) || '')))) {",
+                  "  console.warn('Set required UUIDs: ' + requiredIds.join(', '));",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [201, 200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains expense', () => pm.expect(data).to.have.property(\"expense\"));",
+                  "  if (data.expense && data.expense.id) pm.environment.set(\"expense_id\", String(data.expense && data.expense.id));",
+                  "  pm.test('Idempotency response header', () => pm.expect(pm.response.headers.get('Idempotency-Replayed')).to.eql(pm.response.code===200?'true':'false'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "03 Expense detail",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/expenses/{{expense_id}}/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "expenses",
+                "{{expense_id}}",
+                ""
+              ]
+            },
+            "description": "Read current state before choosing next action."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const requiredIds = [\"expense_id\"];",
+                  "if (requiredIds.some(k => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(pm.variables.get(k) || '')))) {",
+                  "  console.warn('Set required UUIDs: ' + requiredIds.join(', '));",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains expense', () => pm.expect(data).to.have.property(\"expense\"));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "04 Submit expense",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/expenses/{{expense_id}}/submit/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "expenses",
+                "{{expense_id}}",
+                "submit",
+                ""
+              ]
+            },
+            "description": "Submit for approval; admin or accountant.",
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const requiredIds = [\"expense_id\"];",
+                  "if (requiredIds.some(k => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(pm.variables.get(k) || '')))) {",
+                  "  console.warn('Set required UUIDs: ' + requiredIds.join(', '));",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains expense', () => pm.expect(data).to.have.property(\"expense\"));",
+                  "  pm.test('Pending approval', () => pm.expect(data.expense.status).to.eql('pending_approval'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "05 Approve expense (admin only)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/expenses/{{expense_id}}/approve/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "expenses",
+                "{{expense_id}}",
+                "approve",
+                ""
+              ]
+            },
+            "description": "Switch to approved Accounting admin in same hospital; login and List accounts before approval.",
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.environment.get('observed_role') !== 'admin') { console.warn('Accounting admin required.'); pm.execution.skipRequest(); }",
+                  "const requiredIds = [\"expense_id\"];",
+                  "if (requiredIds.some(k => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(pm.variables.get(k) || '')))) {",
+                  "  console.warn('Set required UUIDs: ' + requiredIds.join(', '));",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains expense', () => pm.expect(data).to.have.property(\"expense\"));",
+                  "  pm.test('Approved', () => pm.expect(data.expense.status).to.eql('approved'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "06 Reject separate pending expense (admin alternative)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/expenses/{{reject_expense_id}}/reject/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "expenses",
+                "{{reject_expense_id}}",
+                "reject",
+                ""
+              ]
+            },
+            "description": "Alternative path. Set reject_expense_id to a separate pending expense. Do not reject the expense being approved and paid.",
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.environment.get('observed_role') !== 'admin') { console.warn('Accounting admin required.'); pm.execution.skipRequest(); }",
+                  "const requiredIds = [\"reject_expense_id\"];",
+                  "if (requiredIds.some(k => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(pm.variables.get(k) || '')))) {",
+                  "  console.warn('Set required UUIDs: ' + requiredIds.join(', '));",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains expense', () => pm.expect(data).to.have.property(\"expense\"));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "07 Record expense payment",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/expenses/{{expense_id}}/pay/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "expenses",
+                "{{expense_id}}",
+                "pay",
+                ""
+              ]
+            },
+            "description": "Only after approval and actual confirmation (simulated local funds only). True must be JSON boolean. Saves transaction_id.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"payment_confirmed\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const requiredIds = [\"expense_id\"];",
+                  "if (requiredIds.some(k => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(pm.variables.get(k) || '')))) {",
+                  "  console.warn('Set required UUIDs: ' + requiredIds.join(', '));",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains expense', () => pm.expect(data).to.have.property(\"expense\"));",
+                  "  if (data.transaction && data.transaction.id) pm.environment.set(\"transaction_id\", String(data.transaction && data.transaction.id));",
+                  "  pm.test('Paid and ledger entry returned', () => {pm.expect(data.expense.status).to.eql('paid'); pm.expect(data).to.have.property('transaction');});",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "08 Reverse paid expense (admin alternative)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/expenses/{{expense_id}}/reverse/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "expenses",
+                "{{expense_id}}",
+                "reverse",
+                ""
+              ]
+            },
+            "description": "Only if funds actually returned (disposable simulation). Requires admin, return reference and reason. Appends reversal; does not delete original ledger.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"return_confirmed\": true,\n  \"return_reference\": \"{{return_reference}}\",\n  \"reason\": \"{{return_reason}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (pm.environment.get('observed_role') !== 'admin') { console.warn('Accounting admin required.'); pm.execution.skipRequest(); }",
+                  "const requiredIds = [\"expense_id\"];",
+                  "if (requiredIds.some(k => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(pm.variables.get(k) || '')))) {",
+                  "  console.warn('Set required UUIDs: ' + requiredIds.join(', '));",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains expense', () => pm.expect(data).to.have.property(\"expense\"));",
+                  "  if (data.transaction && data.transaction.id) pm.environment.set(\"transaction_id\", String(data.transaction && data.transaction.id));",
+                  "  pm.test('Reversal ledger entry returned', () => pm.expect(data).to.have.property('transaction'));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "06 Ledger",
+      "item": [
+        {
+          "name": "01 List transactions",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/transactions/?limit={{page_limit}}&offset={{page_offset}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "transactions",
+                ""
+              ],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "{{page_limit}}"
+                },
+                {
+                  "key": "offset",
+                  "value": "{{page_offset}}"
+                },
+                {
+                  "key": "account_id",
+                  "value": "{{account_id}}",
+                  "disabled": true
+                },
+                {
+                  "key": "transaction_type",
+                  "value": "income",
+                  "disabled": true
+                },
+                {
+                  "key": "date_from",
+                  "value": "{{date_from}}",
+                  "disabled": true
+                },
+                {
+                  "key": "date_to",
+                  "value": "{{date_to}}",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Read-only ledger; enable optional filters as needed. Manually copy any returned transaction UUID to transaction_id."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains transactions', () => pm.expect(data).to.have.property(\"transactions\"));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "02 Transaction detail",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/transactions/{{transaction_id}}/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "transactions",
+                "{{transaction_id}}",
+                ""
+              ]
+            },
+            "description": "Read-only transaction detail."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const requiredIds = [\"transaction_id\"];",
+                  "if (requiredIds.some(k => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(pm.variables.get(k) || '')))) {",
+                  "  console.warn('Set required UUIDs: ' + requiredIds.join(', '));",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains transaction', () => pm.expect(data).to.have.property(\"transaction\"));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "07 Account balances",
+      "item": [
+        {
+          "name": "01 List account balances",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/accounts/balances/?limit={{page_limit}}&offset={{page_offset}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "accounts",
+                "balances",
+                ""
+              ],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "{{page_limit}}"
+                },
+                {
+                  "key": "offset",
+                  "value": "{{page_offset}}"
+                }
+              ]
+            },
+            "description": "Paginated server-calculated balances."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains accounts', () => pm.expect(data).to.have.property(\"accounts\"));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "02 Account balance detail",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/accounts/{{account_id}}/balance/",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "accounts",
+                "{{account_id}}",
+                "balance",
+                ""
+              ]
+            },
+            "description": "Opening balance plus signed ledger movement."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const requiredIds = [\"account_id\"];",
+                  "if (requiredIds.some(k => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(pm.variables.get(k) || '')))) {",
+                  "  console.warn('Set required UUIDs: ' + requiredIds.join(', '));",
+                  "  pm.execution.skipRequest();",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains account', () => pm.expect(data).to.have.property(\"account\"));",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "08 Financial reports",
+      "item": [
+        {
+          "name": "01 Financial summary",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/reports/financial-summary/?date_from={{date_from}}&date_to={{date_to}}&group_by={{report_group_by}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "reports",
+                "financial-summary",
+                ""
+              ],
+              "query": [
+                {
+                  "key": "date_from",
+                  "value": "{{date_from}}"
+                },
+                {
+                  "key": "date_to",
+                  "value": "{{date_to}}"
+                },
+                {
+                  "key": "group_by",
+                  "value": "{{report_group_by}}"
+                },
+                {
+                  "key": "account_id",
+                  "value": "{{account_id}}",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Dates required, maximum inclusive 366 days; group_by summary, date or category; optional account_id."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains summary', () => pm.expect(data).to.have.property(\"summary\"));",
+                  "  pm.expect(data.breakdown).to.be.an('array');",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "09 Dashboard",
+      "item": [
+        {
+          "name": "01 Accounting dashboard",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/accounting/dashboard/?date_from={{date_from}}&date_to={{date_to}}",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "accounting",
+                "dashboard",
+                ""
+              ],
+              "query": [
+                {
+                  "key": "date_from",
+                  "value": "{{date_from}}"
+                },
+                {
+                  "key": "date_to",
+                  "value": "{{date_to}}"
+                }
+              ]
+            },
+            "description": "Date range required. Account, invoice and expense summaries are current hospital-wide state; financial summary uses selected date range."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const expected = [200];",
+                  "pm.test('Expected HTTP status', () => pm.expect(expected).to.include(pm.response.code));",
+                  "pm.test('JSON response', () => pm.expect(pm.response.headers.get('Content-Type') || '').to.include('application/json'));",
+                  "if (expected.includes(pm.response.code)) {",
+                  "  const data = pm.response.json();",
+                  "  pm.test('Hospital context present', () => pm.expect(data.hospital_id).to.be.a('string').and.not.empty);",
+                  "  const hospital = pm.environment.get('hospital_id');",
+                  "  if (hospital) pm.test('Expected hospital', () => pm.expect(data.hospital_id).to.eql(hospital));",
+                  "  pm.test('Response contains financial_summary', () => pm.expect(data).to.have.property(\"financial_summary\"));",
+                  "  for (const key of ['account_summary','invoice_summary','expense_summary','period']) pm.expect(data).to.have.property(key);",
+                  "}"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
