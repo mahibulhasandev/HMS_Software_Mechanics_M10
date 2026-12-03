@@ -143,6 +143,119 @@ class AccountingHTTPTests(TestCase):
         )
 
 
+    def test_jwt_accounting_access(self):
+        from rest_framework_simplejwt.tokens import AccessToken
+
+        response = self.client.get(
+            self.URL, HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(self.user_a)}"
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["hospital_id"], str(self.hospital_a.pk))
+
+    def test_jwt_hospital_isolation(self):
+        from rest_framework_simplejwt.tokens import AccessToken
+
+        response = self.client.get(
+            self.URL,
+            {"hospital_id": str(self.hospital_b.pk)},
+            HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(self.user_a)}",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_b.pk),
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["hospital_id"], str(self.hospital_a.pk))
+        self.assertEqual([x["name"] for x in response.json()["accounts"]], ["HTTP_ACCOUNT_A"])
+
+    def test_jwt_hospital_b_isolation(self):
+        from rest_framework_simplejwt.tokens import AccessToken
+
+        response = self.client.get(
+            self.URL, HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(self.user_b)}"
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual([x["name"] for x in response.json()["accounts"]], ["HTTP_ACCOUNT_B"])
+
+    def test_jwt_without_membership_denied(self):
+        from rest_framework_simplejwt.tokens import AccessToken
+
+        response = self.client.get(
+            self.URL, HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(self.no_membership)}"
+        )
+        self.assertEqual(response.status_code, 403, response.content)
+
+    def test_invalid_jwt_denied(self):
+        response = self.client.get(self.URL, HTTP_AUTHORIZATION="Bearer invalid-token")
+        self.assertEqual(response.status_code, 401, response.content)
+
+    def test_expired_jwt_denied(self):
+        from datetime import timedelta
+        from rest_framework_simplejwt.tokens import AccessToken
+
+        token = AccessToken.for_user(self.user_a)
+        token.set_exp(lifetime=timedelta(days=-1))
+        response = self.client.get(self.URL, HTTP_AUTHORIZATION=f"Bearer {token}")
+        self.assertEqual(response.status_code, 401, response.content)
+
+    def test_inactive_jwt_user_denied(self):
+        from rest_framework_simplejwt.tokens import AccessToken
+
+        token = AccessToken.for_user(self.user_a)
+        self.user_a.is_active = False
+        self.user_a.save(update_fields=["is_active"])
+        response = self.client.get(self.URL, HTTP_AUTHORIZATION=f"Bearer {token}")
+        self.assertEqual(response.status_code, 401, response.content)
+
+    def test_jwt_accountant_can_create_account_without_session_csrf(self):
+        from django.test import Client
+        from rest_framework_simplejwt.tokens import AccessToken
+
+        client = Client(enforce_csrf_checks=True)
+        response = client.post(
+            self.URL, self.account_payload("JWT-A-001"),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(self.user_a)}",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_b.pk),
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(Account.objects.get(account_number="JWT-A-001").hospital_id, self.hospital_a.pk)
+
+    def test_jwt_staff_cannot_create_account(self):
+        from rest_framework_simplejwt.tokens import AccessToken
+
+        response = self.client.post(
+            self.URL, self.account_payload("JWT-STAFF-BLOCKED"),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(self.staff)}",
+        )
+        self.assertEqual(response.status_code, 403, response.content)
+        self.assertFalse(Account.objects.filter(account_number="JWT-STAFF-BLOCKED").exists())
+
+    def test_conflicting_session_and_jwt_denied(self):
+        from rest_framework_simplejwt.tokens import AccessToken
+
+        self.client.force_login(self.user_a)
+        response = self.client.get(
+            self.URL, HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(self.user_b)}"
+        )
+        self.assertEqual(response.status_code, 401, response.content)
+
+    def test_same_user_session_and_jwt_still_requires_csrf(self):
+        from django.test import Client
+        from rest_framework_simplejwt.tokens import AccessToken
+
+        client = Client(enforce_csrf_checks=True)
+        client.force_login(self.user_a)
+        response = client.post(
+            self.URL, self.account_payload("JWT-SESSION-NO-CSRF"),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {AccessToken.for_user(self.user_a)}",
+        )
+        self.assertEqual(response.status_code, 403, response.content)
+
+    def test_invalid_jwt_with_session_denied(self):
+        self.client.force_login(self.user_a)
+        response = self.client.get(self.URL, HTTP_AUTHORIZATION="Bearer invalid-token")
+        self.assertEqual(response.status_code, 401, response.content)
+
     def account_payload(self, number):
         return {
             "name": f"New Account {number}",

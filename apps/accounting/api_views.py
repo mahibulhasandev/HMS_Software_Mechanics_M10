@@ -1,5 +1,5 @@
 from rest_framework import status
-from rest_framework.authentication import SessionAuthentication
+from .authentication import AccountingAuthentication
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -10,7 +10,7 @@ from .serializers import AccountCreateSerializer
 
 
 class AccountListAPIView(APIView):
-    authentication_classes = [SessionAuthentication]
+    authentication_classes = [AccountingAuthentication]
     permission_classes = [IsAuthenticated, AccountingRolePermission]
 
     def get(self, request):

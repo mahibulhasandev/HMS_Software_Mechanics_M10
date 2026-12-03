@@ -1,5 +1,7 @@
 from django.db import connection, transaction
 from django.http import JsonResponse
+from rest_framework.exceptions import AuthenticationFailed
+from rest_framework_simplejwt.authentication import JWTAuthentication
 
 from .access_policy import membership_is_authorized
 from .models import AccountingMembership
@@ -19,6 +21,33 @@ class AccountingHospitalContextMiddleware:
             return self.get_response(request)
 
         user = getattr(request, "user", None)
+        verified_bearer = None
+        jwt_auth = JWTAuthentication()
+        try:
+            # Validate token and load user BEFORE switching to hms_app.
+            # Non-Bearer headers (including Basic) retain session behavior.
+            bearer = jwt_auth.authenticate(request)
+        except AuthenticationFailed:
+            return JsonResponse(
+                {"detail": "Invalid authentication credentials."},
+                status=401,
+                headers={"WWW-Authenticate": jwt_auth.authenticate_header(request)},
+            )
+
+        if bearer is not None:
+            jwt_user, _ = bearer
+            if user is not None and user.is_authenticated:
+                # Never switch the tenant identity of an existing session.
+                if user.pk != jwt_user.pk:
+                    return JsonResponse(
+                        {"detail": "Conflicting authentication identities."},
+                        status=401,
+                    )
+                # Same-user session + bearer still requires session CSRF.
+            else:
+                user = jwt_user
+                request.user = user
+                verified_bearer = bearer
 
         if user is None or not user.is_authenticated or not user.is_active:
             return JsonResponse(
@@ -74,6 +103,9 @@ class AccountingHospitalContextMiddleware:
                     request.accounting_hospital_id = membership.hospital_id
                     request.accounting_role = membership.role
                     request.accounting_actor_uuid = membership.actor_uuid
+
+                    if verified_bearer is not None:
+                        request._accounting_verified_bearer = verified_bearer
 
                     return self.get_response(request)
 

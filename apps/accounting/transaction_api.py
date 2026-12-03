@@ -1,5 +1,5 @@
 ﻿from rest_framework import serializers
-from rest_framework.authentication import SessionAuthentication
+from .authentication import AccountingAuthentication
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.exceptions import NotFound
@@ -91,7 +91,7 @@ class TransactionFilterSerializer(serializers.Serializer):
 class TransactionReadAPIView(APIView):
 
     authentication_classes = [
-        SessionAuthentication
+        AccountingAuthentication
     ]
 
     permission_classes = [

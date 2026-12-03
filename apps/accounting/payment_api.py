@@ -2,7 +2,7 @@
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers, status
-from rest_framework.authentication import SessionAuthentication
+from .authentication import AccountingAuthentication
 from rest_framework.exceptions import NotFound, PermissionDenied
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -81,7 +81,7 @@ def execute_financial_service(service, **kwargs):
 
 
 class FinancialWriteAPIView(APIView):
-    authentication_classes = [SessionAuthentication]
+    authentication_classes = [AccountingAuthentication]
     permission_classes = [
         IsAuthenticated,
         AccountingRolePermission,

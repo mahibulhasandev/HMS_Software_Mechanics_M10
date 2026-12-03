@@ -3,7 +3,7 @@ import json
 
 
 from rest_framework.pagination import LimitOffsetPagination
-from rest_framework.authentication import SessionAuthentication
+from .authentication import AccountingAuthentication
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 from .permissions import AccountingRolePermission
@@ -467,7 +467,7 @@ class ExpensePagination(LimitOffsetPagination):
 
 class ExpenseListAPIView(APIView):
 
-    authentication_classes = [SessionAuthentication]
+    authentication_classes = [AccountingAuthentication]
 
     permission_classes = [
         IsAuthenticated,
@@ -520,7 +520,7 @@ class ExpenseListAPIView(APIView):
 
 class ExpenseDetailAPIView(APIView):
 
-    authentication_classes = [SessionAuthentication]
+    authentication_classes = [AccountingAuthentication]
 
     permission_classes = [
         IsAuthenticated,
