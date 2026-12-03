@@ -7,7 +7,7 @@ from django.db.models import (
     DecimalField,
 )
 
-from rest_framework.authentication import SessionAuthentication
+from .authentication import AccountingAuthentication
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -270,7 +270,7 @@ def dashboard_financial_summary(
 class AccountingDashboardAPIView(APIView):
 
     authentication_classes = [
-        SessionAuthentication
+        AccountingAuthentication
     ]
 
     permission_classes = [

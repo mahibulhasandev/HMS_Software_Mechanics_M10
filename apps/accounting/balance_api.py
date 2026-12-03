@@ -15,7 +15,7 @@ from django.db.models import (
 
 from django.db.models.functions import Coalesce
 
-from rest_framework.authentication import SessionAuthentication
+from .authentication import AccountingAuthentication
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.pagination import LimitOffsetPagination
 from rest_framework.exceptions import NotFound, APIException
@@ -197,7 +197,7 @@ def balance_response(account):
 class BalanceReadAPIView(APIView):
 
     authentication_classes = [
-        SessionAuthentication
+        AccountingAuthentication
     ]
 
     permission_classes = [
