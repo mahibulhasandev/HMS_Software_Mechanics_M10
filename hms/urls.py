@@ -20,6 +20,13 @@ from django.urls import path, include
 urlpatterns = [
     path("api/accounting/", include("apps.accounting.urls")),
     path('admin/', admin.site.urls),
+    path("api/core/", include("apps.core.urls")),
+    path("api/", include("apps.core.urls")),
     path("api/", include("apps.patients.urls")),
+    path("api/", include("apps.clinic.urls")),
+    path("api/pharmacy/", include("apps.pharmacy.urls")),
     path("api/diagnostic/", include("apps.diagnostic.urls")),
+    path("api/", include("apps.hospitals.urls")),
+    path("api/", include("apps.doctors.urls")),
+    path("api/bloodbank/", include("apps.bloodbank.urls")),
 ]
