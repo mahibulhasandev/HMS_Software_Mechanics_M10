@@ -1,4 +1,3 @@
-
 import uuid
 
 from django.db import models
@@ -213,6 +212,22 @@ class PatientVisit(models.Model):
 
     notes = models.TextField(
         blank=True,
+    )
+
+    prescription_notes = models.TextField(
+        blank=True,
+        default="",
+    )
+
+    follow_up_date = models.DateField(
+        null=True,
+        blank=True,
+    )
+
+    follow_up_notes = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
     )
 
     status = models.CharField(
