@@ -50,7 +50,6 @@ class LoginView(APIView):
     and establishes a secure session / returns user profile.
     """
     permission_classes = [AllowAny]
-    authentication_classes = [SessionAuthentication]
 
     def post(self, request):
         # Trigger authentication to enforce CSRF on unsafe methods

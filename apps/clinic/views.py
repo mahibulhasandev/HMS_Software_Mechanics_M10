@@ -47,7 +47,6 @@ class DoctorScheduleViewSet(viewsets.ModelViewSet):
     - Prevents unauthorized cross-hospital and cross-doctor tampering.
     """
     serializer_class = DoctorScheduleSerializer
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsClinicStaff]
 
     def get_queryset(self):
@@ -154,7 +153,6 @@ class AppointmentViewSet(viewsets.ModelViewSet):
     - Concurrency-safe slot reservation via advisory locking and atomic verification.
     """
     serializer_class = AppointmentSerializer
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsClinicStaff]
 
     def get_queryset(self):
@@ -401,7 +399,6 @@ class DoctorAvailabilityView(viewsets.ViewSet):
     - Excludes booked/confirmed appointments.
     - Validates hospital context.
     """
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsClinicStaff]
 
     def list_slots(self, request, doctor_id=None):
@@ -504,7 +501,6 @@ class ConsultationViewSet(viewsets.ModelViewSet):
     - Supports custom action 'complete' to finalize clinical documentation.
     """
     serializer_class = ConsultationSerializer
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsClinicStaff]
 
     def get_queryset(self):
@@ -681,7 +677,6 @@ class DiagnosisViewSet(viewsets.ModelViewSet):
     - Diagnoses on completed consultations cannot be modified.
     """
     serializer_class = DiagnosisSerializer
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsClinicStaff]
 
     def get_queryset(self):
@@ -787,7 +782,6 @@ class PrescriptionViewSet(viewsets.ModelViewSet):
     - Completed consultations cannot have prescriptions added, modified, or deleted.
     """
     serializer_class = PrescriptionSerializer
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsClinicalOrPharmacyStaff]
 
     def get_queryset(self):
@@ -920,7 +914,6 @@ class PrescriptionItemViewSet(viewsets.ModelViewSet):
     - Nurses, Admins, and Pharmacists have read access.
     """
     serializer_class = PrescriptionItemSerializer
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsClinicalOrPharmacyStaff]
 
     def get_queryset(self):

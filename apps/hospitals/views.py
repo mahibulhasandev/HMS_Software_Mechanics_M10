@@ -35,7 +35,6 @@ class PlatformHospitalViewSet(viewsets.ModelViewSet):
     """
     queryset = Hospital.objects.all().order_by("name")
     serializer_class = PlatformHospitalSerializer
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsPlatformSuperAdmin]
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
     filterset_fields = ["status", "timezone"]
@@ -104,7 +103,6 @@ class HospitalProfileView(APIView):
     - PUT /: Full update of permitted fields (protected fields remain read‑only).
     Protected fields (id, registration_number, status, created_at, updated_at) cannot be changed.
     """
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsHospitalAdminUser]
 
     def _get_hospital(self, request):

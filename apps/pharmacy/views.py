@@ -48,7 +48,6 @@ class MedicineViewSet(viewsets.ModelViewSet):
     CRUD management for hospital formulary medicines.
     """
     serializer_class = MedicineSerializer
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsPharmacyStaff]
 
     def get_queryset(self):
@@ -79,7 +78,6 @@ class MedicineBatchViewSet(viewsets.ModelViewSet):
     Batch and inventory tracking for medicines.
     """
     serializer_class = MedicineBatchSerializer
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsPharmacyStaff]
 
     def get_queryset(self):
@@ -110,7 +108,6 @@ class MedicineSaleViewSet(viewsets.ReadOnlyModelViewSet):
     Read-only audit view of completed medicine dispensing sales.
     """
     serializer_class = MedicineSaleSerializer
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsPharmacyStaff]
 
     def get_queryset(self):
@@ -138,7 +135,6 @@ class StockTransactionViewSet(viewsets.ReadOnlyModelViewSet):
     Stock ledger audit trail.
     """
     serializer_class = StockTransactionSerializer
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsPharmacyStaff]
 
     def get_queryset(self):
@@ -166,7 +162,6 @@ class PharmacyPrescriptionViewSet(viewsets.ReadOnlyModelViewSet):
     - Endpoint /dispense/ to dispense prescribed medications, deduct inventory, and record sales.
     """
     serializer_class = PharmacyPrescriptionSerializer
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsPharmacistOrAdmin]
 
     def get_queryset(self):

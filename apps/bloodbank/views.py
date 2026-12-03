@@ -57,7 +57,6 @@ from .services import (
 class BaseBloodBankViewSet(viewsets.ModelViewSet):
     """Base ViewSet enforcing SessionAuth, RBAC, and hospital-scoped querysets."""
 
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsHospitalStaffForBloodBank]
 
     def _requested_hospital(self):
@@ -105,7 +104,6 @@ class BloodGroupViewSet(viewsets.ModelViewSet):
 
     queryset = BloodGroup.objects.all()
     serializer_class = BloodGroupSerializer
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsHospitalStaffForBloodBank]
     filterset_fields = ["abo", "rh_factor"]
     search_fields = ["code"]
@@ -224,7 +222,6 @@ class BloodIssueViewSet(BaseBloodBankViewSet):
 class BaseNetworkViewSet(viewsets.ModelViewSet):
     """Base ViewSet for inter-hospital network models shared between two hospitals."""
 
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsHospitalStaffForBloodBank]
     hospital_pair_fields = ()
 

@@ -45,7 +45,6 @@ from .services import (
 
 
 class BaseDiagnosticViewSet(viewsets.ModelViewSet):
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsHospitalStaffForDiagnostic]
 
     def _requested_hospital(self):
