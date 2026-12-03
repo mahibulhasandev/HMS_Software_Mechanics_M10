@@ -48,7 +48,6 @@ class DoctorViewSet(viewsets.ModelViewSet):
     """
 
     serializer_class = DoctorSerializer
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsDoctorTenantPermission]
 
     # ------------------------------------------------------------------ #

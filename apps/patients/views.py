@@ -18,7 +18,6 @@ class PatientViewSet(viewsets.ModelViewSet):
     - Delete: Strictly Hospital Admin.
     """
     serializer_class = PatientSerializer
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsHospitalStaffForPatient]
 
     filterset_fields = [
@@ -136,7 +135,6 @@ class PatientVisitViewSet(viewsets.ModelViewSet):
     - Delete: Strictly Hospital Admin.
     """
     serializer_class = PatientVisitSerializer
-    authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsHospitalStaffForPatient]
 
     filterset_fields = [

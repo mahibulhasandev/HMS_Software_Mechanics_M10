@@ -1,0 +1,514 @@
+{
+  "info": {
+    "name": "HMS - Blood Bank",
+    "description": "End-to-end Postman collection for testing HMS Blood Bank API (Private Hospital Workflow + Inter-Hospital Blood Network).",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "base_url", "value": "http://127.0.0.1:8000" },
+    { "key": "csrf_token", "value": "" },
+    { "key": "hospital_id", "value": "dc06d76d-dd79-4adb-8225-f6899baeb941" },
+    { "key": "receiver_hospital_id", "value": "92167123-3ed5-4980-b2ef-f0b1b5315f1c" },
+    { "key": "patient_id", "value": "eef4043e-27ac-4ae3-a90f-fbec6d0ca01a" },
+    { "key": "blood_group_id", "value": "" },
+    { "key": "donor_id", "value": "" },
+    { "key": "donation_id", "value": "" },
+    { "key": "unit_id", "value": "" },
+    { "key": "request_id", "value": "" },
+    { "key": "request_item_id", "value": "" },
+    { "key": "crossmatch_id", "value": "" },
+    { "key": "issue_id", "value": "" },
+    { "key": "connection_id", "value": "" },
+    { "key": "response_id", "value": "" },
+    { "key": "response_item_id", "value": "" },
+    { "key": "transfer_id", "value": "" },
+    { "key": "transfer_item_id", "value": "" }
+  ],
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "const csrfCookie = pm.cookies.get('csrftoken');",
+          "if (csrfCookie) {",
+          "    pm.collectionVariables.set('csrf_token', csrfCookie);",
+          "}"
+        ]
+      }
+    }
+  ],
+  "item": [
+    {
+      "name": "01. Auth",
+      "item": [
+        {
+          "name": "Login (Email or Phone)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const csrfCookie = pm.cookies.get('csrftoken');",
+                  "if (csrfCookie) {",
+                  "    pm.collectionVariables.set('csrf_token', csrfCookie);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"identifier\": \"bb_alpha@hms.test\",\n  \"password\": \"Password123!\"\n}"
+            },
+            "url": "{{base_url}}/api/core/auth/login/"
+          }
+        },
+        {
+          "name": "Current User Profile",
+          "request": {
+            "method": "GET",
+            "url": "{{base_url}}/api/core/auth/me/"
+          }
+        },
+        {
+          "name": "Logout",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "X-CSRFToken", "value": "{{csrf_token}}" }
+            ],
+            "url": "{{base_url}}/api/core/auth/logout/"
+          }
+        }
+      ]
+    },
+    {
+      "name": "02. Blood Groups & Donors",
+      "item": [
+        {
+          "name": "Create Blood Group",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data && data.id) { pm.collectionVariables.set('blood_group_id', data.id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-CSRFToken", "value": "{{csrf_token}}" },
+              { "key": "X-Hospital-ID", "value": "{{hospital_id}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"code\": \"O+\",\n  \"abo\": \"O\",\n  \"rh_factor\": \"+\"\n}"
+            },
+            "url": "{{base_url}}/api/bloodbank/blood-groups/"
+          }
+        },
+        {
+          "name": "List Blood Groups",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const data = pm.response.json();",
+                  "const list = Array.isArray(data) ? data : (data.results || []);",
+                  "if (list.length > 0 && list[0].id) {",
+                  "    pm.collectionVariables.set('blood_group_id', list[0].id);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-Hospital-ID", "value": "{{hospital_id}}" }
+            ],
+            "url": "{{base_url}}/api/bloodbank/blood-groups/"
+          }
+        },
+        {
+          "name": "Create Blood Donor",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data && data.id) { pm.collectionVariables.set('donor_id', data.id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-CSRFToken", "value": "{{csrf_token}}" },
+              { "key": "X-Hospital-ID", "value": "{{hospital_id}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"hospital\": \"{{hospital_id}}\",\n  \"blood_group\": \"{{blood_group_id}}\",\n  \"donor_number\": \"DON-001\",\n  \"full_name\": \"Rafiqul Islam\",\n  \"dob\": \"1995-05-10\",\n  \"gender\": \"male\",\n  \"phone\": \"+8801711111111\"\n}"
+            },
+            "url": "{{base_url}}/api/bloodbank/donors/"
+          }
+        },
+        {
+          "name": "List Blood Donors",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-Hospital-ID", "value": "{{hospital_id}}" }
+            ],
+            "url": "{{base_url}}/api/bloodbank/donors/"
+          }
+        }
+      ]
+    },
+    {
+      "name": "03. Donations, Units & Screening",
+      "item": [
+        {
+          "name": "Record Blood Donation",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data && data.id) { pm.collectionVariables.set('donation_id', data.id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-CSRFToken", "value": "{{csrf_token}}" },
+              { "key": "X-Hospital-ID", "value": "{{hospital_id}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"hospital\": \"{{hospital_id}}\",\n  \"donor\": \"{{donor_id}}\",\n  \"volume_ml\": 450\n}"
+            },
+            "url": "{{base_url}}/api/bloodbank/donations/"
+          }
+        },
+        {
+          "name": "Create Blood Unit (Quarantine)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data && data.id) { pm.collectionVariables.set('unit_id', data.id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-CSRFToken", "value": "{{csrf_token}}" },
+              { "key": "X-Hospital-ID", "value": "{{hospital_id}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"hospital\": \"{{hospital_id}}\",\n  \"blood_group\": \"{{blood_group_id}}\",\n  \"donation\": \"{{donation_id}}\",\n  \"unit_number\": \"UNIT-001\",\n  \"component_type\": \"rbc\",\n  \"source_type\": \"in_house\",\n  \"collected_at\": \"2026-12-03T10:00:00Z\",\n  \"expiry_date\": \"2027-01-07\",\n  \"storage_location\": \"Fridge-A1\"\n}"
+            },
+            "url": "{{base_url}}/api/bloodbank/units/"
+          }
+        },
+        {
+          "name": "Record Screening Test (Negative -> Unit Available)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-CSRFToken", "value": "{{csrf_token}}" },
+              { "key": "X-Hospital-ID", "value": "{{hospital_id}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"hospital\": \"{{hospital_id}}\",\n  \"blood_unit\": \"{{unit_id}}\",\n  \"test_type\": \"hiv\",\n  \"result\": \"negative\"\n}"
+            },
+            "url": "{{base_url}}/api/bloodbank/screening-tests/"
+          }
+        },
+        {
+          "name": "Get Blood Unit Details",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-Hospital-ID", "value": "{{hospital_id}}" }
+            ],
+            "url": "{{base_url}}/api/bloodbank/units/{{unit_id}}/"
+          }
+        }
+      ]
+    },
+    {
+      "name": "04. Blood Requests, Crossmatch & Issue",
+      "item": [
+        {
+          "name": "Create Blood Request",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data && data.id) { pm.collectionVariables.set('request_id', data.id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-CSRFToken", "value": "{{csrf_token}}" },
+              { "key": "X-Hospital-ID", "value": "{{hospital_id}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"hospital\": \"{{hospital_id}}\",\n  \"patient\": \"{{patient_id}}\",\n  \"urgency\": \"urgent\",\n  \"needed_by\": \"2026-12-03T18:00:00Z\",\n  \"scope\": \"internal\",\n  \"clinical_reason\": \"Emergency Surgery\"\n}"
+            },
+            "url": "{{base_url}}/api/bloodbank/requests/"
+          }
+        },
+        {
+          "name": "Add Blood Request Item",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data && data.id) { pm.collectionVariables.set('request_item_id', data.id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-CSRFToken", "value": "{{csrf_token}}" },
+              { "key": "X-Hospital-ID", "value": "{{hospital_id}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"hospital\": \"{{hospital_id}}\",\n  \"blood_request\": \"{{request_id}}\",\n  \"blood_group\": \"{{blood_group_id}}\",\n  \"component_type\": \"rbc\",\n  \"quantity_units\": 1\n}"
+            },
+            "url": "{{base_url}}/api/bloodbank/request-items/"
+          }
+        },
+        {
+          "name": "Create Crossmatch Test (Compatible)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data && data.id) { pm.collectionVariables.set('crossmatch_id', data.id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-CSRFToken", "value": "{{csrf_token}}" },
+              { "key": "X-Hospital-ID", "value": "{{hospital_id}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"hospital\": \"{{hospital_id}}\",\n  \"blood_unit\": \"{{unit_id}}\",\n  \"patient\": \"{{patient_id}}\",\n  \"blood_request_item\": \"{{request_item_id}}\",\n  \"result\": \"compatible\",\n  \"valid_until\": \"2026-12-04T18:00:00Z\"\n}"
+            },
+            "url": "{{base_url}}/api/bloodbank/crossmatches/"
+          }
+        },
+        {
+          "name": "Issue Blood Unit",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data && data.id) { pm.collectionVariables.set('issue_id', data.id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-CSRFToken", "value": "{{csrf_token}}" },
+              { "key": "X-Hospital-ID", "value": "{{hospital_id}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"hospital\": \"{{hospital_id}}\",\n  \"blood_unit\": \"{{unit_id}}\",\n  \"patient\": \"{{patient_id}}\",\n  \"crossmatch_test\": \"{{crossmatch_id}}\"\n}"
+            },
+            "url": "{{base_url}}/api/bloodbank/issues/"
+          }
+        }
+      ]
+    },
+    {
+      "name": "05. Inter-Hospital Blood Network",
+      "item": [
+        {
+          "name": "Request Hospital Connection",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data && data.id) { pm.collectionVariables.set('connection_id', data.id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-CSRFToken", "value": "{{csrf_token}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"requester_hospital\": \"{{hospital_id}}\",\n  \"receiver_hospital\": \"{{receiver_hospital_id}}\"\n}"
+            },
+            "url": "{{base_url}}/api/bloodbank/connections/"
+          }
+        },
+        {
+          "name": "Respond to Hospital Connection (Accept)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-CSRFToken", "value": "{{csrf_token}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"status\": \"accepted\"\n}"
+            },
+            "url": "{{base_url}}/api/bloodbank/connections/{{connection_id}}/respond/"
+          }
+        },
+        {
+          "name": "Create Blood Request Response",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data && data.id) { pm.collectionVariables.set('response_id', data.id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-CSRFToken", "value": "{{csrf_token}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"requesting_hospital\": \"{{hospital_id}}\",\n  \"blood_request\": \"{{request_id}}\",\n  \"responding_hospital\": \"{{receiver_hospital_id}}\",\n  \"connection\": \"{{connection_id}}\",\n  \"status\": \"accepted\",\n  \"note\": \"Ready to supply\"\n}"
+            },
+            "url": "{{base_url}}/api/bloodbank/request-responses/"
+          }
+        },
+        {
+          "name": "Create Blood Transfer",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data && data.id) { pm.collectionVariables.set('transfer_id', data.id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "X-CSRFToken", "value": "{{csrf_token}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"request_response\": \"{{response_id}}\",\n  \"sending_hospital\": \"{{receiver_hospital_id}}\",\n  \"receiving_hospital\": \"{{hospital_id}}\"\n}"
+            },
+            "url": "{{base_url}}/api/bloodbank/transfers/"
+          }
+        },
+        {
+          "name": "Dispatch Blood Transfer",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "X-CSRFToken", "value": "{{csrf_token}}" }
+            ],
+            "url": "{{base_url}}/api/bloodbank/transfers/{{transfer_id}}/dispatch/"
+          }
+        },
+        {
+          "name": "Receive Blood Transfer",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "X-CSRFToken", "value": "{{csrf_token}}" }
+            ],
+            "url": "{{base_url}}/api/bloodbank/transfers/{{transfer_id}}/receive/"
+          }
+        }
+      ]
+    }
+  ]
+}
