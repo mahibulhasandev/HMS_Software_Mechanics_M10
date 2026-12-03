@@ -3,7 +3,7 @@ import uuid
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Sum
+from django.db.models import Q, Sum
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
@@ -79,19 +79,23 @@ def recalculate_invoice_totals(invoice: Invoice) -> Invoice:
 @transaction.atomic
 def recalculate_invoice_settlement(invoice: Invoice) -> Invoice:
     """
-    Recalculates Invoice.amount_paid and Invoice.status from confirmed COMPLETED
-    PAYMENT records only. Expects `invoice` to be locked via select_for_update().
+    Recalculates Invoice.amount_paid and Invoice.status from completed payments less completed refunds.
+    Expects `invoice` to be locked via select_for_update().
     Does not mutate InvoiceItems or recalculate subtotal/total.
     """
     with accounting_rls_context(invoice.hospital_id):
         agg = Payment.objects.filter(
             hospital_id=invoice.hospital_id,
             invoice=invoice,
-            kind=PaymentKind.PAYMENT,
             status=PaymentStatus.COMPLETED,
-        ).aggregate(paid_sum=Coalesce(Sum("amount"), Decimal("0.00")))
+        ).aggregate(
+            received=Sum("amount", filter=Q(kind=PaymentKind.PAYMENT), default=Decimal("0.00")),
+            refunded=Sum("amount", filter=Q(kind=PaymentKind.REFUND), default=Decimal("0.00")),
+        )
 
-        amount_paid = agg["paid_sum"]
+        amount_paid = agg["received"] - agg["refunded"]
+        if amount_paid < Decimal("0.00"):
+            raise ValidationError({"amount": "Completed refunds exceed confirmed payments."})
         if amount_paid > invoice.total:
             raise ValidationError({"amount": "Confirmed payments cannot exceed invoice total."})
 
@@ -285,7 +289,12 @@ def record_invoice_payment(
                     idempotency_key=clean_key,
                     paid_at=effective_paid_at,
                 )
-        except IntegrityError:
+        except IntegrityError as exc:
+            constraint = getattr(getattr(exc.__cause__, "diag", None), "constraint_name", None)
+            if constraint == "uq_payment_completed_external_ref":
+                raise ValidationError({"reference_no": "This payment reference is already recorded."}) from exc
+            if constraint != "uq_payment_hospital_idempotency":
+                raise
             existing = Payment.objects.select_for_update().get(
                 hospital_id=hospital_id,
                 idempotency_key=clean_key,

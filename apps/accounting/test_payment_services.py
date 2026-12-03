@@ -1,3 +1,4 @@
+from ._test_ledger_cleanup import LedgerSafeCleanupMixin
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -13,6 +14,7 @@ from rest_framework.exceptions import ValidationError
 from apps.accounting.models import (
     Account,
     AccountType,
+    AccountingMembership,
     IncomeCategory,
     Invoice,
     InvoiceItem,
@@ -346,6 +348,49 @@ class Phase2D42PaymentServiceTests(TestCase):
                 idempotency_key="extra-after-paid",
             )
 
+    def test_partial_refund_leaves_balance_for_repayment(self):
+        _, _, invoice = self._create_completed_consultation_and_issued_invoice("refund")
+        params = dict(
+            hospital_id=self.hospital_a.id,
+            invoice_id=invoice.id,
+            account_id=self.cash_account_a.id,
+            method=PaymentMethod.CASH,
+            received_by_hospital_user_id=self.cashier_emp.id,
+        )
+        original, _ = record_invoice_payment(
+            **params, amount=Decimal("300.00"), idempotency_key="original", reference_no="ORIG"
+        )
+        AccountingMembership.objects.create(
+            user=self.cashier_user, hospital=self.hospital_a,
+            role=AccountingMembership.Role.ACCOUNTANT,
+        )
+        self.client.force_login(self.cashier_user)
+        refund_request = {
+            "refund_id": str(uuid.uuid4()), "original_payment_id": str(original.pk),
+            "amount": "100.00", "method": PaymentMethod.CASH, "reference_no": "REF-1",
+        }
+        for _ in range(2):
+            response = self.client.post(
+                "/api/accounting/ledger/refunds/", refund_request, content_type="application/json"
+            )
+            self.assertEqual(response.status_code, 200, response.content)
+        with accounting_rls_context(self.hospital_a.id):
+            self.assertEqual(Transaction.objects.filter(
+                payment_id=refund_request["refund_id"], transaction_type=TransactionType.REFUND
+            ).count(), 1)
+            locked = Invoice.objects.select_for_update().get(pk=invoice.pk)
+            recalculate_invoice_settlement(locked)
+            self.assertEqual(locked.amount_paid, Decimal("200.00"))
+            self.assertEqual(locked.status, InvoiceStatus.PARTIALLY_PAID)
+
+        record_invoice_payment(
+            **params, amount=Decimal("300.00"), idempotency_key="remaining", reference_no="FINAL"
+        )
+        with accounting_rls_context(self.hospital_a.id):
+            invoice.refresh_from_db()
+            self.assertEqual(invoice.amount_paid, Decimal("500.00"))
+            self.assertEqual(invoice.status, InvoiceStatus.PAID)
+
     def test_settlement_ignores_non_completed_payments(self):
         _, _, invoice = self._create_completed_consultation_and_issued_invoice("noncomp", Decimal("500.00"))
         with accounting_rls_context(self.hospital_a.id):
@@ -591,29 +636,12 @@ class Phase2D42PaymentServiceTests(TestCase):
                 self.assertNotIn('"workflow_events"', sql)
 
 
-class Phase2D42PaymentConcurrencyTests(TransactionTestCase):
+class Phase2D42PaymentConcurrencyTests(LedgerSafeCleanupMixin, TransactionTestCase):
     """
     PostgreSQL concurrency tests proving:
     1. Concurrent payments with distinct keys cannot overpay an invoice.
     2. Concurrent duplicate idempotency_key requests produce exactly one Payment/Transaction/Event.
     """
-
-    def _fixture_teardown(self):
-        # Transactions are append-only (trg_transactions_no_update_delete) and PROTECT Payment/Account.
-        # Clean up non-protected workflow/clinical rows; each test uses a unique Hospital UUID.
-        InvoiceItem.objects.filter(invoice__hospital_id=self.hospital.id).delete()
-        WorkflowTransition.objects.filter(hospital=self.hospital).delete()
-        WorkflowTask.objects.filter(hospital=self.hospital).delete()
-        WorkflowEvent.objects.filter(hospital=self.hospital).delete()
-        WorkflowInstance.objects.filter(hospital=self.hospital).delete()
-        Consultation.objects.filter(hospital=self.hospital).delete()
-        PatientVisit.objects.filter(hospital=self.hospital).delete()
-        Patient.objects.filter(hospital=self.hospital).delete()
-        Doctor.objects.filter(hospital=self.hospital).delete()
-        DoctorDepartment.objects.filter(hospital=self.hospital).delete()
-        Employee.objects.filter(hospital=self.hospital).delete()
-        User.objects.filter(id=self.doc_user.id).delete()
-        Department.objects.filter(hospital=self.hospital).delete()
 
     def setUp(self):
         tag = uuid.uuid4().hex[:8]

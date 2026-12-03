@@ -1,4 +1,4 @@
-from django.urls import path
+from django.urls import include, path
 
 from apps.accounting.views import (
     AccountListView,
@@ -14,6 +14,7 @@ from apps.accounting.views import (
 )
 
 urlpatterns = [
+    path("ledger/", include("apps.accounting.ledger_urls")),
     path("accounts/", AccountListView.as_view(), name="accounting-account-list"),
     path("invoices/", InvoiceListView.as_view(), name="accounting-invoice-list"),
     path("invoices/<uuid:invoice_id>/", InvoiceDetailView.as_view(), name="accounting-invoice-detail"),

@@ -78,12 +78,12 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_transactions_no_update_delete
+CREATE OR REPLACE TRIGGER trg_transactions_no_update_delete
     BEFORE UPDATE OR DELETE ON transactions
     FOR EACH ROW
     EXECUTE FUNCTION prevent_transactions_mutation();
 
-CREATE TRIGGER trg_transactions_no_truncate
+CREATE OR REPLACE TRIGGER trg_transactions_no_truncate
     BEFORE TRUNCATE ON transactions
     FOR EACH STATEMENT
     EXECUTE FUNCTION prevent_transactions_mutation();

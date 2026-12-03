@@ -1,3 +1,4 @@
+from ._test_ledger_cleanup import LedgerSafeCleanupMixin
 import datetime
 import threading
 import uuid
@@ -534,35 +535,12 @@ class AccountingInvoiceAndChargeServiceTests(TestCase):
             )
 
 
-class AccountingChargeConcurrencyTests(TransactionTestCase):
+class AccountingChargeConcurrencyTests(LedgerSafeCleanupMixin, TransactionTestCase):
     """
     PostgreSQL concurrency tests for duplicate charge posting and total recalculation.
     Uses custom _fixture_teardown so the unconditional `transactions` TRUNCATE trigger
     remains untouched in production and tests.
     """
-
-    def _fixture_teardown(self):
-        InvoiceItem.objects.all().delete()
-        Invoice.objects.all().delete()
-        MedicineSaleItem.objects.all().delete()
-        MedicineSale.objects.all().delete()
-        MedicineBatch.objects.all().delete()
-        Medicine.objects.all().delete()
-        Supplier.objects.all().delete()
-        Manufacturer.objects.all().delete()
-        MedicineCategory.objects.all().delete()
-        PrescriptionItem.objects.all().delete()
-        Prescription.objects.all().delete()
-        Consultation.objects.all().delete()
-        Appointment.objects.all().delete()
-        PatientVisit.objects.all().delete()
-        Patient.objects.all().delete()
-        Doctor.objects.all().delete()
-        DoctorDepartment.objects.all().delete()
-        Employee.objects.all().delete()
-        User.objects.all().delete()
-        Department.objects.all().delete()
-        Hospital.objects.all().delete()
 
     def setUp(self):
         self.hospital = Hospital.objects.create(
