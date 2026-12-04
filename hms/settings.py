@@ -31,25 +31,32 @@ ALLOWED_HOSTS = []
 # Application definition
 
 INSTALLED_APPS = [
-    'django.contrib.admin',
-    'django.contrib.auth',
-    'django.contrib.contenttypes',
-    'django.contrib.sessions',
-    'django.contrib.messages',
-    'django.contrib.staticfiles',
+    "apps.core.apps.CoreConfig",
 
-    'apps.hospitals.apps.HospitalsConfig',
-    'apps.accounting.apps.AccountingConfig',
-    'apps.clinic.apps.ClinicConfig',
-    'apps.patients.apps.PatientsConfig',
-    'apps.doctors',
-    'apps.pharmacy',
-    'apps.diagnostic.apps.DiagnosticConfig',
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "django.contrib.sessions",
+    "django.contrib.messages",
+    "django.contrib.staticfiles",
 
-    'rest_framework',
-    'django_filters',
+    "apps.hospitals.apps.HospitalsConfig",
+    "apps.accounting.apps.AccountingConfig",
+    "apps.clinic.apps.ClinicConfig",
+    "apps.patients.apps.PatientsConfig",
+    "apps.doctors",
+    "apps.pharmacy",
+    "apps.diagnostic.apps.DiagnosticConfig",
+
+    "rest_framework",
+    "django_filters",
 ]
+AUTH_USER_MODEL = "core.User"
 
+AUTHENTICATION_BACKENDS = [
+    "apps.core.backends.EmailOrPhoneBackend",
+    "django.contrib.auth.backends.ModelBackend",
+]
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',

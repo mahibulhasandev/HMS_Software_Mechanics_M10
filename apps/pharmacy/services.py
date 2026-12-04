@@ -16,6 +16,8 @@ from .models import (
     MedicineSale,
     MedicineSaleItem,
     StockTransaction,
+    MedicineSaleReturn,
+MedicineSaleReturnItem,
 )
 
 
@@ -490,3 +492,183 @@ def create_sale(
     ])
 
     return sale
+
+@transaction.atomic
+def return_medicine_sale(
+    sale_id,
+    hospital,
+    items,
+    reason="",
+):
+    if not items:
+        raise ValidationError({
+            "items": "At least one return item is required."
+        })
+
+    sale = (
+        MedicineSale.objects
+        .select_for_update()
+        .filter(
+            pk=sale_id,
+            hospital=hospital,
+        )
+        .first()
+    )
+
+    if not sale:
+        raise ValidationError({
+            "sale": "Sale not found for this hospital."
+        })
+
+    if sale.status != MedicineSale.Status.COMPLETED:
+        raise ValidationError({
+            "sale": "Only completed sales can be returned."
+        })
+
+    return_number = f"RET-{uuid4().hex[:12].upper()}"
+
+    sale_return = MedicineSaleReturn.objects.create(
+        hospital=hospital,
+        sale=sale,
+        return_number=return_number,
+        reason=reason,
+        total_amount=Decimal("0.00"),
+    )
+
+    return_total = Decimal("0.00")
+    processed_items = set()
+
+    for item in items:
+        sale_item_id = item.get("sale_item")
+        quantity = validate_positive_integer(
+            item.get("quantity"),
+            "quantity",
+        )
+
+        if not sale_item_id:
+            raise ValidationError({
+                "sale_item": "Sale item ID is required."
+            })
+
+        if str(sale_item_id) in processed_items:
+            raise ValidationError({
+                "items": "Duplicate sale items are not allowed."
+            })
+
+        processed_items.add(str(sale_item_id))
+
+        sale_item = (
+            MedicineSaleItem.objects
+            .select_for_update()
+            .select_related("batch")
+            .filter(
+                pk=sale_item_id,
+                sale=sale,
+                hospital=hospital,
+            )
+            .first()
+        )
+
+        if not sale_item:
+            raise ValidationError({
+                "sale_item": "Invalid sale item."
+            })
+
+        previous_returns = list(
+            MedicineSaleReturnItem.objects
+            .filter(sale_item=sale_item)
+            .select_for_update()
+        )
+
+        previously_returned = sum(
+            obj.quantity for obj in previous_returns
+        )
+
+        previously_refunded = sum(
+            (obj.total_price for obj in previous_returns),
+            Decimal("0.00"),
+        )
+
+        remaining_quantity = (
+            sale_item.quantity - previously_returned
+        )
+
+        if quantity > remaining_quantity:
+            raise ValidationError({
+                "quantity": (
+                    f"Only {remaining_quantity} units "
+                    "are available for return."
+                )
+            })
+
+        remaining_amount = (
+            sale_item.total_price - previously_refunded
+        )
+
+        if quantity == remaining_quantity:
+            item_total = remaining_amount
+        else:
+            item_total = money(
+                sale_item.total_price
+                * quantity
+                / sale_item.quantity
+            )
+
+        if item_total < 0 or item_total > remaining_amount:
+            raise ValidationError({
+                "amount": "Invalid return amount."
+            })
+
+        refund_unit_price = money(
+            item_total / quantity
+        )
+
+        batch = (
+            MedicineBatch.objects
+            .select_for_update()
+            .get(pk=sale_item.batch_id)
+        )
+
+        if batch.hospital_id != hospital.id:
+            raise ValidationError({
+                "batch": "Batch belongs to another hospital."
+            })
+
+        if batch.expiry_date < timezone.localdate():
+            raise ValidationError({
+                "batch": (
+                    "Expired medicine cannot be added "
+                    "back to available stock."
+                )
+            })
+
+        MedicineSaleReturnItem.objects.create(
+            hospital=hospital,
+            sale_return=sale_return,
+            sale_item=sale_item,
+            quantity=quantity,
+            unit_price=refund_unit_price,
+            total_price=item_total,
+        )
+
+        # Restore available stock only.
+        batch.quantity_available = (
+            F("quantity_available") + quantity
+        )
+        batch.save(update_fields=["quantity_available"])
+
+        StockTransaction.objects.create(
+            hospital=hospital,
+            batch=batch,
+            transaction_type=StockTransaction.TransactionType.RETURN,
+            quantity_change=quantity,
+            reference_number=return_number,
+            notes="Stock restored from medicine sale return.",
+        )
+
+        return_total += item_total
+
+    sale_return.total_amount = money(return_total)
+    sale_return.save(update_fields=["total_amount"])
+
+    return sale_return

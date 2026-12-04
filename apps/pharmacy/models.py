@@ -623,6 +623,87 @@ class MedicineSaleItem(models.Model):
 
     def __str__(self):
         return f"{self.batch.medicine.name} x {self.quantity}"
+class MedicineSaleReturn(models.Model):
+    id = models.UUIDField(
+        primary_key=True, default=uuid.uuid4, editable=False
+    )
+
+    hospital = models.ForeignKey(
+        "hospitals.Hospital",
+        on_delete=models.PROTECT,
+        related_name="pharmacy_sales_returns",
+    )
+
+    sale = models.ForeignKey(
+        MedicineSale,
+        on_delete=models.PROTECT,
+        related_name="returns",
+    )
+
+    return_number = models.CharField(max_length=50)
+    reason = models.TextField(blank=True)
+    total_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, default=0
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "pharmacy_medicine_sale_returns"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["hospital", "return_number"],
+                name="pharmacy_unique_sale_return_number",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(total_amount__gte=0),
+                name="pharmacy_return_total_nonnegative",
+            ),
+        ]
+
+
+class MedicineSaleReturnItem(models.Model):
+    id = models.UUIDField(
+        primary_key=True, default=uuid.uuid4, editable=False
+    )
+
+    hospital = models.ForeignKey(
+        "hospitals.Hospital",
+        on_delete=models.PROTECT,
+        related_name="pharmacy_sale_return_items",
+    )
+
+    sale_return = models.ForeignKey(
+        MedicineSaleReturn,
+        on_delete=models.CASCADE,
+        related_name="items",
+    )
+
+    sale_item = models.ForeignKey(
+        MedicineSaleItem,
+        on_delete=models.PROTECT,
+        related_name="return_items",
+    )
+
+    quantity = models.PositiveIntegerField()
+    unit_price = models.DecimalField(
+        max_digits=12, decimal_places=2
+    )
+    total_price = models.DecimalField(
+        max_digits=12, decimal_places=2
+    )
+
+    class Meta:
+        db_table = "pharmacy_medicine_sale_return_items"
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(quantity__gte=1),
+                name="pharmacy_return_item_qty",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(total_price__gte=0),
+                name="pharmacy_return_item_total",
+            ),
+        ]
 
 
 class StockTransaction(models.Model):
