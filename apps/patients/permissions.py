@@ -1,3 +1,4 @@
+import uuid
 from rest_framework import permissions
 from django.apps import apps
 
@@ -183,3 +184,78 @@ class IsHospitalStaffForPatient(permissions.BasePermission):
             return employee.role in patient_delete_roles
 
         return False
+
+
+class CanCheckoutPatientVisit(permissions.BasePermission):
+    """
+    Strictly restricts PatientVisit clinic checkout to active, approved
+    Receptionist or Hospital Admin employees of the visit's hospital (or superusers
+    with matching X-Hospital-ID context). Fails closed if Employee RBAC is unavailable.
+    """
+
+    message = "Only an authorized Receptionist or Hospital Admin of this hospital can perform checkout."
+
+    @staticmethod
+    def _extract_hospital_uuid(request):
+        raw = (
+            request.headers.get("X-Hospital-ID")
+            or request.query_params.get("hospital")
+        )
+        if not raw:
+            return None
+        try:
+            return str(uuid.UUID(str(raw)))
+        except (ValueError, TypeError, AttributeError):
+            return None
+
+    def has_permission(self, request, view):
+        if not request.user or not request.user.is_authenticated:
+            return False
+
+        hospital_id = self._extract_hospital_uuid(request)
+        if not hospital_id:
+            self.message = "Valid hospital context (X-Hospital-ID) is required for checkout."
+            return False
+
+        if request.user.is_superuser:
+            return True
+
+        Employee, EmployeeRole, _, _ = get_employee_model_and_enums()
+        if not Employee:
+            return False
+
+        employee = get_active_employee_for_hospital(request.user, hospital_id)
+        if not employee or employee.role not in {
+            EmployeeRole.RECEPTIONIST,
+            EmployeeRole.HOSPITAL_ADMIN,
+        }:
+            return False
+
+        request.active_employee = employee
+        return True
+
+    def has_object_permission(self, request, view, obj):
+        if not request.user or not request.user.is_authenticated:
+            return False
+
+        hospital_id = self._extract_hospital_uuid(request)
+        if not hospital_id or hospital_id != str(obj.hospital_id):
+            self.message = "Valid matching hospital context (X-Hospital-ID) is required for checkout."
+            return False
+
+        if request.user.is_superuser:
+            return True
+
+        Employee, EmployeeRole, _, _ = get_employee_model_and_enums()
+        if not Employee:
+            return False
+
+        employee = get_active_employee_for_hospital(request.user, obj.hospital_id)
+        if not employee or employee.role not in {
+            EmployeeRole.RECEPTIONIST,
+            EmployeeRole.HOSPITAL_ADMIN,
+        }:
+            return False
+
+        request.active_employee = employee
+        return True

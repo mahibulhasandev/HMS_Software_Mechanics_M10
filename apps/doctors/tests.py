@@ -851,7 +851,7 @@ class StaffToDoctorProfileAPITests(TestCase):
     def doctor_payload(self, employee, department=None, **overrides):
         payload = {
             "employee": str(employee.id),
-            "department": str(department or self.department_a),
+            "department": str((department or self.department_a).id),
             "doctor_code": f"DOC-{uuid.uuid4().hex[:8]}",
             "first_name": employee.user.first_name or "New",
             "last_name": employee.user.last_name or "Doctor",

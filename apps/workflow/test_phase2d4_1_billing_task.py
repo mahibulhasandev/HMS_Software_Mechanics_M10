@@ -183,6 +183,12 @@ class Phase2D41BillingTaskTests(TestCase):
         self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
         WorkflowOrchestrator.complete_task(billing.id, reason="Settlement complete")
         visit.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+        checkout_task = WorkflowTask.objects.get(
+            workflow=wf, task_type=WorkflowTask.TaskType.CLINIC_CHECKOUT
+        )
+        WorkflowOrchestrator.complete_task(checkout_task.id, reason="Clinic checkout complete")
+        visit.refresh_from_db()
         self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
 
     def test_catalog_and_manual_prescriptions_create_idempotent_pharmacy_tasks(self):
@@ -302,6 +308,22 @@ class Phase2D41BillingTaskTests(TestCase):
 
         visit.refresh_from_db()
         wf = WorkflowInstance.objects.get(patient_visit=visit)
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+        self.assertEqual(wf.status, WorkflowInstance.Status.ACTIVE)
+
+        checkout_task = WorkflowTask.objects.get(
+            patient_visit=visit,
+            task_type=WorkflowTask.TaskType.CLINIC_CHECKOUT,
+        )
+        WorkflowOrchestrator.complete_task(
+            checkout_task.id,
+            actor_user=self.doc_user,
+            actor_employee=self.doc_emp,
+            reason="Clinic checkout complete",
+        )
+
+        visit.refresh_from_db()
+        wf.refresh_from_db()
         self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
         self.assertEqual(wf.status, WorkflowInstance.Status.COMPLETED)
 
@@ -374,21 +396,26 @@ class Phase2D41LockOrderConcurrencyTests(TransactionTestCase):
     """
 
     def _fixture_teardown(self):
-        InvoiceItem.objects.all().delete()
-        Invoice.objects.all().delete()
-        WorkflowTransition.objects.all().delete()
-        WorkflowTask.objects.all().delete()
-        WorkflowEvent.objects.all().delete()
-        WorkflowInstance.objects.all().delete()
-        Consultation.objects.all().delete()
-        PatientVisit.objects.all().delete()
-        Patient.objects.all().delete()
-        Doctor.objects.all().delete()
-        DoctorDepartment.objects.all().delete()
-        Employee.objects.all().delete()
-        User.objects.all().delete()
-        Department.objects.all().delete()
-        Hospital.objects.all().delete()
+        if not hasattr(self, "hospital"):
+            return
+        # Transactions are append-only and Payment uses PROTECT on Invoice/Hospital.
+        # Scope cleanup strictly to this test's own hospital so prior tests' financial
+        # records are never touched and TRUNCATE triggers are not fired.
+        InvoiceItem.objects.filter(invoice__hospital_id=self.hospital.id).delete()
+        Invoice.objects.filter(hospital_id=self.hospital.id).delete()
+        WorkflowTransition.objects.filter(hospital=self.hospital).delete()
+        WorkflowTask.objects.filter(hospital=self.hospital).delete()
+        WorkflowEvent.objects.filter(hospital=self.hospital).delete()
+        WorkflowInstance.objects.filter(hospital=self.hospital).delete()
+        Consultation.objects.filter(hospital=self.hospital).delete()
+        PatientVisit.objects.filter(hospital=self.hospital).delete()
+        Patient.objects.filter(hospital=self.hospital).delete()
+        Doctor.objects.filter(hospital=self.hospital).delete()
+        DoctorDepartment.objects.filter(hospital=self.hospital).delete()
+        Employee.objects.filter(hospital=self.hospital).delete()
+        User.objects.filter(id=self.doc_user.id).delete()
+        Department.objects.filter(hospital=self.hospital).delete()
+        Hospital.objects.filter(id=self.hospital.id).delete()
 
     def setUp(self):
         self.hospital = Hospital.objects.create(

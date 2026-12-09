@@ -230,6 +230,18 @@ def on_consultation_completed(consultation, *, actor_user=None, actor_employee=N
             initial_status=WorkflowTask.Status.READY,
         )
 
+        WorkflowOrchestrator.create_task(
+            workflow=workflow,
+            department_type=DepartmentType.CLINICAL,
+            task_type=WorkflowTask.TaskType.CLINIC_CHECKOUT,
+            idempotency_key=f"clinic_checkout:{workflow.patient_visit_id}",
+            title=f"Clinic Checkout - {workflow.patient.full_name}",
+            is_required=True,
+            reference_model="",
+            reference_id=None,
+            initial_status=WorkflowTask.Status.READY,
+        )
+
         WorkflowOrchestrator.try_complete_visit(workflow.id)
 
     return WorkflowOrchestrator.handle_event(

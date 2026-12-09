@@ -170,6 +170,22 @@ export const ClinicPortalPage: React.FC = () => {
     }
   };
 
+  const handleCheckout = async (visitId: string, visitNumber: string) => {
+    setError(null);
+    setSuccess(null);
+    try {
+      await apiFetch(
+        `/api/patient-visits/${visitId}/checkout/`,
+        { method: 'POST' },
+        { hospitalId: activeHospitalId }
+      );
+      setSuccess(`Visit ${visitNumber} checked out and completed.`);
+      await loadClinicData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to checkout visit.');
+    }
+  };
+
   return (
     <DashboardLayout
       workspaceNav={navItems.workspaceNav}
@@ -307,6 +323,7 @@ export const ClinicPortalPage: React.FC = () => {
                     <th className="py-2.5 px-4">Visit UUID</th>
                     <th className="py-2.5 px-4">Type</th>
                     <th className="py-2.5 px-4">Status</th>
+                    <th className="py-2.5 px-4 text-right">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#eae8f1]">
@@ -316,6 +333,18 @@ export const ClinicPortalPage: React.FC = () => {
                       <td className="py-2.5 px-4 font-mono text-[10px] text-[#77778b]">{v.id}</td>
                       <td className="py-2.5 px-4 uppercase text-[11px]">{v.visit_type}</td>
                       <td className="py-2.5 px-4"><Badge variant={v.status === 'completed' ? 'active' : 'inactive'}>{v.status}</Badge></td>
+                      <td className="py-2.5 px-4 text-right">
+                        {v.status !== 'completed' && v.status !== 'cancelled' && (
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            icon={<CheckCircle className="w-3 h-3" />}
+                            onClick={() => void handleCheckout(v.id, v.visit_number)}
+                          >
+                            Checkout
+                          </Button>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>

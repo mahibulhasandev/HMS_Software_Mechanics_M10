@@ -392,6 +392,20 @@ class Phase2BDepartmentIntegrationTests(TestCase):
         )
         wf.refresh_from_db()
         visit.refresh_from_db()
+        self.assertEqual(wf.status, WorkflowInstance.Status.ACTIVE)
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+
+        checkout_task = WorkflowTask.objects.get(
+            patient_visit_id=visit_id,
+            task_type=WorkflowTask.TaskType.CLINIC_CHECKOUT,
+        )
+        WorkflowOrchestrator.complete_task(
+            checkout_task.id,
+            actor_user=self.doc1_user,
+            reason="Test clinic checkout completion",
+        )
+        wf.refresh_from_db()
+        visit.refresh_from_db()
         self.assertEqual(wf.status, WorkflowInstance.Status.COMPLETED)
         self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
 
@@ -461,6 +475,17 @@ class Phase2BDepartmentIntegrationTests(TestCase):
             billing_task.id,
             actor_user=self.doc1_user,
             reason="Test billing settlement completion",
+        )
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+        checkout_task = WorkflowTask.objects.get(
+            patient_visit=visit,
+            task_type=WorkflowTask.TaskType.CLINIC_CHECKOUT,
+        )
+        WorkflowOrchestrator.complete_task(
+            checkout_task.id,
+            actor_user=self.doc1_user,
+            reason="Test clinic checkout completion",
         )
         visit.refresh_from_db()
         self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)

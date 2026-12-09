@@ -314,6 +314,11 @@ class AccountingHTTPAPITests(APITestCase):
         self.assertEqual(hist_res.status_code, status.HTTP_200_OK)
         self.assertEqual(len(hist_res.data), 2)
 
+        from apps.workflow.services import WorkflowOrchestrator
+
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+        WorkflowOrchestrator.checkout_visit(visit.id, actor_user=self.acc_user)
         visit.refresh_from_db()
         self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
         with accounting_rls_context(self.hospital_a.id):

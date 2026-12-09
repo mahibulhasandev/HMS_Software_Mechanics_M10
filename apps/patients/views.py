@@ -10,7 +10,12 @@ from django.apps import apps
 
 from .models import Patient, PatientVisit
 from .serializers import PatientSerializer, PatientVisitSerializer
-from .permissions import IsHospitalStaffForPatient, get_active_employee_for_hospital, get_employee_model_and_enums
+from .permissions import (
+    CanCheckoutPatientVisit,
+    IsHospitalStaffForPatient,
+    get_active_employee_for_hospital,
+    get_employee_model_and_enums,
+)
 
 
 class PatientViewSet(viewsets.ModelViewSet):
@@ -413,3 +418,29 @@ class PatientVisitViewSet(viewsets.ModelViewSet):
                     raise PermissionDenied("Only a Hospital Administrator can delete patient visit records.")
 
         instance.delete()
+
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="checkout",
+        permission_classes=[IsAuthenticated, CanCheckoutPatientVisit],
+    )
+    def checkout(self, request, pk=None):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from apps.workflow.services import WorkflowOrchestrator
+
+        visit = self.get_object()
+        actor_employee = getattr(request, "active_employee", None) or get_active_employee_for_hospital(
+            request.user, visit.hospital_id
+        )
+        try:
+            updated_visit = WorkflowOrchestrator.checkout_visit(
+                visit.id,
+                actor_user=request.user,
+                actor_employee=actor_employee,
+                reason=request.data.get("reason") or "Clinic checkout completed.",
+            )
+        except DjangoValidationError as exc:
+            detail = exc.message_dict if hasattr(exc, "message_dict") else {"detail": exc.messages}
+            raise ValidationError(detail)
+        return Response(self.get_serializer(updated_visit).data)
