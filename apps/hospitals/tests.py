@@ -360,3 +360,234 @@ class HospitalManagementSecurityTests(TestCase):
         self.assertEqual(self.hosp_alpha.status, Hospital.Status.ACTIVE)
         # hospital ID must stay the same
         self.assertEqual(self.hosp_alpha.id, original_id)
+
+
+class InitialHospitalAdminProvisioningTests(TestCase):
+    """Tests for Platform Super Admin initial Hospital Admin provisioning."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.super_user = User.objects.create_superuser(
+            email="super.p1@hms.local",
+            password="StrongPassword123!",
+            first_name="Super",
+            last_name="Admin",
+        )
+        self.hosp_existing = Hospital.objects.create(
+            registration_number="REG-P1-EXIST",
+            name="Existing Admin Hospital",
+            address="Dhaka",
+            phone="+8801700000101",
+            email="exist@hms.local",
+            status=Hospital.Status.ACTIVE,
+        )
+        self.existing_admin_user = User.objects.create_user(
+            email="existing.admin@hms.local",
+            phone="+8801700000102",
+            password="StrongPassword123!",
+            first_name="Exist",
+            last_name="Admin",
+        )
+        Employee.objects.create(
+            user=self.existing_admin_user,
+            hospital=self.hosp_existing,
+            employee_id="ADM-EXIST-01",
+            designation="Hospital Admin",
+            role=EmployeeRole.HOSPITAL_ADMIN,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        )
+        self.hosp_fresh = Hospital.objects.create(
+            registration_number="REG-P1-FRESH",
+            name="Fresh Hospital",
+            address="Dhaka",
+            phone="+8801700000103",
+            email="fresh@hms.local",
+            status=Hospital.Status.ACTIVE,
+        )
+        self.hosp_suspended = Hospital.objects.create(
+            registration_number="REG-P1-SUSP",
+            name="Suspended Hospital",
+            address="Dhaka",
+            phone="+8801700000104",
+            email="susp@hms.local",
+            status=Hospital.Status.SUSPENDED,
+        )
+
+    def test_authorization_requires_super_admin(self):
+        url = f"/api/platform/hospitals/{self.hosp_fresh.id}/assign-admin/"
+        payload = {
+            "first_name": "New",
+            "last_name": "Admin",
+            "email": "new.admin@fresh.org",
+            "password": "StrongPassword123!",
+            "employee_id": "ADM-001",
+        }
+        # Anonymous -> 403
+        res_anon = self.client.post(url, payload, format="json")
+        self.assertEqual(res_anon.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Existing Hospital Admin -> 403
+        self.client.force_login(self.existing_admin_user)
+        res_admin = self.client.post(url, payload, format="json")
+        self.assertEqual(res_admin.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_super_admin_provisions_initial_admin_and_can_onboard_staff(self):
+        self.client.force_login(self.super_user)
+        url = f"/api/platform/hospitals/{self.hosp_fresh.id}/assign-admin/"
+        payload = {
+            "first_name": "Farhana",
+            "last_name": "Rahman",
+            "email": "Farhana.Admin@Fresh.org",
+            "phone": "+8801700000201",
+            "password": "StrongPassword123!",
+            "employee_id": "ADM-FRESH-01",
+            "designation": "Chief Hospital Admin",
+        }
+        res = self.client.post(url, payload, format="json")
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
+        self.assertNotIn("password", str(res.data))
+        self.assertEqual(res.data["employee"]["role"], EmployeeRole.HOSPITAL_ADMIN)
+        self.assertEqual(res.data["employee"]["approval_status"], ApprovalStatus.APPROVED)
+        self.assertEqual(res.data["employee"]["employment_status"], EmploymentStatus.ACTIVE)
+
+        created_user = User.objects.get(email="farhana.admin@fresh.org")
+        self.assertFalse(created_user.is_superuser)
+        self.assertFalse(created_user.is_staff)
+        self.assertTrue(created_user.check_password("StrongPassword123!"))
+
+        # Provisioned Hospital Admin can log in and onboard normal staff
+        self.client.force_login(created_user)
+        onboard_res = self.client.post(
+            "/api/employees/onboard/",
+            {
+                "first_name": "Staff",
+                "last_name": "Member",
+                "email": "rec.fresh@fresh.org",
+                "password": "StrongPassword123!",
+                "employee_id": "REC-001",
+                "designation": "Front Desk",
+                "role": EmployeeRole.RECEPTIONIST,
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hosp_fresh.id),
+        )
+        self.assertEqual(onboard_res.status_code, status.HTTP_201_CREATED, onboard_res.data)
+
+        # Normal onboarding still blocks hospital_admin role
+        blocked_res = self.client.post(
+            "/api/employees/onboard/",
+            {
+                "first_name": "Escalated",
+                "last_name": "Admin",
+                "email": "escalated@fresh.org",
+                "password": "StrongPassword123!",
+                "employee_id": "ADM-ESC-01",
+                "designation": "Admin",
+                "role": EmployeeRole.HOSPITAL_ADMIN,
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hosp_fresh.id),
+        )
+        self.assertEqual(blocked_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_suspended_hospital_allows_initial_admin_provisioning(self):
+        self.client.force_login(self.super_user)
+        res = self.client.post(
+            f"/api/platform/hospitals/{self.hosp_suspended.id}/assign-admin/",
+            {
+                "first_name": "Susp",
+                "last_name": "Admin",
+                "phone": "+8801700000202",
+                "password": "StrongPassword123!",
+                "employee_id": "ADM-SUSP-01",
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
+
+    def test_rejects_if_any_hospital_admin_record_exists(self):
+        # Even a pending/terminated HOSPITAL_ADMIN record blocks initial provisioning
+        pending_user = User.objects.create_user(
+            email="pending.adm@hms.local",
+            password="StrongPassword123!",
+        )
+        Employee.objects.create(
+            user=pending_user,
+            hospital=self.hosp_fresh,
+            employee_id="ADM-PEND-01",
+            designation="Pending Admin",
+            role=EmployeeRole.HOSPITAL_ADMIN,
+            approval_status=ApprovalStatus.PENDING,
+            employment_status=EmploymentStatus.TERMINATED,
+        )
+        self.client.force_login(self.super_user)
+        res = self.client.post(
+            f"/api/platform/hospitals/{self.hosp_fresh.id}/assign-admin/",
+            {
+                "first_name": "Second",
+                "email": "second.admin@fresh.org",
+                "password": "StrongPassword123!",
+                "employee_id": "ADM-002",
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_rejects_duplicate_user_and_invalid_inputs(self):
+        self.client.force_login(self.super_user)
+        url = f"/api/platform/hospitals/{self.hosp_fresh.id}/assign-admin/"
+
+        # Missing email and phone
+        res_no_contact = self.client.post(
+            url,
+            {
+                "first_name": "NoContact",
+                "password": "StrongPassword123!",
+                "employee_id": "ADM-NC-01",
+            },
+            format="json",
+        )
+        self.assertEqual(res_no_contact.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Duplicate normalized email (must not auto-link existing user)
+        res_dup_email = self.client.post(
+            url,
+            {
+                "first_name": "DupEmail",
+                "email": "EXISTING.ADMIN@HMS.LOCAL",
+                "password": "StrongPassword123!",
+                "employee_id": "ADM-DE-01",
+            },
+            format="json",
+        )
+        self.assertEqual(res_dup_email.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("email", res_dup_email.data)
+
+        # Duplicate phone
+        res_dup_phone = self.client.post(
+            url,
+            {
+                "first_name": "DupPhone",
+                "phone": "+8801700000102",
+                "password": "StrongPassword123!",
+                "employee_id": "ADM-DP-01",
+            },
+            format="json",
+        )
+        self.assertEqual(res_dup_phone.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("phone", res_dup_phone.data)
+
+        # Weak password
+        res_weak_pw = self.client.post(
+            url,
+            {
+                "first_name": "Weak",
+                "email": "weak@fresh.org",
+                "password": "123",
+                "employee_id": "ADM-WP-01",
+            },
+            format="json",
+        )
+        self.assertEqual(res_weak_pw.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("password", res_weak_pw.data)

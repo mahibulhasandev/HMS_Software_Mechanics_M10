@@ -1,6 +1,7 @@
 from decimal import Decimal
 import uuid
-from django.db import transaction
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import IntegrityError, transaction
 from django.db.models import Sum
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError, PermissionDenied
@@ -76,6 +77,81 @@ def get_prescription_dispensing_summary(prescription):
         "items": list(items_summary.values()),
         "items_by_id": items_summary,
     }
+
+
+@transaction.atomic
+def receive_medicine_batch(
+    *,
+    hospital_id,
+    medicine,
+    batch_number: str,
+    expiry_date,
+    quantity_received: int,
+    purchase_price: Decimal,
+    selling_price: Decimal,
+    supplier=None,
+    manufacturing_date=None,
+    quantity_available=None,
+) -> MedicineBatch:
+    """
+    Atomically receives a new MedicineBatch and records the corresponding
+    PURCHASE StockTransaction ledger entry inside a single transaction.
+    If either write fails, both roll back.
+    """
+    if not hospital_id:
+        raise ValidationError({"hospital": "Hospital context is required."})
+    if not medicine or str(medicine.hospital_id) != str(hospital_id):
+        raise ValidationError({"medicine": "Selected medicine must belong to the active hospital."})
+    if supplier and str(supplier.hospital_id) != str(hospital_id):
+        raise ValidationError({"supplier": "Selected supplier must belong to the active hospital."})
+    if quantity_received is None or int(quantity_received) <= 0:
+        raise ValidationError({"quantity_received": "Received quantity must be greater than zero."})
+
+    qty_received = int(quantity_received)
+    qty_available = qty_received if quantity_available is None else int(quantity_available)
+    if qty_available != qty_received:
+        raise ValidationError({
+            "quantity_available": "Initial available quantity must equal received quantity."
+        })
+    if purchase_price is None or Decimal(purchase_price) < Decimal("0.00"):
+        raise ValidationError({"purchase_price": "Purchase price cannot be negative."})
+    if selling_price is None or Decimal(selling_price) < Decimal("0.00"):
+        raise ValidationError({"selling_price": "Selling price cannot be negative."})
+    if manufacturing_date and expiry_date and manufacturing_date > expiry_date:
+        raise ValidationError({"expiry_date": "Expiry date cannot be earlier than manufacturing date."})
+
+    batch = MedicineBatch(
+        hospital_id=hospital_id,
+        medicine=medicine,
+        supplier=supplier,
+        batch_number=batch_number.strip(),
+        manufacturing_date=manufacturing_date,
+        expiry_date=expiry_date,
+        quantity_received=qty_received,
+        quantity_available=qty_available,
+        purchase_price=purchase_price,
+        selling_price=selling_price,
+    )
+    try:
+        batch.full_clean()
+        batch.save()
+    except DjangoValidationError as exc:
+        detail = exc.message_dict if hasattr(exc, "message_dict") else {"detail": exc.messages}
+        raise ValidationError(detail)
+    except IntegrityError:
+        raise ValidationError({
+            "batch_number": "A batch with this batch number already exists for this medicine."
+        })
+
+    StockTransaction.objects.create(
+        hospital_id=hospital_id,
+        batch=batch,
+        transaction_type=StockTransaction.TransactionType.PURCHASE,
+        quantity_change=qty_received,
+        reference_number=f"BATCH-{batch.batch_number}",
+        notes=f"Stock received for {medicine.name} (Batch {batch.batch_number})",
+    )
+    return batch
 
 
 @transaction.atomic

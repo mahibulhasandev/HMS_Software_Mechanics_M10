@@ -1,6 +1,7 @@
 import uuid
 from decimal import Decimal
 from django.db import models
+from django.db.models import ProtectedError
 from django.utils.dateparse import parse_date
 from rest_framework import viewsets, status
 from rest_framework.authentication import SessionAuthentication
@@ -39,9 +40,59 @@ from apps.pharmacy.serializers import (
 from apps.pharmacy.services import (
     dispense_prescription,
     get_prescription_dispensing_summary,
+    receive_medicine_batch,
 )
 from apps.clinic.models import Prescription, PrescriptionItem
 from apps.patients.permissions import get_active_employee_for_hospital, get_employee_model_and_enums
+
+
+class BasePharmacyCatalogViewSet(viewsets.ModelViewSet):
+    """Shared hospital-scoped CRUD base for pharmacy catalog entities."""
+    authentication_classes = [SessionAuthentication]
+    permission_classes = [IsAuthenticated, IsPharmacyStaff]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        hospital_id = get_hospital_id_from_request(self.request, self)
+        if self.request.user.is_superuser:
+            return qs.filter(hospital_id=hospital_id) if hospital_id else qs
+        if not hospital_id:
+            return qs.none()
+        return qs.filter(hospital_id=hospital_id)
+
+    def perform_create(self, serializer):
+        hospital_id = get_hospital_id_from_request(self.request, self)
+        if not hospital_id:
+            raise ValidationError({"hospital": "Hospital context is required."})
+        target_hospital = serializer.validated_data.get("hospital")
+        if target_hospital and str(target_hospital.id) != hospital_id:
+            raise ValidationError({"hospital": "Hospital must match the active hospital context."})
+        serializer.save(hospital_id=hospital_id)
+
+    def perform_update(self, serializer):
+        instance = serializer.instance
+        target_hospital = serializer.validated_data.get("hospital")
+        if target_hospital and str(target_hospital.id) != str(instance.hospital_id):
+            raise ValidationError({"hospital": "Changing hospital ownership is not allowed."})
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        try:
+            instance.delete()
+        except ProtectedError:
+            raise ValidationError({
+                "detail": "Cannot delete this record because related pharmacy records exist."
+            })
+
+
+class MedicineCategoryViewSet(BasePharmacyCatalogViewSet):
+    queryset = MedicineCategory.objects.all()
+    serializer_class = MedicineCategorySerializer
+
+
+class SupplierViewSet(BasePharmacyCatalogViewSet):
+    queryset = Supplier.objects.all()
+    serializer_class = SupplierSerializer
 
 
 class MedicineViewSet(viewsets.ModelViewSet):
@@ -115,13 +166,36 @@ class MedicineBatchViewSet(viewsets.ModelViewSet):
         target_hospital = serializer.validated_data.get("hospital")
         if target_hospital and str(target_hospital.id) != hospital_id:
             raise ValidationError({"hospital": "Hospital must match the active hospital context."})
-        medicine = serializer.validated_data.get("medicine")
-        if medicine and str(medicine.hospital_id) != hospital_id:
-            raise ValidationError({"medicine": "Selected medicine must belong to the active hospital."})
-        supplier = serializer.validated_data.get("supplier")
-        if supplier and str(supplier.hospital_id) != hospital_id:
+        v = serializer.validated_data
+        batch = receive_medicine_batch(
+            hospital_id=hospital_id,
+            medicine=v.get("medicine"),
+            supplier=v.get("supplier"),
+            batch_number=v.get("batch_number", ""),
+            manufacturing_date=v.get("manufacturing_date"),
+            expiry_date=v.get("expiry_date"),
+            quantity_received=v.get("quantity_received"),
+            quantity_available=v.get("quantity_available"),
+            purchase_price=v.get("purchase_price"),
+            selling_price=v.get("selling_price"),
+        )
+        serializer.instance = batch
+
+    def perform_update(self, serializer):
+        instance = serializer.instance
+        v = serializer.validated_data
+        if "hospital" in v and str(v["hospital"].id) != str(instance.hospital_id):
+            raise ValidationError({"hospital": "Changing hospital ownership is not allowed."})
+        if "medicine" in v and v["medicine"].id != instance.medicine_id:
+            raise ValidationError({"medicine": "Changing batch medicine is not allowed."})
+        if "quantity_received" in v and v["quantity_received"] != instance.quantity_received:
+            raise ValidationError({"quantity_received": "Received quantity cannot be modified directly."})
+        if "quantity_available" in v and v["quantity_available"] != instance.quantity_available:
+            raise ValidationError({"quantity_available": "Available stock quantity cannot be modified directly."})
+        supplier = v.get("supplier")
+        if supplier and str(supplier.hospital_id) != str(instance.hospital_id):
             raise ValidationError({"supplier": "Selected supplier must belong to the active hospital."})
-        serializer.save(hospital_id=hospital_id)
+        serializer.save()
 
 
 class MedicineSaleViewSet(viewsets.ReadOnlyModelViewSet):

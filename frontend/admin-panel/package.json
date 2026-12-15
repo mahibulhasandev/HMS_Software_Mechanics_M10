@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "test": "node tests/doctorProfileFlow.test.mjs"
+    "test": "node --test tests/doctorProfileFlow.test.mjs tests/diagnosticFlow.test.mjs tests/accountingReportsFlow.test.mjs tests/rbacFlow.test.mjs"
   },
   "dependencies": {
     "lucide-react": "^1.16.0",

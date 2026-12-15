@@ -5,6 +5,7 @@ from .views import (
     DiagnosticReportViewSet,
     DiagnosticTestViewSet,
     PublicReportAccessView,
+    ReportDeliveryViewSet,
     TestCategoryViewSet,
     TestOrderItemViewSet,
     TestOrderViewSet,
@@ -18,6 +19,7 @@ router.register(r"test-orders", TestOrderViewSet, basename="test-order")
 router.register(r"test-order-items", TestOrderItemViewSet, basename="test-order-item")
 router.register(r"test-results", TestResultViewSet, basename="test-result")
 router.register(r"diagnostic-reports", DiagnosticReportViewSet, basename="diagnostic-report")
+router.register(r"report-deliveries", ReportDeliveryViewSet, basename="report-delivery")
 
 urlpatterns = [
     path("report-access/<str:token>/", PublicReportAccessView.as_view(), name="diagnostic-report-access"),

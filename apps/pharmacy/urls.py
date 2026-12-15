@@ -2,6 +2,8 @@ from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 
 from apps.pharmacy.views import (
+    MedicineCategoryViewSet,
+    SupplierViewSet,
     MedicineViewSet,
     MedicineBatchViewSet,
     MedicineSaleViewSet,
@@ -10,6 +12,8 @@ from apps.pharmacy.views import (
 )
 
 router = DefaultRouter()
+router.register(r"categories", MedicineCategoryViewSet, basename="pharmacy-category")
+router.register(r"suppliers", SupplierViewSet, basename="pharmacy-supplier")
 router.register(r"medicines", MedicineViewSet, basename="pharmacy-medicine")
 router.register(r"batches", MedicineBatchViewSet, basename="pharmacy-batch")
 router.register(r"sales", MedicineSaleViewSet, basename="pharmacy-sale")

@@ -2987,3 +2987,140 @@ class TestOrderVisitLifecycleSafetyTests(TestCase):
         self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
         self.assertEqual(TestOrder.objects.filter(patient_visit=active_visit).count(), 1)
 
+
+class DiagnosticFinalCompletionTests(BaseDiagnosticTestCase):
+    def test_patient_lookup_allows_lab_tech_with_minimal_fields_and_hospital_isolation(self):
+        nurse_a = self._create_employee(
+            email="nurse_diag_lookup@example.com",
+            phone="+8801733333391",
+            hospital=self.hospital_a,
+            role=EmployeeRole.NURSE,
+        )
+        # Unauthenticated rejected
+        unauth = self.client.get(
+            "/api/diagnostic/test-orders/patient-lookup/",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertIn(unauth.status_code, (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN))
+
+        # Nurse rejected
+        self.client.force_authenticate(user=nurse_a)
+        nurse_res = self.client.get(
+            "/api/diagnostic/test-orders/patient-lookup/",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(nurse_res.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Lab technician allowed for own hospital, minimal fields only, excludes hospital_b patients
+        self.client.force_authenticate(user=self.lab_tech_a)
+        res = self.client.get(
+            "/api/diagnostic/test-orders/patient-lookup/?q=Arif",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK, res.data)
+        self.assertEqual(len(res.data), 1)
+        self.assertEqual(
+            set(res.data[0].keys()),
+            {"id", "patient_number", "first_name", "last_name", "phone"},
+        )
+        self.assertEqual(res.data[0]["id"], str(self.patient_a.id))
+
+        # Cross-hospital lookup rejected
+        cross = self.client.get(
+            "/api/diagnostic/test-orders/patient-lookup/",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_b.id),
+        )
+        self.assertEqual(cross.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_catalog_write_restricted_to_hospital_admin(self):
+        for user in (self.lab_tech_a, self.doctor_a, self.receptionist_a):
+            self.client.force_authenticate(user=user)
+            cat_res = self.client.post(
+                "/api/diagnostic/test-categories/",
+                {"hospital_id": str(self.hospital_a.id), "name": "Microbiology"},
+                format="json",
+                HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+            )
+            self.assertEqual(cat_res.status_code, status.HTTP_403_FORBIDDEN)
+            test_res = self.client.patch(
+                f"/api/diagnostic/diagnostic-tests/{self.test_a.id}/",
+                {"name": "Updated CBC"},
+                format="json",
+                HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+            )
+            self.assertEqual(test_res.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=self.admin_a)
+        admin_cat = self.client.post(
+            "/api/diagnostic/test-categories/",
+            {"hospital_id": str(self.hospital_a.id), "name": "Microbiology"},
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(admin_cat.status_code, status.HTTP_201_CREATED, admin_cat.data)
+
+    def test_historical_report_delivery_list_is_hospital_scoped_and_read_only(self):
+        from apps.diagnostic.models import ReportDelivery
+
+        order_a = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        report_a = DiagnosticReport.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=order_a,
+            report_number="DR-HIST-A1",
+            summary="Released report A",
+            status=DiagnosticReport.Status.VERIFIED,
+            verified_at=timezone.now(),
+            released_at=timezone.now(),
+        )
+        delivery_a = ReportDelivery.objects.create(
+            hospital_id=self.hospital_a.id,
+            report=report_a,
+            method=ReportDelivery.Method.DIGITAL,
+            delivered_to="patient_a@example.com",
+        )
+
+        order_b = TestOrder.objects.create(
+            hospital_id=self.hospital_b.id,
+            patient=self.patient_b,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        report_b = DiagnosticReport.objects.create(
+            hospital_id=self.hospital_b.id,
+            test_order=order_b,
+            report_number="DR-HIST-B1",
+            summary="Released report B",
+            status=DiagnosticReport.Status.VERIFIED,
+            verified_at=timezone.now(),
+            released_at=timezone.now(),
+        )
+        ReportDelivery.objects.create(
+            hospital_id=self.hospital_b.id,
+            report=report_b,
+            method=ReportDelivery.Method.PRINTED,
+            delivered_to="Counter",
+        )
+
+        self.client.force_authenticate(user=self.lab_tech_a)
+        list_res = self.client.get(
+            f"/api/diagnostic/report-deliveries/?report={report_a.id}",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(list_res.status_code, status.HTTP_200_OK, list_res.data)
+        self.assertEqual(len(list_res.data), 1)
+        self.assertEqual(list_res.data[0]["id"], str(delivery_a.id))
+        self.assertEqual(list_res.data[0]["method"], "digital")
+
+        # Read-only endpoint rejects POST
+        post_res = self.client.post(
+            "/api/diagnostic/report-deliveries/",
+            {"hospital_id": str(self.hospital_a.id), "report": str(report_a.id), "method": "printed"},
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(post_res.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+

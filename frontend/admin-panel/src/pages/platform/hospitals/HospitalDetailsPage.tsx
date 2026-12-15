@@ -12,6 +12,7 @@ import {
   PauseCircle,
   Pencil,
   Phone,
+  ShieldPlus,
 } from 'lucide-react';
 import { DashboardLayout } from '../../../components/layout/DashboardLayout';
 import { Button } from '../../../components/common/Button';
@@ -37,6 +38,18 @@ export const HospitalDetailsPage: React.FC = () => {
   const [confirmAction, setConfirmAction] = useState<'activate' | 'suspend' | null>(null);
   const [actionLoading, setActionLoading] = useState(false);
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  // Assign Initial Hospital Admin state
+  const [adminFirstName, setAdminFirstName] = useState('');
+  const [adminLastName, setAdminLastName] = useState('');
+  const [adminEmail, setAdminEmail] = useState('');
+  const [adminPhone, setAdminPhone] = useState('');
+  const [adminPassword, setAdminPassword] = useState('');
+  const [adminEmployeeId, setAdminEmployeeId] = useState('');
+  const [adminDesignation, setAdminDesignation] = useState('Hospital Administrator');
+  const [assignLoading, setAssignLoading] = useState(false);
+  const [assignError, setAssignError] = useState<string | null>(null);
+  const [assignSuccess, setAssignSuccess] = useState<string | null>(null);
 
   const loadHospital = useCallback(async (signal?: AbortSignal) => {
     if (!id) return;
@@ -85,6 +98,50 @@ export const HospitalDetailsPage: React.FC = () => {
       setConfirmAction(null);
     } finally {
       setActionLoading(false);
+    }
+  };
+
+  const handleAssignInitialAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!hospital) return;
+    setAssignError(null);
+    setAssignSuccess(null);
+
+    if (!adminEmail.trim() && !adminPhone.trim()) {
+      setAssignError('Either email or phone number is required.');
+      return;
+    }
+
+    setAssignLoading(true);
+    try {
+      const res = await hospitalService.assignInitialAdmin(hospital.id, {
+        first_name: adminFirstName.trim(),
+        last_name: adminLastName.trim(),
+        email: adminEmail.trim() || null,
+        phone: adminPhone.trim() || null,
+        password: adminPassword,
+        employee_id: adminEmployeeId.trim(),
+        designation: adminDesignation.trim() || 'Hospital Administrator',
+      });
+      setAssignSuccess(
+        `${res.message} (${res.employee.employee_id})`
+      );
+      setToast({ type: 'success', text: res.message });
+      setAdminFirstName('');
+      setAdminLastName('');
+      setAdminEmail('');
+      setAdminPhone('');
+      setAdminPassword('');
+      setAdminEmployeeId('');
+    } catch (err) {
+      const msg =
+        err instanceof HospitalServiceError
+          ? err.message
+          : 'Unable to assign initial Hospital Admin.';
+      setAssignError(msg);
+      setToast({ type: 'error', text: msg });
+    } finally {
+      setAssignLoading(false);
     }
   };
 
@@ -283,6 +340,126 @@ export const HospitalDetailsPage: React.FC = () => {
                 </dl>
               </div>
             </div>
+
+            {/* Assign Initial Hospital Admin */}
+            <form
+              onSubmit={handleAssignInitialAdmin}
+              className="bg-white border border-[#eae8f1] rounded-[12px] p-5 flex flex-col gap-4"
+            >
+              <div className="flex items-center justify-between border-b border-[#eae8f1] pb-2.5">
+                <div className="flex items-center gap-2">
+                  <ShieldPlus className="w-4 h-4 text-[#6d4aff]" aria-hidden="true" />
+                  <h3 className="text-[13px] font-semibold text-[#202033]">
+                    Assign Initial Hospital Admin
+                  </h3>
+                </div>
+                <span className="text-[11px] text-[#77778b]">
+                  Provisions the first Hospital Admin account for this hospital
+                </span>
+              </div>
+
+              {assignSuccess && (
+                <div className="p-3 rounded-[8px] bg-[#eefaf6] border border-[#cdeee3] text-[#159b72] text-[12px]">
+                  {assignSuccess}
+                </div>
+              )}
+              {assignError && (
+                <div className="p-3 rounded-[8px] bg-[#fdf2f3] border border-[#f8d7da] text-[#d95766] text-[12px]">
+                  {assignError}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[10px] font-semibold text-[#77778b] mb-1">
+                    First Name *
+                  </label>
+                  <input
+                    required
+                    value={adminFirstName}
+                    onChange={(e) => setAdminFirstName(e.target.value)}
+                    placeholder="First name"
+                    className="w-full h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold text-[#77778b] mb-1">
+                    Last Name
+                  </label>
+                  <input
+                    value={adminLastName}
+                    onChange={(e) => setAdminLastName(e.target.value)}
+                    placeholder="Last name"
+                    className="w-full h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold text-[#77778b] mb-1">
+                    Employee ID *
+                  </label>
+                  <input
+                    required
+                    value={adminEmployeeId}
+                    onChange={(e) => setAdminEmployeeId(e.target.value)}
+                    placeholder="e.g. ADM-001"
+                    className="w-full h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold text-[#77778b] mb-1">
+                    Email (or Phone)
+                  </label>
+                  <input
+                    type="email"
+                    value={adminEmail}
+                    onChange={(e) => setAdminEmail(e.target.value)}
+                    placeholder="admin@hospital.org"
+                    className="w-full h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold text-[#77778b] mb-1">
+                    Phone (or Email)
+                  </label>
+                  <input
+                    value={adminPhone}
+                    onChange={(e) => setAdminPhone(e.target.value)}
+                    placeholder="+8801700000000"
+                    className="w-full h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold text-[#77778b] mb-1">
+                    Password *
+                  </label>
+                  <input
+                    required
+                    type="password"
+                    value={adminPassword}
+                    onChange={(e) => setAdminPassword(e.target.value)}
+                    placeholder="Strong password"
+                    className="w-full h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-end justify-between gap-3">
+                <div className="w-full sm:w-72">
+                  <label className="block text-[10px] font-semibold text-[#77778b] mb-1">
+                    Designation
+                  </label>
+                  <input
+                    value={adminDesignation}
+                    onChange={(e) => setAdminDesignation(e.target.value)}
+                    placeholder="Hospital Administrator"
+                    className="w-full h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]"
+                  />
+                </div>
+                <Button type="submit" disabled={assignLoading}>
+                  {assignLoading ? 'Assigning Admin...' : 'Assign Hospital Admin'}
+                </Button>
+              </div>
+            </form>
           </>
         )}
       </div>

@@ -100,6 +100,16 @@ class IsHospitalStaffForDiagnostic(permissions.BasePermission):
             if "status" in getattr(request, "data", {}):
                 return lab_processing_roles
 
+        if view_name in ("TestCategoryViewSet", "DiagnosticTestViewSet") and request.method not in permissions.SAFE_METHODS:
+            return {EmployeeRole.HOSPITAL_ADMIN}
+        if action_name == "patient_lookup":
+            return {
+                EmployeeRole.HOSPITAL_ADMIN,
+                EmployeeRole.LAB_TECHNICIAN,
+                EmployeeRole.DOCTOR,
+                EmployeeRole.RECEPTIONIST,
+            }
+
         if action_name == "attach_to_invoice":
             return {
                 EmployeeRole.HOSPITAL_ADMIN,

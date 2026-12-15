@@ -8,6 +8,8 @@ import { HospitalEditPage } from '../pages/platform/hospitals/HospitalEditPage';
 import { HospitalDashboard } from '../pages/hospital/HospitalDashboard';
 import { HospitalEmployeesPage } from '../pages/hospital/HospitalEmployeesPage';
 import { HospitalDepartmentsPage } from '../pages/hospital/HospitalDepartmentsPage';
+import { HospitalProfilePage } from '../pages/hospital/HospitalProfilePage';
+import { HospitalDoctorsPage } from '../pages/hospital/HospitalDoctorsPage';
 import { PatientsPage } from '../pages/patients/PatientsPage';
 import { ClinicPortalPage } from '../pages/clinic/ClinicPortalPage';
 import { DoctorPortalPage } from '../pages/doctor/DoctorPortalPage';
@@ -41,15 +43,20 @@ const HomeRedirect: React.FC = () => {
 };
 
 const UnauthorizedPage: React.FC = () => {
-  const { logout, user } = useAuth();
+  const { logout, user, employments, isPlatformSuperAdmin } = useAuth();
+  const isPendingApproval = !isPlatformSuperAdmin && employments.length === 0;
   return (
     <div className="min-h-screen bg-[#f6f5fa] flex items-center justify-center p-4">
       <div className="max-w-md w-full bg-white border border-[#eae8f1] rounded-[14px] p-7 text-center shadow-sm">
-        <h1 className="text-[18px] font-bold text-[#202033] mb-2">Portal Access Unavailable</h1>
+        <h1 className="text-[18px] font-bold text-[#202033] mb-2">
+          {isPendingApproval ? 'Account Pending Approval' : 'Portal Access Unavailable'}
+        </h1>
         <p className="text-[13px] text-[#77778b] mb-5">
-          {user?.email
-            ? `Your account (${user.email}) does not currently have an authorized portal role for this phase.`
-            : 'You do not have permission to view this portal.'}
+          {isPendingApproval
+            ? `Your account (${user?.email ?? 'staff'}) is authenticated, but you do not currently have an approved active hospital employment. Please contact your Hospital Administrator to approve or activate your employment.`
+            : user?.email
+              ? `Your account (${user.email}) does not currently have an authorized portal role for this phase.`
+              : 'You do not have permission to view this portal.'}
         </p>
         <Button onClick={() => void logout()} className="justify-center w-full">
           Sign Out
@@ -236,13 +243,7 @@ export const AppRoutes: React.FC = () => {
         path="/hospital/profile"
         element={
           <ProtectedRoute allowedRoles={['hospital_admin']}>
-            <PlaceholderPage
-              title="Hospital Profile & Configuration"
-              category="Hospital Profile"
-              userProfile={hospitalUserProfile}
-              workspaceNav={hospitalWorkspaceNav}
-              managementNav={hospitalManagementNav}
-            />
+            <HospitalProfilePage />
           </ProtectedRoute>
         }
       />
@@ -258,7 +259,7 @@ export const AppRoutes: React.FC = () => {
         path="/hospital/doctors"
         element={
           <ProtectedRoute allowedRoles={['hospital_admin']}>
-            <DoctorPortalPage />
+            <HospitalDoctorsPage />
           </ProtectedRoute>
         }
       />
@@ -341,6 +342,14 @@ export const AppRoutes: React.FC = () => {
         }
       />
       <Route
+        path="/doctors"
+        element={
+          <ProtectedRoute allowedRoles={['receptionist', 'hospital_admin']}>
+            <HospitalDoctorsPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
         path="/patients"
         element={
           <ProtectedRoute allowedRoles={['doctor', 'receptionist', 'hospital_admin']}>
@@ -351,7 +360,7 @@ export const AppRoutes: React.FC = () => {
       <Route
         path="/diagnostic"
         element={
-          <ProtectedRoute allowedRoles={['lab_technician', 'hospital_admin', 'nurse', 'doctor']}>
+          <ProtectedRoute allowedRoles={['lab_technician', 'hospital_admin', 'nurse', 'doctor', 'receptionist']}>
             <DiagnosticPage />
           </ProtectedRoute>
         }

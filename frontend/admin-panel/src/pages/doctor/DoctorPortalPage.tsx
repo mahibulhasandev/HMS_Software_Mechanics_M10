@@ -1,11 +1,13 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  FileText,
   FlaskConical,
   Pill,
   Play,
   Plus,
   RefreshCw,
+  ShieldCheck,
   Stethoscope,
 } from 'lucide-react';
 import { DashboardLayout } from '../../components/layout/DashboardLayout';
@@ -55,6 +57,24 @@ interface DiagnosticItemDraft {
   manual_test_name?: string;
   manual_test_details?: string;
   label: string;
+}
+
+interface DiagnosticReportSummary {
+  id: string;
+  test_order: string;
+  report_number: string;
+  summary: string;
+  status: 'draft' | 'ready_for_verification' | 'verified' | 'rejected';
+  verified_at: string | null;
+  released_at: string | null;
+  file_url: string;
+}
+
+interface DiagnosticOrderSummary {
+  id: string;
+  patient: string;
+  patient_name?: string;
+  visit_number?: string | null;
 }
 
 interface ConsultationDetail {
@@ -127,6 +147,25 @@ export const DoctorPortalPage: React.FC = () => {
   const [manualTestName, setManualTestName] = useState('');
   const [manualTestDetails, setManualTestDetails] = useState('');
   const [pendingDiagnosticItems, setPendingDiagnosticItems] = useState<DiagnosticItemDraft[]>([]);
+  const [diagReports, setDiagReports] = useState<DiagnosticReportSummary[]>([]);
+  const [diagOrders, setDiagOrders] = useState<DiagnosticOrderSummary[]>([]);
+  const [verifyingReportId, setVerifyingReportId] = useState<string | null>(null);
+
+  const activeHospitalIdRef = useRef<string | null>(activeHospitalId);
+  const queueSeqRef = useRef(0);
+
+  useEffect(() => {
+    activeHospitalIdRef.current = activeHospitalId;
+    queueSeqRef.current += 1;
+    setQueue([]);
+    setDoctors([]);
+    setMedicines([]);
+    setDiagTests([]);
+    setDiagReports([]);
+    setDiagOrders([]);
+    setActiveConsultation(null);
+    setVerifyingReportId(null);
+  }, [activeHospitalId]);
 
   const loadQueue = useCallback(async () => {
     if (!activeHospitalId) {
@@ -134,23 +173,33 @@ export const DoctorPortalPage: React.FC = () => {
       setError('No active hospital selected.');
       return;
     }
+    const requestHospitalId = activeHospitalId;
+    const seq = ++queueSeqRef.current;
     setLoading(true);
     setError(null);
     try {
-      const [qRes, dRes, mRes, tRes] = await Promise.all([
-        apiFetch<QueueRow[]>('/api/clinic/doctor-queue/', { method: 'GET' }, { hospitalId: activeHospitalId }),
-        apiFetch<DoctorRecord[] | { results: DoctorRecord[] }>('/api/doctors/', { method: 'GET' }, { hospitalId: activeHospitalId }),
-        apiFetch<MedicineOption[] | { results: MedicineOption[] }>('/api/pharmacy/medicines/', { method: 'GET' }, { hospitalId: activeHospitalId }).catch(() => []),
-        apiFetch<DiagnosticTestOption[] | { results: DiagnosticTestOption[] }>('/api/diagnostic/diagnostic-tests/', { method: 'GET' }, { hospitalId: activeHospitalId }).catch(() => []),
+      const [qRes, dRes, mRes, tRes, repRes, ordRes] = await Promise.all([
+        apiFetch<QueueRow[]>('/api/clinic/doctor-queue/', { method: 'GET' }, { hospitalId: requestHospitalId }),
+        apiFetch<DoctorRecord[] | { results: DoctorRecord[] }>('/api/doctors/', { method: 'GET' }, { hospitalId: requestHospitalId }),
+        apiFetch<MedicineOption[] | { results: MedicineOption[] }>('/api/pharmacy/medicines/', { method: 'GET' }, { hospitalId: requestHospitalId }).catch(() => []),
+        apiFetch<DiagnosticTestOption[] | { results: DiagnosticTestOption[] }>('/api/diagnostic/diagnostic-tests/', { method: 'GET' }, { hospitalId: requestHospitalId }).catch(() => []),
+        apiFetch<DiagnosticReportSummary[] | { results: DiagnosticReportSummary[] }>('/api/diagnostic/diagnostic-reports/', { method: 'GET' }, { hospitalId: requestHospitalId }).catch(() => []),
+        apiFetch<DiagnosticOrderSummary[] | { results: DiagnosticOrderSummary[] }>('/api/diagnostic/test-orders/', { method: 'GET' }, { hospitalId: requestHospitalId }).catch(() => []),
       ]);
+      if (activeHospitalIdRef.current !== requestHospitalId || queueSeqRef.current !== seq) return;
       setQueue(qRes);
       setDoctors(unwrapList(dRes));
       setMedicines(unwrapList(mRes));
       setDiagTests(unwrapList(tRes));
+      setDiagReports(unwrapList(repRes));
+      setDiagOrders(unwrapList(ordRes));
     } catch (err) {
+      if (activeHospitalIdRef.current !== requestHospitalId || queueSeqRef.current !== seq) return;
       setError(err instanceof Error ? err.message : 'Failed to load doctor queue.');
     } finally {
-      setLoading(false);
+      if (activeHospitalIdRef.current === requestHospitalId && queueSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [activeHospitalId]);
 
@@ -400,6 +449,30 @@ export const DoctorPortalPage: React.FC = () => {
     setManualTestDetails('');
   };
 
+  const handleVerifyDiagnosticReport = async (reportId: string) => {
+    if (!activeHospitalId || verifyingReportId) return;
+    setVerifyingReportId(reportId);
+    setError(null);
+    setSuccess(null);
+    try {
+      const updated = await apiFetch<DiagnosticReportSummary>(
+        `/api/diagnostic/diagnostic-reports/${reportId}/verify/`,
+        { method: 'POST' },
+        { hospitalId: activeHospitalId }
+      );
+      setSuccess(
+        updated.released_at
+          ? `Diagnostic report ${updated.report_number} verified and released.`
+          : `Diagnostic report ${updated.report_number} verified. Release awaits invoice settlement.`
+      );
+      await loadQueue();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to verify diagnostic report.');
+    } finally {
+      setVerifyingReportId(null);
+    }
+  };
+
   const handleCompleteConsultation = async (consultationId: string) => {
     setError(null);
     setSuccess(null);
@@ -633,6 +706,94 @@ export const DoctorPortalPage: React.FC = () => {
             </form>
           </div>
         )}
+
+        {/* Diagnostic Report Verification */}
+        <div className="bg-white border border-[#eae8f1] rounded-[12px] overflow-hidden shadow-sm">
+          <div className="px-4 py-3 border-b border-[#eae8f1] flex items-center justify-between">
+            <div className="flex items-center gap-2 font-bold text-[13px]">
+              <FileText className="w-4 h-4 text-[#6d4aff]" />
+              <span>Diagnostic Report Verification ({diagReports.filter((r) => r.status === 'ready_for_verification').length} pending)</span>
+            </div>
+            <Button size="sm" variant="outline" icon={<RefreshCw className="w-3 h-3" />} onClick={() => void loadQueue()}>
+              Refresh
+            </Button>
+          </div>
+          {loading ? (
+            <div className="p-6 text-center text-[12px] text-[#77778b]">Loading diagnostic reports...</div>
+          ) : diagReports.length === 0 ? (
+            <div className="p-6 text-center text-[12px] text-[#77778b]">No diagnostic reports found for this hospital.</div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-[12px]">
+                <thead>
+                  <tr className="bg-[#f8f7fb] border-b border-[#eae8f1] text-[10px] font-semibold uppercase text-[#77778b]">
+                    <th className="py-2.5 px-4">Report #</th>
+                    <th className="py-2.5 px-4">Patient &amp; Visit</th>
+                    <th className="py-2.5 px-4">Summary</th>
+                    <th className="py-2.5 px-4">Verification</th>
+                    <th className="py-2.5 px-4">Release</th>
+                    <th className="py-2.5 px-4 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#eae8f1]">
+                  {diagReports.map((report) => {
+                    const order = diagOrders.find((o) => o.id === report.test_order);
+                    const isBusy = verifyingReportId === report.id;
+                    return (
+                      <tr key={report.id}>
+                        <td className="py-2.5 px-4">
+                          <div className="font-mono font-semibold">{report.report_number}</div>
+                          {report.file_url && (
+                            <a
+                              href={report.file_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-[11px] text-[#6d4aff] hover:underline"
+                            >
+                              Report File
+                            </a>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-4">
+                          <div className="font-medium text-[#202033]">{order?.patient_name || order?.patient || 'Patient'}</div>
+                          <div className="text-[11px] text-[#77778b]">{order?.visit_number ? `Visit ${order.visit_number}` : 'Standalone'}</div>
+                        </td>
+                        <td className="py-2.5 px-4 max-w-xs">{report.summary || '—'}</td>
+                        <td className="py-2.5 px-4">
+                          <Badge variant={report.status === 'verified' ? 'active' : report.status === 'ready_for_verification' ? 'pending' : 'neutral'}>
+                            {report.status}
+                          </Badge>
+                        </td>
+                        <td className="py-2.5 px-4">
+                          {report.released_at ? (
+                            <Badge variant="active">Released</Badge>
+                          ) : report.status === 'verified' ? (
+                            <Badge variant="pending">Awaiting Invoice Settlement</Badge>
+                          ) : (
+                            <Badge variant="neutral">Not Released</Badge>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-4 text-right">
+                          {report.status === 'ready_for_verification' && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              icon={<ShieldCheck className="w-3 h-3" />}
+                              disabled={isBusy}
+                              onClick={() => void handleVerifyDiagnosticReport(report.id)}
+                            >
+                              {isBusy ? 'Verifying...' : 'Verify Report'}
+                            </Button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
       </div>
     </DashboardLayout>
   );

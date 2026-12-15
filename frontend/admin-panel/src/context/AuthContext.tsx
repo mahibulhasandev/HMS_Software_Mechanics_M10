@@ -1,6 +1,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { authService } from '../services/authService';
-import { AuthUser, EmployeeRole, EmploymentSummary, PortalKey } from '../types/auth';
+import {
+  resolvePortalsForRole,
+  resolveDefaultRoute,
+  resolveSidebarUserRole,
+} from '../services/rbacFlow.js';
+import { AuthUser, EmploymentSummary, PortalKey } from '../types/auth';
 import { NavigationItem, UserProfile } from '../types';
 
 const ACTIVE_HOSPITAL_STORAGE_KEY = 'hms_active_hospital_id';
@@ -34,71 +39,6 @@ function filterActiveEmployments(list: EmploymentSummary[]): EmploymentSummary[]
   );
 }
 
-function resolvePortalsForRole(role: EmployeeRole | null, isSuperUser: boolean): PortalKey[] {
-  const portals = new Set<PortalKey>();
-  if (isSuperUser) {
-    portals.add('platform');
-    portals.add('hospital');
-    portals.add('doctor');
-    portals.add('clinic');
-    portals.add('patients');
-    portals.add('diagnostic');
-    portals.add('pharmacy');
-    portals.add('accounting');
-    return Array.from(portals);
-  }
-
-  switch (role) {
-    case 'hospital_admin':
-      portals.add('hospital');
-      portals.add('doctor');
-      portals.add('clinic');
-      portals.add('patients');
-      portals.add('diagnostic');
-      portals.add('pharmacy');
-      portals.add('accounting');
-      break;
-    case 'doctor':
-      portals.add('doctor');
-      portals.add('diagnostic');
-      portals.add('clinic');
-      portals.add('patients');
-      break;
-    case 'nurse':
-      portals.add('diagnostic');
-      break;
-    case 'receptionist':
-      portals.add('clinic');
-      portals.add('patients');
-      break;
-    case 'lab_technician':
-      portals.add('diagnostic');
-      break;
-    case 'pharmacist':
-      portals.add('pharmacy');
-      break;
-    case 'accountant':
-      portals.add('accounting');
-      break;
-    default:
-      break;
-  }
-
-  return Array.from(portals);
-}
-
-function resolveDefaultRoute(portals: PortalKey[], isSuperUser: boolean): string {
-  if (isSuperUser) return '/platform';
-  if (portals.includes('hospital')) return '/hospital';
-  if (portals.includes('doctor')) return '/doctor';
-  if (portals.includes('clinic')) return '/clinic';
-  if (portals.includes('diagnostic')) return '/diagnostic';
-  if (portals.includes('pharmacy')) return '/pharmacy';
-  if (portals.includes('accounting')) return '/accounting';
-  if (portals.includes('patients')) return '/patients';
-  return '/unauthorized';
-}
-
 const PORTAL_NAV_CONFIG: Record<PortalKey, { group: 'workspace' | 'management'; item: NavigationItem }> = {
   platform: {
     group: 'workspace',
@@ -111,6 +51,10 @@ const PORTAL_NAV_CONFIG: Record<PortalKey, { group: 'workspace' | 'management'; 
   doctor: {
     group: 'workspace',
     item: { id: 'portal-doctor', label: 'Doctor Portal', path: '/doctor' },
+  },
+  doctors: {
+    group: 'workspace',
+    item: { id: 'portal-doctors', label: 'Doctor Directory', path: '/doctors' },
   },
   clinic: {
     group: 'workspace',
@@ -285,11 +229,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     if (authorizedPortals.includes('hospital')) {
-      managementNav.unshift({
-        id: 'hospital-employees',
-        label: 'Staff Management',
-        path: '/hospital/employees',
-      });
+      managementNav.unshift(
+        {
+          id: 'hospital-profile',
+          label: 'Hospital Profile',
+          path: '/hospital/profile',
+        },
+        {
+          id: 'hospital-doctors',
+          label: 'Doctor Management',
+          path: '/hospital/doctors',
+        },
+        {
+          id: 'hospital-employees',
+          label: 'Staff Management',
+          path: '/hospital/employees',
+        }
+      );
     }
 
     if (isPlatformSuperAdmin) {
@@ -313,7 +269,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       name: displayName,
       email: user?.email || '',
       roleTitle,
-      role: isPlatformSuperAdmin ? 'PLATFORM_SUPER_ADMIN' : 'HOSPITAL_ADMIN',
+      role: resolveSidebarUserRole(activeEmployment, isPlatformSuperAdmin),
       hospitalName: activeEmployment?.hospital__name,
     };
   }, [user, isPlatformSuperAdmin, activeEmployment]);

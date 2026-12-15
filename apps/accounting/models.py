@@ -151,6 +151,9 @@ class Invoice(HospitalOwnedModel):
         choices=InvoiceStatus.choices
     )
     issued_at = models.DateTimeField()
+    void_reason = models.TextField(blank=True, default="")
+    voided_by_hospital_user_id = models.UUIDField(null=True, blank=True)
+    voided_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         db_table = "invoices"

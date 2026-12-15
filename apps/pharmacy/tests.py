@@ -974,3 +974,238 @@ class PharmacyClinicIntegrationTestCase(TestCase):
             HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
         )
         self.assertEqual(dispense_res.status_code, status.HTTP_201_CREATED, dispense_res.data)
+
+
+class PharmacyCatalogAndStockReceivingTests(TestCase):
+    """Tests for MedicineCategory, Supplier, and Atomic Stock Receiving."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.hosp_a = Hospital.objects.create(
+            registration_number="HOSP-PHARM-A",
+            name="Pharmacy Hospital A",
+            address="Dhaka",
+            phone="+8801710000001",
+            email="pharma@a.org",
+        )
+        self.hosp_b = Hospital.objects.create(
+            registration_number="HOSP-PHARM-B",
+            name="Pharmacy Hospital B",
+            address="Chattogram",
+            phone="+8801710000002",
+            email="pharmb@b.org",
+        )
+        self.pharm_user = User.objects.create_user(email="pharm.cat@a.org", password="Password123!")
+        Employee.objects.create(
+            user=self.pharm_user,
+            hospital=self.hosp_a,
+            employee_id="PHARM-CAT-1",
+            designation="Pharmacist",
+            role=EmployeeRole.PHARMACIST,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        )
+        self.doc_user = User.objects.create_user(email="doc.cat@a.org", password="Password123!")
+        Employee.objects.create(
+            user=self.doc_user,
+            hospital=self.hosp_a,
+            employee_id="DOC-CAT-1",
+            designation="Doctor",
+            role=EmployeeRole.DOCTOR,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        )
+
+        self.cat_a = MedicineCategory.objects.create(hospital=self.hosp_a, name="Antibiotics")
+        self.cat_b = MedicineCategory.objects.create(hospital=self.hosp_b, name="Cardiology")
+        self.sup_a = Supplier.objects.create(hospital=self.hosp_a, name="Square Pharma", phone="+8801700000011")
+        self.sup_b = Supplier.objects.create(hospital=self.hosp_b, name="Beximco B", phone="+8801700000012")
+        self.med_a = Medicine.objects.create(
+            hospital=self.hosp_a,
+            category=self.cat_a,
+            medicine_code="MED-A1",
+            name="Amoxicillin",
+            selling_price="12.00",
+        )
+        self.med_b = Medicine.objects.create(
+            hospital=self.hosp_b,
+            category=self.cat_b,
+            medicine_code="MED-B1",
+            name="Atorvastatin",
+            selling_price="20.00",
+        )
+        self.headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hosp_a.id)}
+        self.headers_b = {"HTTP_X_HOSPITAL_ID": str(self.hosp_b.id)}
+
+    def test_category_crud_permissions_and_tenant_isolation(self):
+        # Anonymous -> 403
+        self.assertEqual(
+            self.client.get("/api/pharmacy/categories/", **self.headers_a).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        # Non-pharmacy role (Doctor) -> 403
+        self.client.force_login(self.doc_user)
+        self.assertEqual(
+            self.client.get("/api/pharmacy/categories/", **self.headers_a).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        # Cross-hospital header for Hospital A pharmacist -> 403
+        self.client.force_login(self.pharm_user)
+        self.assertEqual(
+            self.client.get("/api/pharmacy/categories/", **self.headers_b).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # List own hospital categories only
+        res_list = self.client.get("/api/pharmacy/categories/", **self.headers_a)
+        self.assertEqual(res_list.status_code, status.HTTP_200_OK)
+        names = {row["name"] for row in res_list.data}
+        self.assertEqual(names, {"Antibiotics"})
+
+        # Create
+        res_create = self.client.post(
+            "/api/pharmacy/categories/",
+            {"hospital": str(self.hosp_a.id), "name": "Analgesics", "description": "Pain relief"},
+            format="json",
+            **self.headers_a,
+        )
+        self.assertEqual(res_create.status_code, status.HTTP_201_CREATED, res_create.data)
+        new_cat_id = res_create.data["id"]
+
+        # Update
+        res_patch = self.client.patch(
+            f"/api/pharmacy/categories/{new_cat_id}/",
+            {"description": "Updated pain relief"},
+            format="json",
+            **self.headers_a,
+        )
+        self.assertEqual(res_patch.status_code, status.HTTP_200_OK)
+
+        # Delete unreferenced category succeeds
+        res_del = self.client.delete(f"/api/pharmacy/categories/{new_cat_id}/", **self.headers_a)
+        self.assertEqual(res_del.status_code, status.HTTP_204_NO_CONTENT)
+
+        # Delete category referenced by Medicine returns 400 (ProtectedError handled cleanly)
+        res_prot = self.client.delete(f"/api/pharmacy/categories/{self.cat_a.id}/", **self.headers_a)
+        self.assertEqual(res_prot.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Cannot access Hospital B category by ID
+        self.assertEqual(
+            self.client.get(f"/api/pharmacy/categories/{self.cat_b.id}/", **self.headers_a).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+    def test_supplier_crud_permissions_and_tenant_isolation(self):
+        self.client.force_login(self.doc_user)
+        self.assertEqual(
+            self.client.get("/api/pharmacy/suppliers/", **self.headers_a).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        self.client.force_login(self.pharm_user)
+        res_list = self.client.get("/api/pharmacy/suppliers/", **self.headers_a)
+        self.assertEqual(res_list.status_code, status.HTTP_200_OK)
+        self.assertEqual({row["name"] for row in res_list.data}, {"Square Pharma"})
+
+        res_create = self.client.post(
+            "/api/pharmacy/suppliers/",
+            {"hospital": str(self.hosp_a.id), "name": "Incepta", "phone": "+8801700000022"},
+            format="json",
+            **self.headers_a,
+        )
+        self.assertEqual(res_create.status_code, status.HTTP_201_CREATED, res_create.data)
+        sup_id = res_create.data["id"]
+
+        res_patch = self.client.patch(
+            f"/api/pharmacy/suppliers/{sup_id}/",
+            {"contact_person": "Mr. Karim"},
+            format="json",
+            **self.headers_a,
+        )
+        self.assertEqual(res_patch.status_code, status.HTTP_200_OK)
+
+        self.assertEqual(
+            self.client.get(f"/api/pharmacy/suppliers/{self.sup_b.id}/", **self.headers_a).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+    def test_atomic_stock_receiving_creates_batch_and_single_purchase_ledger(self):
+        self.client.force_login(self.pharm_user)
+        payload = {
+            "hospital": str(self.hosp_a.id),
+            "medicine": str(self.med_a.id),
+            "supplier": str(self.sup_a.id),
+            "batch_number": "AMX-RCV-01",
+            "manufacturing_date": "2026-01-01",
+            "expiry_date": "2028-01-01",
+            "quantity_received": 50,
+            "quantity_available": 50,
+            "purchase_price": "8.00",
+            "selling_price": "12.00",
+        }
+        res = self.client.post("/api/pharmacy/batches/", payload, format="json", **self.headers_a)
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
+
+        batch = MedicineBatch.objects.get(hospital=self.hosp_a, batch_number="AMX-RCV-01")
+        txs = StockTransaction.objects.filter(hospital=self.hosp_a, batch=batch)
+        self.assertEqual(txs.count(), 1)
+        tx = txs.first()
+        self.assertEqual(tx.transaction_type, StockTransaction.TransactionType.PURCHASE)
+        self.assertEqual(tx.quantity_change, 50)
+
+        # Direct stock tampering via PATCH is rejected
+        tamper = self.client.patch(
+            f"/api/pharmacy/batches/{batch.id}/",
+            {"quantity_available": 999},
+            format="json",
+            **self.headers_a,
+        )
+        self.assertEqual(tamper.status_code, status.HTTP_400_BAD_REQUEST)
+        batch.refresh_from_db()
+        self.assertEqual(batch.quantity_available, 50)
+
+    def test_stock_receiving_validations_and_rollback_on_ledger_failure(self):
+        from unittest.mock import patch
+
+        self.client.force_login(self.pharm_user)
+        base_payload = {
+            "hospital": str(self.hosp_a.id),
+            "medicine": str(self.med_a.id),
+            "supplier": str(self.sup_a.id),
+            "batch_number": "AMX-VAL-01",
+            "expiry_date": "2028-01-01",
+            "quantity_received": 25,
+            "quantity_available": 25,
+            "purchase_price": "8.00",
+            "selling_price": "12.00",
+        }
+
+        # Cross-hospital medicine -> 400
+        bad_med = {**base_payload, "medicine": str(self.med_b.id)}
+        self.assertEqual(
+            self.client.post("/api/pharmacy/batches/", bad_med, format="json", **self.headers_a).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Cross-hospital supplier -> 400
+        bad_sup = {**base_payload, "supplier": str(self.sup_b.id)}
+        self.assertEqual(
+            self.client.post("/api/pharmacy/batches/", bad_sup, format="json", **self.headers_a).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Invalid quantity (0) -> 400
+        bad_qty = {**base_payload, "quantity_received": 0, "quantity_available": 0}
+        self.assertEqual(
+            self.client.post("/api/pharmacy/batches/", bad_qty, format="json", **self.headers_a).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Rollback: if StockTransaction.objects.create fails, MedicineBatch must NOT persist
+        before_batches = MedicineBatch.objects.count()
+        before_txs = StockTransaction.objects.count()
+        with patch("apps.pharmacy.services.StockTransaction.objects.create", side_effect=RuntimeError("Ledger failure")):
+            with self.assertRaises(RuntimeError):
+                self.client.post("/api/pharmacy/batches/", base_payload, format="json", **self.headers_a)
+        self.assertEqual(MedicineBatch.objects.count(), before_batches)
+        self.assertEqual(StockTransaction.objects.count(), before_txs)

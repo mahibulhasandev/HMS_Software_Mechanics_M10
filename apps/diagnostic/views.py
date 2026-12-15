@@ -1,7 +1,7 @@
 from datetime import datetime, time, timedelta
 
 from django.db import transaction
-from django.db.models import ProtectedError
+from django.db.models import ProtectedError, Q
 from django.utils import timezone
 from django.utils.dateparse import parse_date
 
@@ -18,6 +18,7 @@ from .models import (
     DiagnosticReport,
     DiagnosticTest,
     ReportAccessToken,
+    ReportDelivery,
     TestCategory,
     TestOrder,
     TestOrderItem,
@@ -393,6 +394,42 @@ class TestOrderViewSet(BaseDiagnosticViewSet):
             "reports": DiagnosticReportSerializer(reports_qs, many=True, context={"request": request}).data,
         })
 
+    @action(detail=False, methods=["get"], url_path="patient-lookup")
+    def patient_lookup(self, request):
+        """
+        Hospital-scoped minimal patient lookup for authorized Diagnostic staff
+        (including lab_technician) when creating external/self-request orders.
+        """
+        hospital_id = self._requested_hospital()
+        if not hospital_id:
+            raise ValidationError({"hospital_id": "Hospital ID is required."})
+        self._ensure_hospital_access(hospital_id)
+
+        from apps.patients.models import Patient
+
+        qs = Patient.objects.filter(hospital_id=hospital_id)
+        q = (request.query_params.get("q") or "").strip()
+        if q:
+            qs = qs.filter(
+                Q(first_name__icontains=q)
+                | Q(last_name__icontains=q)
+                | Q(patient_number__icontains=q)
+                | Q(phone__icontains=q)
+            )
+        patients = qs.order_by("last_name", "first_name").values(
+            "id", "patient_number", "first_name", "last_name", "phone"
+        )[:50]
+        return Response([
+            {
+                "id": str(p["id"]),
+                "patient_number": p["patient_number"],
+                "first_name": p["first_name"],
+                "last_name": p["last_name"],
+                "phone": p["phone"],
+            }
+            for p in patients
+        ])
+
 
 class TestOrderItemViewSet(BaseDiagnosticViewSet):
     queryset = TestOrderItem.objects.select_related(
@@ -623,6 +660,16 @@ class DiagnosticReportViewSet(BaseDiagnosticViewSet):
             ReportDeliverySerializer(delivery).data,
             status=status.HTTP_201_CREATED,
         )
+
+
+class ReportDeliveryViewSet(BaseDiagnosticViewSet):
+    """Hospital-scoped read-only historical report delivery log."""
+
+    http_method_names = ["get", "head", "options"]
+    queryset = ReportDelivery.objects.select_related("report", "report__test_order").order_by("-delivered_at")
+    serializer_class = ReportDeliverySerializer
+    filterset_fields = ["hospital_id", "report", "method"]
+    search_fields = ["delivered_to", "notes", "report__report_number"]
 
 
 class PublicReportAccessView(APIView):
