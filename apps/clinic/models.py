@@ -381,8 +381,10 @@ class PrescriptionItem(models.Model):
         related_name="items",
     )
 
-    # Pharmacy Medicine FK will be added when pharmacy app is ready.
+    # UUID reference avoids a cross-app foreign key; serializer enforces tenant scope.
     medicine_id = models.UUIDField(null=True, blank=True)
+    manual_medicine_name = models.CharField(max_length=200, blank=True)
+    manual_medicine_details = models.TextField(blank=True)
 
     dosage = models.CharField(max_length=100)
     frequency = models.CharField(max_length=100)

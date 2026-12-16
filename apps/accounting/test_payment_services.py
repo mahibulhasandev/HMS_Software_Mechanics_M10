@@ -230,10 +230,18 @@ class Phase2D42PaymentServiceTests(TestCase):
             self.assertEqual(invoice.amount_paid, Decimal("500.00"))
             self.assertEqual(invoice.status, InvoiceStatus.PAID)
 
+        from apps.workflow.services import WorkflowOrchestrator
+
         visit.refresh_from_db()
         billing_task.refresh_from_db()
         wf = WorkflowInstance.objects.get(patient_visit=visit)
         self.assertEqual(billing_task.status, WorkflowTask.Status.COMPLETED)
+        self.assertEqual(wf.status, WorkflowInstance.Status.ACTIVE)
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+
+        WorkflowOrchestrator.checkout_visit(visit.id, actor_user=self.doc_user)
+        visit.refresh_from_db()
+        wf.refresh_from_db()
         self.assertEqual(wf.status, WorkflowInstance.Status.COMPLETED)
         self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
 
@@ -474,9 +482,14 @@ class Phase2D42PaymentServiceTests(TestCase):
             received_by_hospital_user_id=self.cashier_emp.id,
             idempotency_key="multi-inv2",
         )
+        from apps.workflow.services import WorkflowOrchestrator
+
         visit.refresh_from_db()
         billing_task.refresh_from_db()
         self.assertEqual(billing_task.status, WorkflowTask.Status.COMPLETED)
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+        WorkflowOrchestrator.checkout_visit(visit.id, actor_user=self.doc_user)
+        visit.refresh_from_db()
         self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
 
     def test_failed_workflow_event_retry_completes_billing_without_duplicate_ledger(self):
@@ -536,8 +549,13 @@ class Phase2D42PaymentServiceTests(TestCase):
             payment_id=payment.id,
             is_visit_settled=True,
         )
+        from apps.workflow.services import WorkflowOrchestrator
+
         self.assertEqual(retried.id, failed_evt.id)
         self.assertEqual(retried.status, WorkflowEvent.Status.PROCESSED)
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+        WorkflowOrchestrator.checkout_visit(visit.id, actor_user=self.doc_user)
         visit.refresh_from_db()
         self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
         with accounting_rls_context(self.hospital_a.id):
@@ -774,5 +792,10 @@ class Phase2D42PaymentConcurrencyTests(TransactionTestCase):
                 self.assertEqual(Payment.objects.filter(invoice=self.invoice).count(), 1)
                 self.assertEqual(Transaction.objects.filter(hospital_id=self.hospital.id).count(), 1)
 
+        from apps.workflow.services import WorkflowOrchestrator
+
+        self.visit.refresh_from_db()
+        self.assertEqual(self.visit.status, PatientVisit.Status.IN_PROGRESS)
+        WorkflowOrchestrator.checkout_visit(self.visit.id, actor_user=self.doc_user)
         self.visit.refresh_from_db()
         self.assertEqual(self.visit.status, PatientVisit.Status.COMPLETED)

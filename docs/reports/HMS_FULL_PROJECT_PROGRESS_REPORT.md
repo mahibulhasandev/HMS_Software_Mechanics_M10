@@ -190,11 +190,19 @@ The project roadmap designates eight functional hospital departments. Below is t
 - **Missing Functionality:** Serializers, ViewSets, URL routing, dispensing APIs, prescription fulfillment integration.
 
 ### 4.5 Diagnostic Department
-- **Location:** `apps/diagnostic/`
-- **Current Status:** **Partially Implemented**
-- **Existing Files:** `models.py`, `serializers.py`, `views.py`, `urls.py`, `permissions.py`, `admin.py`, `migrations/0001_initial.py`.
-- **Implemented Models:** `TestCategory`, `DiagnosticTest`, `TestOrder`, `TestOrderItem`, `TestResult`, `DiagnosticReport`.
-- **Current Technical State:** Full DRF ViewSets exist (`apps/diagnostic/views.py`) and are registered in `hms/urls.py` under `/api/diagnostic/`. However, automated test coverage is currently absent (`apps/diagnostic/tests.py` is empty).
+- **Location:** `apps/diagnostic/`, `frontend/admin-panel/src/pages/diagnostic/DiagnosticPage.tsx`, `frontend/admin-panel/src/pages/doctor/DoctorPortalPage.tsx`
+- **Current Status:** **Implemented & Integrated (Backend + Frontend)**
+- **Implemented Models:** `TestCategory`, `DiagnosticTest`, `TestOrder`, `TestOrderItem`, `TestResult`, `DiagnosticReport`, `ReportAccessToken`, `ReportDelivery`.
+- **API Endpoints (`/api/diagnostic/`):**
+  - `test-categories/`, `diagnostic-tests/` (catalog CRUD; Hospital Admin write/delete, hospital staff read)
+  - `test-orders/` + `test-orders/create-with-items/` (atomic internal/external/self-request order creation) + `test-orders/patient-lookup/` (hospital-scoped minimal patient lookup for diagnostic staff including `lab_technician`) + `test-orders/patient-history/`
+  - `test-order-items/` + `collect-sample/`
+  - `test-results/`
+  - `diagnostic-reports/` + `submit-for-verification/`, `verify/`, `issue-access-token/`, `revoke-access-tokens/`, `record-delivery/`
+  - `report-deliveries/` (hospital-scoped read-only historical delivery log)
+  - `report-access/<token>/` (public SHA-256 hashed bearer-token access for verified & released reports)
+- **Accounting & Release Rules:** Report verification sets `status=verified`, while `sync_report_release_for_order()` sets `released_at` only after Accounting invoice settlement.
+- **Testing:** `.venv/bin/python manage.py test apps.diagnostic --verbosity 1`, `npm --prefix frontend/admin-panel test`, and `npm --prefix frontend/admin-panel run build`.
 
 ### 4.6 Accounts Department
 - **Location:** `apps/accounting/`

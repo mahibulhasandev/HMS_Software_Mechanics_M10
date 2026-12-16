@@ -1,6 +1,7 @@
 from decimal import Decimal
 import uuid
-from django.db import transaction
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import IntegrityError, transaction
 from django.db.models import Sum
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError, PermissionDenied
@@ -79,6 +80,81 @@ def get_prescription_dispensing_summary(prescription):
 
 
 @transaction.atomic
+def receive_medicine_batch(
+    *,
+    hospital_id,
+    medicine,
+    batch_number: str,
+    expiry_date,
+    quantity_received: int,
+    purchase_price: Decimal,
+    selling_price: Decimal,
+    supplier=None,
+    manufacturing_date=None,
+    quantity_available=None,
+) -> MedicineBatch:
+    """
+    Atomically receives a new MedicineBatch and records the corresponding
+    PURCHASE StockTransaction ledger entry inside a single transaction.
+    If either write fails, both roll back.
+    """
+    if not hospital_id:
+        raise ValidationError({"hospital": "Hospital context is required."})
+    if not medicine or str(medicine.hospital_id) != str(hospital_id):
+        raise ValidationError({"medicine": "Selected medicine must belong to the active hospital."})
+    if supplier and str(supplier.hospital_id) != str(hospital_id):
+        raise ValidationError({"supplier": "Selected supplier must belong to the active hospital."})
+    if quantity_received is None or int(quantity_received) <= 0:
+        raise ValidationError({"quantity_received": "Received quantity must be greater than zero."})
+
+    qty_received = int(quantity_received)
+    qty_available = qty_received if quantity_available is None else int(quantity_available)
+    if qty_available != qty_received:
+        raise ValidationError({
+            "quantity_available": "Initial available quantity must equal received quantity."
+        })
+    if purchase_price is None or Decimal(purchase_price) < Decimal("0.00"):
+        raise ValidationError({"purchase_price": "Purchase price cannot be negative."})
+    if selling_price is None or Decimal(selling_price) < Decimal("0.00"):
+        raise ValidationError({"selling_price": "Selling price cannot be negative."})
+    if manufacturing_date and expiry_date and manufacturing_date > expiry_date:
+        raise ValidationError({"expiry_date": "Expiry date cannot be earlier than manufacturing date."})
+
+    batch = MedicineBatch(
+        hospital_id=hospital_id,
+        medicine=medicine,
+        supplier=supplier,
+        batch_number=batch_number.strip(),
+        manufacturing_date=manufacturing_date,
+        expiry_date=expiry_date,
+        quantity_received=qty_received,
+        quantity_available=qty_available,
+        purchase_price=purchase_price,
+        selling_price=selling_price,
+    )
+    try:
+        batch.full_clean()
+        batch.save()
+    except DjangoValidationError as exc:
+        detail = exc.message_dict if hasattr(exc, "message_dict") else {"detail": exc.messages}
+        raise ValidationError(detail)
+    except IntegrityError:
+        raise ValidationError({
+            "batch_number": "A batch with this batch number already exists for this medicine."
+        })
+
+    StockTransaction.objects.create(
+        hospital_id=hospital_id,
+        batch=batch,
+        transaction_type=StockTransaction.TransactionType.PURCHASE,
+        quantity_change=qty_received,
+        reference_number=f"BATCH-{batch.batch_number}",
+        notes=f"Stock received for {medicine.name} (Batch {batch.batch_number})",
+    )
+    return batch
+
+
+@transaction.atomic
 def dispense_prescription(
     prescription_id,
     hospital_id,
@@ -147,24 +223,9 @@ def dispense_prescription(
     summary = get_prescription_dispensing_summary(prescription)
     items_by_id = summary["items_by_id"]
 
-    # Generate sale number if not provided
-    if not sale_number:
-        sale_number = f"SALE-{timezone.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
-
-    # Pre-fetch and lock batches
-    batch_ids = [item["batch_id"] for item in items_data]
-    batches = {
-        str(b.id): b
-        for b in MedicineBatch.objects.select_for_update()
-        .filter(id__in=batch_ids, hospital_id=hospital_id)
-    }
-
-    # Verify all requested batches were found
-    for b_id in batch_ids:
-        if str(b_id) not in batches:
-            raise ValidationError(
-                {"items": f"MedicineBatch '{b_id}' not found or belongs to another hospital."}
-            )
+    # Manual prescriptions have no inventory identity. Reject them before creating
+    # any sale, sale item, stock transaction, or stock mutation.
+    p_items_map = {str(item.id): item for item in prescription.items.all()}
 
     sale_items_to_create = []
     stock_txs_to_create = []
@@ -184,6 +245,15 @@ def dispense_prescription(
             raise ValidationError(
                 {"items": f"Prescription item '{p_item_id}' does not belong to this prescription."}
             )
+        if p_items_map[p_item_id].medicine_id is None:
+            raise ValidationError(
+                {
+                    "items": (
+                        f"Prescription item '{p_item_id}' is a manual medicine and cannot be "
+                        "dispensed until a manual medicine inventory policy is defined."
+                    )
+                }
+            )
         remaining = items_by_id[p_item_id]["remaining_quantity"]
         if remaining <= 0:
             raise ValidationError(
@@ -199,9 +269,25 @@ def dispense_prescription(
                 }
             )
 
-    # Validate batches match the prescribed medicine and have sufficient quantity
-    p_items_map = {str(item.id): item for item in prescription.items.all()}
+    # Manual-item and prescription-quantity validation completes before we lock
+    # inventory batches, and all validation still precedes any sale or stock write.
+    # Generate sale number if not provided
+    if not sale_number:
+        sale_number = f"SALE-{timezone.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
 
+    batch_ids = [item["batch_id"] for item in items_data]
+    batches = {
+        str(b.id): b
+        for b in MedicineBatch.objects.select_for_update()
+        .filter(id__in=batch_ids, hospital_id=hospital_id)
+    }
+    for b_id in batch_ids:
+        if str(b_id) not in batches:
+            raise ValidationError(
+                {"items": f"MedicineBatch '{b_id}' not found or belongs to another hospital."}
+            )
+
+    # Validate batches match the prescribed medicine and have sufficient quantity
     for entry in items_data:
         p_item_id = str(entry["prescription_item_id"])
         b_id = str(entry["batch_id"])
@@ -209,8 +295,8 @@ def dispense_prescription(
         p_item = p_items_map[p_item_id]
         batch = batches[b_id]
 
-        # Check medicine identity match if p_item has medicine_id
-        if p_item.medicine_id and str(batch.medicine_id) != str(p_item.medicine_id):
+        # Catalog prescriptions must match the batch's catalog medicine.
+        if str(batch.medicine_id) != str(p_item.medicine_id):
             raise ValidationError(
                 {
                     "items": (

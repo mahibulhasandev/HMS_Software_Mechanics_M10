@@ -10,6 +10,9 @@ from rest_framework.exceptions import ValidationError
 
 from apps.accounting.models import (
     Account,
+    Expense,
+    ExpenseCategory,
+    ExpenseStatus,
     IncomeCategory,
     Invoice,
     InvoiceItem,
@@ -80,18 +83,30 @@ def recalculate_invoice_totals(invoice: Invoice) -> Invoice:
 def recalculate_invoice_settlement(invoice: Invoice) -> Invoice:
     """
     Recalculates Invoice.amount_paid and Invoice.status from confirmed COMPLETED
-    PAYMENT records only. Expects `invoice` to be locked via select_for_update().
+    PAYMENT records minus confirmed COMPLETED REFUND records.
+    Expects `invoice` to be locked via select_for_update().
     Does not mutate InvoiceItems or recalculate subtotal/total.
     """
     with accounting_rls_context(invoice.hospital_id):
-        agg = Payment.objects.filter(
+        paid_agg = Payment.objects.filter(
             hospital_id=invoice.hospital_id,
             invoice=invoice,
             kind=PaymentKind.PAYMENT,
             status=PaymentStatus.COMPLETED,
         ).aggregate(paid_sum=Coalesce(Sum("amount"), Decimal("0.00")))
 
-        amount_paid = agg["paid_sum"]
+        refund_agg = Payment.objects.filter(
+            hospital_id=invoice.hospital_id,
+            invoice=invoice,
+            kind=PaymentKind.REFUND,
+            status=PaymentStatus.COMPLETED,
+        ).aggregate(refund_sum=Coalesce(Sum("amount"), Decimal("0.00")))
+
+        gross_paid = paid_agg["paid_sum"]
+        refunded_total = refund_agg["refund_sum"]
+        amount_paid = gross_paid - refunded_total
+        if amount_paid < Decimal("0.00"):
+            raise ValidationError({"amount": "Net invoice amount paid cannot be negative."})
         if amount_paid > invoice.total:
             raise ValidationError({"amount": "Confirmed payments cannot exceed invoice total."})
 
@@ -555,24 +570,9 @@ def post_test_order_to_invoice(*, test_order, invoice_id, department_id):
     if test_order.patient_visit_id:
         _lock_visit_and_workflow(test_order.hospital_id, test_order.patient_visit_id)
 
-    order_items = list(
-        TestOrderItem.objects.select_for_update()
-        .select_related("diagnostic_test")
-        .filter(
-            hospital_id=test_order.hospital_id,
-            test_order=test_order,
-        )
-        .exclude(status=TestOrderItem.Status.CANCELLED)
-        .order_by("id")
-    )
-    if not order_items:
-        raise ValidationError("This TestOrder has no billable test items.")
-
-    item_specs = [
-        (oi.id, oi.diagnostic_test.name, Decimal(oi.price_at_order))
-        for oi in order_items
-    ]
-
+    # Accounting rows are always read and written under the hms_app role and
+    # tenant context. Keep the invoice lock while leaving that role temporarily
+    # to lock the non-Accounting source rows below.
     with accounting_rls_context(test_order.hospital_id):
         try:
             invoice = Invoice.objects.select_for_update().get(
@@ -598,6 +598,36 @@ def post_test_order_to_invoice(*, test_order, invoice_id, department_id):
             invoice.patient_visit_id = test_order.patient_visit_id
         invoice.save(update_fields=["patient_id", "patient_visit_id"])
 
+    # Diagnostic tables are outside Accounting RLS and are not granted to
+    # hms_app. The outer atomic transaction retains the invoice lock across the
+    # context exit/re-entry. Lock only source rows; the nullable catalog join is
+    # used to read the existing description and is not itself locked.
+    order_items = list(
+        TestOrderItem.objects.select_for_update(of=("self",))
+        .select_related("diagnostic_test")
+        .filter(
+            hospital_id=test_order.hospital_id,
+            test_order=test_order,
+        )
+        .exclude(status=TestOrderItem.Status.CANCELLED)
+        .order_by("id")
+    )
+    if not order_items:
+        raise ValidationError("This TestOrder has no billable test items.")
+
+    if any(item.diagnostic_test_id is None or item.price_at_order is None for item in order_items):
+        raise ValidationError(
+            "Manual diagnostic test items cannot be invoiced without catalog billing support."
+        )
+
+    item_specs = [
+        (item.id, item.diagnostic_test.name, Decimal(item.price_at_order))
+        for item in order_items
+    ]
+
+    # Re-enter the tenant role for every InvoiceItem lookup/write and for total
+    # recalculation. No Diagnostic ORM query runs in this block.
+    with accounting_rls_context(test_order.hospital_id):
         created_items = []
         for oi_id, test_name, price in item_specs:
             existing = InvoiceItem.objects.filter(
@@ -743,4 +773,385 @@ def post_medicine_sale_to_invoice(*, medicine_sale_id, invoice_id, department_id
 
     sale.invoice_id = invoice.id
     sale.save(update_fields=["invoice_id"])
+    return invoice, created_items
+
+
+ALLOWED_EXPENSE_TRANSITIONS = {
+    ExpenseStatus.DRAFT: {ExpenseStatus.PENDING_APPROVAL, ExpenseStatus.REJECTED},
+    ExpenseStatus.PENDING_APPROVAL: {ExpenseStatus.APPROVED, ExpenseStatus.REJECTED},
+    ExpenseStatus.APPROVED: {ExpenseStatus.PAID, ExpenseStatus.REJECTED},
+    ExpenseStatus.PAID: set(),
+    ExpenseStatus.REJECTED: set(),
+}
+
+
+def create_expense(
+    *,
+    hospital_id,
+    expense_category_id,
+    account_id,
+    amount,
+    expense_date,
+    description: str,
+    supplier_id=None,
+    initial_status: str = ExpenseStatus.DRAFT,
+) -> Expense:
+    hospital_id = normalize_hospital_uuid(hospital_id)
+    if initial_status not in (ExpenseStatus.DRAFT, ExpenseStatus.PENDING_APPROVAL):
+        raise ValidationError({"status": "New expenses must start in draft or pending_approval status."})
+
+    amount_dec = _validate_payment_amount(amount)
+    cleaned_desc = (description or "").strip()
+    if not cleaned_desc:
+        raise ValidationError({"description": "Expense description is required."})
+
+    with transaction.atomic():
+        with accounting_rls_context(hospital_id):
+            category = ExpenseCategory.objects.filter(
+                id=expense_category_id, hospital_id=hospital_id
+            ).first()
+            if not category:
+                raise ValidationError({"expense_category_id": "Expense category does not belong to this hospital."})
+
+            account = Account.objects.filter(
+                id=account_id, hospital_id=hospital_id
+            ).first()
+            if not account:
+                raise ValidationError({"account_id": "Account does not belong to this hospital."})
+            if not account.is_active:
+                raise ValidationError({"account_id": "Cannot create an expense against an inactive account."})
+
+            expense = Expense.objects.create(
+                hospital_id=hospital_id,
+                expense_category=category,
+                account=account,
+                supplier_id=supplier_id,
+                amount=amount_dec,
+                expense_date=expense_date,
+                description=cleaned_desc,
+                status=initial_status,
+            )
+    return expense
+
+
+def update_expense(
+    *,
+    hospital_id,
+    expense_id,
+    expense_category_id=None,
+    account_id=None,
+    amount=None,
+    expense_date=None,
+    description=None,
+    supplier_id=...,
+) -> Expense:
+    hospital_id = normalize_hospital_uuid(hospital_id)
+    with transaction.atomic():
+        with accounting_rls_context(hospital_id):
+            expense = (
+                Expense.objects.select_for_update()
+                .filter(id=expense_id, hospital_id=hospital_id)
+                .first()
+            )
+            if not expense:
+                raise ValidationError({"detail": "Expense not found in this hospital."})
+            if expense.status not in (ExpenseStatus.DRAFT, ExpenseStatus.PENDING_APPROVAL):
+                raise ValidationError({
+                    "status": f"Cannot edit an expense in '{expense.status}' status."
+                })
+
+            if expense_category_id is not None:
+                category = ExpenseCategory.objects.filter(
+                    id=expense_category_id, hospital_id=hospital_id
+                ).first()
+                if not category:
+                    raise ValidationError({"expense_category_id": "Expense category does not belong to this hospital."})
+                expense.expense_category = category
+
+            if account_id is not None:
+                account = Account.objects.filter(
+                    id=account_id, hospital_id=hospital_id
+                ).first()
+                if not account:
+                    raise ValidationError({"account_id": "Account does not belong to this hospital."})
+                if not account.is_active:
+                    raise ValidationError({"account_id": "Cannot assign an inactive account."})
+                expense.account = account
+
+            if amount is not None:
+                expense.amount = _validate_payment_amount(amount)
+            if expense_date is not None:
+                expense.expense_date = expense_date
+            if description is not None:
+                cleaned_desc = description.strip()
+                if not cleaned_desc:
+                    raise ValidationError({"description": "Expense description cannot be blank."})
+                expense.description = cleaned_desc
+            if supplier_id is not ...:
+                expense.supplier_id = supplier_id
+
+            expense.save()
+    return expense
+
+
+def transition_expense_status(
+    *,
+    hospital_id,
+    expense_id,
+    target_status: str,
+    actor_hospital_user_id=None,
+) -> Expense:
+    hospital_id = normalize_hospital_uuid(hospital_id)
+    with transaction.atomic():
+        with accounting_rls_context(hospital_id):
+            expense = (
+                Expense.objects.select_for_update()
+                .select_related("account", "expense_category")
+                .filter(id=expense_id, hospital_id=hospital_id)
+                .first()
+            )
+            if not expense:
+                raise ValidationError({"detail": "Expense not found in this hospital."})
+
+            allowed = ALLOWED_EXPENSE_TRANSITIONS.get(expense.status, set())
+            if target_status not in allowed:
+                raise ValidationError({
+                    "status": f"Cannot transition expense from '{expense.status}' to '{target_status}'."
+                })
+
+            if target_status == ExpenseStatus.APPROVED:
+                expense.approved_by_hospital_user_id = actor_hospital_user_id
+
+            if target_status == ExpenseStatus.PAID:
+                if not expense.account.is_active:
+                    raise ValidationError({"account_id": "Cannot mark expense paid using an inactive account."})
+                if not Transaction.objects.filter(hospital_id=hospital_id, expense=expense).exists():
+                    Transaction.objects.create(
+                        hospital_id=hospital_id,
+                        account=expense.account,
+                        expense_category=expense.expense_category,
+                        expense=expense,
+                        transaction_type=TransactionType.EXPENSE,
+                        amount=expense.amount,
+                        transaction_date=expense.expense_date,
+                        description=expense.description,
+                    )
+
+            expense.status = target_status
+            expense.save(update_fields=["status", "approved_by_hospital_user_id"])
+    return expense
+
+
+@transaction.atomic
+def record_payment_refund(
+    *,
+    hospital_id,
+    payment_id,
+    amount,
+    received_by_hospital_user_id,
+    idempotency_key,
+    method=None,
+    paid_at=None,
+    reference_no="",
+    description="",
+) -> tuple[Payment, bool]:
+    """
+    Records an explicitly confirmed external refund against a COMPLETED original PAYMENT
+    using the original payment's Account, creates its append-only REFUND Transaction,
+    and updates Invoice settlement atomically.
+    Never reopens completed PatientVisits or revokes released Diagnostic reports.
+    """
+    hospital_id = normalize_hospital_uuid(hospital_id)
+    amount_dec = _validate_payment_amount(amount)
+
+    clean_key = str(idempotency_key).strip() if idempotency_key is not None else ""
+    if not clean_key:
+        raise ValidationError({"idempotency_key": "Idempotency key is required."})
+    if len(clean_key) > 160:
+        raise ValidationError({"idempotency_key": "Idempotency key must be at most 160 characters."})
+
+    if method is not None and method not in PaymentMethod.values:
+        raise ValidationError({"method": f"Invalid refund method '{method}'."})
+
+    if not received_by_hospital_user_id:
+        raise ValidationError({"received_by_hospital_user_id": "Actor user ID is required."})
+    try:
+        actor_uuid = uuid.UUID(str(received_by_hospital_user_id))
+    except (ValueError, TypeError, AttributeError):
+        raise ValidationError({"received_by_hospital_user_id": "Invalid actor user UUID."})
+
+    effective_paid_at = paid_at or timezone.now()
+
+    with accounting_rls_context(hospital_id):
+        orig_ref = Payment.objects.filter(id=payment_id, hospital_id=hospital_id).first()
+        if not orig_ref:
+            raise ValidationError({"payment_id": "Original payment was not found in this hospital."})
+
+        # Canonical lock order: Invoice -> Account -> Payment (ordered by id)
+        invoice = Invoice.objects.select_for_update().get(
+            id=orig_ref.invoice_id, hospital_id=hospital_id
+        )
+        account = Account.objects.select_for_update().get(
+            id=orig_ref.account_id, hospital_id=hospital_id
+        )
+        orig_payment = Payment.objects.select_for_update().get(
+            id=payment_id, hospital_id=hospital_id
+        )
+
+        effective_method = method or orig_payment.method
+
+        existing = (
+            Payment.objects.select_for_update()
+            .filter(hospital_id=hospital_id, idempotency_key=clean_key)
+            .first()
+        )
+        if existing is not None:
+            if (
+                existing.kind != PaymentKind.REFUND
+                or str(existing.refunded_payment_id) != str(orig_payment.id)
+                or str(existing.account_id) != str(account.id)
+                or existing.amount != amount_dec
+                or existing.method != effective_method
+            ):
+                raise ValidationError({
+                    "idempotency_key": "Idempotency key already used for a different refund or payment."
+                })
+            return existing, False
+
+        if orig_payment.kind != PaymentKind.PAYMENT:
+            raise ValidationError({"payment_id": "Cannot refund a refund record."})
+        if orig_payment.status != PaymentStatus.COMPLETED:
+            raise ValidationError({"status": "Only completed payments can be refunded."})
+        if invoice.status == InvoiceStatus.VOIDED:
+            raise ValidationError({"invoice": "Cannot refund a payment on a voided invoice."})
+
+        refunded_agg = Payment.objects.filter(
+            hospital_id=hospital_id,
+            refunded_payment=orig_payment,
+            kind=PaymentKind.REFUND,
+            status=PaymentStatus.COMPLETED,
+        ).aggregate(total_refunded=Coalesce(Sum("amount"), Decimal("0.00")))
+        already_refunded = refunded_agg["total_refunded"]
+        remaining_refundable = orig_payment.amount - already_refunded
+
+        if remaining_refundable <= Decimal("0.00") or amount_dec > remaining_refundable:
+            raise ValidationError({
+                "amount": f"Refund amount exceeds remaining refundable balance ({remaining_refundable:.2f})."
+            })
+
+        try:
+            with transaction.atomic():
+                refund_payment = Payment.objects.create(
+                    hospital_id=hospital_id,
+                    invoice=invoice,
+                    account=account,
+                    received_by_hospital_user_id=actor_uuid,
+                    refunded_payment=orig_payment,
+                    amount=amount_dec,
+                    method=effective_method,
+                    kind=PaymentKind.REFUND,
+                    status=PaymentStatus.COMPLETED,
+                    reference_no=reference_no or "",
+                    idempotency_key=clean_key,
+                    paid_at=effective_paid_at,
+                )
+        except IntegrityError:
+            existing = Payment.objects.select_for_update().get(
+                hospital_id=hospital_id,
+                idempotency_key=clean_key,
+            )
+            if (
+                existing.kind != PaymentKind.REFUND
+                or str(existing.refunded_payment_id) != str(orig_payment.id)
+                or str(existing.account_id) != str(account.id)
+                or existing.amount != amount_dec
+                or existing.method != effective_method
+            ):
+                raise ValidationError({
+                    "idempotency_key": "Idempotency key already used for a different refund or payment."
+                })
+            return existing, False
+
+        tx_desc = (description or "").strip() or (
+            f"Confirmed refund for payment {orig_payment.id} on invoice {invoice.invoice_number}"
+        )
+        Transaction.objects.create(
+            hospital_id=hospital_id,
+            account=account,
+            payment=refund_payment,
+            transaction_type=TransactionType.REFUND,
+            amount=amount_dec,
+            transaction_date=effective_paid_at.date(),
+            description=tx_desc,
+        )
+
+        recalculate_invoice_settlement(invoice)
+
+    return refund_payment, True
+
+
+@transaction.atomic
+def void_invoice(
+    *,
+    hospital_id,
+    invoice_id,
+    void_reason: str,
+    voided_by_hospital_user_id,
+) -> Invoice:
+    """
+    Voids a DRAFT or ISSUED invoice with zero amount_paid and no completed payments.
+    Marks ACTIVE InvoiceItems as VOIDED so operational sources can be re-billed if needed,
+    preserving all historical financial records.
+    """
+    hospital_id = normalize_hospital_uuid(hospital_id)
+    cleaned_reason = (void_reason or "").strip()
+    if not cleaned_reason:
+        raise ValidationError({"void_reason": "A void reason is required."})
+
+    if not voided_by_hospital_user_id:
+        raise ValidationError({"voided_by_hospital_user_id": "Actor user ID is required."})
+    try:
+        actor_uuid = uuid.UUID(str(voided_by_hospital_user_id))
+    except (ValueError, TypeError, AttributeError):
+        raise ValidationError({"voided_by_hospital_user_id": "Invalid actor user UUID."})
+
+    with accounting_rls_context(hospital_id):
+        invoice = (
+            Invoice.objects.select_for_update()
+            .filter(id=invoice_id, hospital_id=hospital_id)
+            .first()
+        )
+        if not invoice:
+            raise ValidationError({"invoice_id": "Invoice was not found in this hospital."})
+        if invoice.status == InvoiceStatus.VOIDED:
+            raise ValidationError({"status": "Invoice is already voided."})
+        if invoice.status not in (InvoiceStatus.DRAFT, InvoiceStatus.ISSUED):
+            raise ValidationError({
+                "status": f"Cannot void an invoice with status '{invoice.status}'. Only draft or issued unpaid invoices can be voided."
+            })
+
+        has_completed_payment = Payment.objects.filter(
+            hospital_id=hospital_id,
+            invoice=invoice,
+            kind=PaymentKind.PAYMENT,
+            status=PaymentStatus.COMPLETED,
+        ).exists()
+        if has_completed_payment or invoice.amount_paid != Decimal("0.00"):
+            raise ValidationError({
+                "status": "Cannot void an invoice with recorded payments."
+            })
+
+        InvoiceItem.objects.filter(
+            hospital_id=hospital_id,
+            invoice=invoice,
+            status=InvoiceItemStatus.ACTIVE,
+        ).update(status=InvoiceItemStatus.VOIDED)
+
+        invoice.status = InvoiceStatus.VOIDED
+        invoice.void_reason = cleaned_reason
+        invoice.voided_by_hospital_user_id = actor_uuid
+        invoice.voided_at = timezone.now()
+        invoice.save(update_fields=["status", "void_reason", "voided_by_hospital_user_id", "voided_at"])
+
+    return invoice
     return invoice, created_items

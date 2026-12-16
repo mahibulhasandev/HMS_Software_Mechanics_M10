@@ -628,6 +628,119 @@ class WorkflowOrchestrator:
 
     @staticmethod
     @transaction.atomic
+    def checkout_visit(
+        patient_visit_id,
+        *,
+        actor_user=None,
+        actor_employee=None,
+        reason: str = "Clinic checkout completed.",
+    ) -> PatientVisit:
+        """
+        Receptionist-controlled explicit clinic checkout gate.
+        Canonical lock ordering: WorkflowInstance -> PatientVisit -> WorkflowTask -> Accounting RLS.
+        Blocks checkout if any required clinical/billing task is incomplete or if active
+        visit invoices remain unsettled (unless billing was audit-overridden).
+        Completes CLINIC_CHECKOUT and delegates final visit completion to try_complete_visit().
+        """
+        from apps.accounting.rls import accounting_rls_context
+        from apps.accounting.services import _is_visit_billing_settled
+
+        workflow = (
+            WorkflowInstance.objects.select_for_update()
+            .filter(patient_visit_id=patient_visit_id)
+            .first()
+        )
+        visit = PatientVisit.objects.select_for_update().get(pk=patient_visit_id)
+
+        if visit.status == PatientVisit.Status.CANCELLED:
+            raise ValidationError({"status": "Cannot checkout a cancelled patient visit."})
+        if visit.status == PatientVisit.Status.COMPLETED:
+            raise ValidationError({"status": "Patient visit is already checked out and completed."})
+
+        if workflow is None:
+            raise ValidationError({"workflow": "No active workflow exists for this patient visit."})
+        if workflow.status == WorkflowInstance.Status.CANCELLED:
+            raise ValidationError({"workflow": "Cannot checkout a cancelled workflow."})
+        if workflow.status == WorkflowInstance.Status.COMPLETED:
+            raise ValidationError({"status": "Patient visit workflow is already completed."})
+
+        tasks = list(
+            WorkflowTask.objects.select_for_update()
+            .filter(workflow=workflow)
+            .order_by("id")
+        )
+
+        checkout_task = next(
+            (t for t in tasks if t.task_type == WorkflowTask.TaskType.CLINIC_CHECKOUT),
+            None,
+        )
+        if checkout_task is None:
+            checkout_task, _ = WorkflowOrchestrator.create_task(
+                workflow=workflow,
+                department_type=DepartmentType.CLINICAL,
+                task_type=WorkflowTask.TaskType.CLINIC_CHECKOUT,
+                idempotency_key=f"clinic_checkout:{visit.id}",
+                title=f"Clinic Checkout - {visit.patient.full_name}",
+                is_required=True,
+                initial_status=WorkflowTask.Status.READY,
+            )
+            checkout_task = WorkflowTask.objects.select_for_update().get(pk=checkout_task.pk)
+        elif checkout_task.status == WorkflowTask.Status.COMPLETED:
+            raise ValidationError({"status": "Clinic checkout has already been completed for this visit."})
+
+        incomplete_states = {
+            WorkflowTask.Status.PENDING,
+            WorkflowTask.Status.READY,
+            WorkflowTask.Status.IN_PROGRESS,
+            WorkflowTask.Status.BLOCKED,
+            WorkflowTask.Status.FAILED,
+        }
+        billing_task = None
+        for t in tasks:
+            if t.id == checkout_task.id:
+                continue
+            if t.task_type == WorkflowTask.TaskType.BILLING_SETTLEMENT:
+                billing_task = t
+            if t.status in incomplete_states:
+                raise ValidationError({
+                    "tasks": f"Cannot checkout while '{t.title or t.task_type}' is '{t.status}'."
+                })
+            if t.status == WorkflowTask.Status.CANCELLED and t.is_required:
+                has_audit_override = t.override_approved and WorkflowTransition.objects.filter(
+                    workflow=workflow,
+                    task=t,
+                    to_status=WorkflowTask.Status.CANCELLED,
+                    is_override=True,
+                ).exists()
+                if not has_audit_override:
+                    raise ValidationError({
+                        "tasks": f"Cannot checkout while required task '{t.title or t.task_type}' is cancelled."
+                    })
+
+        billing_overridden = (
+            billing_task is not None
+            and billing_task.status == WorkflowTask.Status.CANCELLED
+            and billing_task.override_approved
+        )
+        if not billing_overridden:
+            with accounting_rls_context(visit.hospital_id):
+                if not _is_visit_billing_settled(visit.hospital_id, visit.id):
+                    raise ValidationError({
+                        "billing": "Cannot checkout while visit invoices remain unpaid, unissued, or missing."
+                    })
+
+        WorkflowOrchestrator.complete_task(
+            checkout_task.id,
+            actor_user=actor_user,
+            actor_employee=actor_employee,
+            reason=reason,
+            check_completion=True,
+        )
+        visit.refresh_from_db()
+        return visit
+
+    @staticmethod
+    @transaction.atomic
     def handle_event(
         *,
         hospital_id,

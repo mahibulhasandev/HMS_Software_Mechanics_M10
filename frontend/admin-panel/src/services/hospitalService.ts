@@ -16,8 +16,37 @@ const ENDPOINTS = {
   platformHospitalDetail: (id: string) => `${API_BASE}/api/platform/hospitals/${id}/`,
   activateHospital: (id: string) => `${API_BASE}/api/platform/hospitals/${id}/activate/`,
   suspendHospital: (id: string) => `${API_BASE}/api/platform/hospitals/${id}/suspend/`,
+  assignHospitalAdmin: (id: string) => `${API_BASE}/api/platform/hospitals/${id}/assign-admin/`,
   hospitalProfile: `${API_BASE}/api/admin/hospital-profile/`,
 } as const;
+
+export interface AssignInitialAdminPayload {
+  first_name: string;
+  last_name?: string;
+  email?: string | null;
+  phone?: string | null;
+  password: string;
+  employee_id: string;
+  designation?: string;
+}
+
+export interface AssignInitialAdminResponse {
+  message: string;
+  employee: {
+    id: string;
+    employee_id: string;
+    role: string;
+    designation: string;
+    approval_status: string;
+    employment_status: string;
+    user_details?: {
+      id: string;
+      email: string | null;
+      phone: string | null;
+      full_name: string;
+    };
+  };
+}
 
 export class HospitalServiceError extends Error {
   fieldErrors?: ServiceValidationError['fieldErrors'];
@@ -233,6 +262,45 @@ export const hospitalService = {
   async suspendHospital(id: string): Promise<HospitalActionResponse> {
     return requestJson<HospitalActionResponse>(ENDPOINTS.suspendHospital(id), {
       method: 'POST',
+    });
+  },
+
+  async assignInitialAdmin(
+    id: string,
+    payload: AssignInitialAdminPayload
+  ): Promise<AssignInitialAdminResponse> {
+    return requestJson<AssignInitialAdminResponse>(ENDPOINTS.assignHospitalAdmin(id), {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getHospitalAdminProfile(
+    hospitalId: string,
+    options: RequestOptions = {}
+  ): Promise<Hospital> {
+    return requestJson<Hospital>(ENDPOINTS.hospitalProfile, {
+      method: 'GET',
+      headers: { 'X-Hospital-ID': hospitalId },
+      signal: options.signal,
+    });
+  },
+
+  async updateHospitalAdminProfile(
+    hospitalId: string,
+    payload: HospitalProfileUpdatePayload
+  ): Promise<HospitalActionResponse> {
+    const safePayload: HospitalProfileUpdatePayload = {
+      name: payload.name.trim(),
+      address: payload.address.trim(),
+      phone: payload.phone.trim(),
+      email: payload.email.trim(),
+      timezone: payload.timezone.trim(),
+    };
+    return requestJson<HospitalActionResponse>(ENDPOINTS.hospitalProfile, {
+      method: 'PATCH',
+      headers: { 'X-Hospital-ID': hospitalId },
+      body: JSON.stringify(safePayload),
     });
   },
 };

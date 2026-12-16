@@ -39,6 +39,8 @@ class PrescriptionItemInline(admin.TabularInline):
         "quantity",
         "instructions",
         "medicine_id",
+        "manual_medicine_name",
+        "manual_medicine_details",
         "hospital",
     )
     autocomplete_fields = ("hospital",)
@@ -454,6 +456,7 @@ class PrescriptionItemAdmin(BaseHospitalScopedAdmin):
         "prescription",
         "hospital",
         "medicine_id",
+        "manual_medicine_name",
     )
     list_filter = (
         "hospital",

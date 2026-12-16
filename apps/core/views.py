@@ -89,7 +89,7 @@ class LoginView(APIView):
             user=user,
             approval_status=ApprovalStatus.APPROVED,
             employment_status=EmploymentStatus.ACTIVE,
-        ).values("hospital_id", "hospital__name", "role", "designation")
+        ).values("id", "hospital_id", "hospital__name", "role", "designation")
 
         return Response(
             {

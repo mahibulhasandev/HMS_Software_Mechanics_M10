@@ -364,8 +364,8 @@ class PrescriptionAndItemAPITests(TestCase):
         self.assertEqual(res.data["medicine_name"], "Amoxicillin 500mg")
         self.assertEqual(res.data["medicine_generic_name"], "Amoxicillin")
 
-    def test_prescription_item_without_pharmacy_medicine(self):
-        """Prescription item can be created without a medicine_id for custom or non-formulary entries."""
+    def test_manual_medicine_prescription_item(self):
+        """A non-catalog medicine is stored as manual prescription text."""
         prescription = Prescription.objects.create(
             hospital=self.hospital_a,
             consultation=self.consultation1,
@@ -375,6 +375,8 @@ class PrescriptionAndItemAPITests(TestCase):
         payload = {
             "hospital": str(self.hospital_a.id),
             "prescription": str(prescription.id),
+            "manual_medicine_name": "Herbal cough syrup",
+            "manual_medicine_details": "Use the locally supplied preparation",
             "dosage": "5 ml",
             "frequency": "Three times daily",
             "duration_days": 5,
@@ -386,6 +388,32 @@ class PrescriptionAndItemAPITests(TestCase):
         )
         self.assertEqual(res.status_code, status.HTTP_201_CREATED)
         self.assertIsNone(res.data["medicine_id"])
+        self.assertEqual(res.data["manual_medicine_name"], "Herbal cough syrup")
+
+    def test_prescription_item_requires_catalog_or_manual_medicine(self):
+        prescription = Prescription.objects.create(
+            hospital=self.hospital_a, consultation=self.consultation1,
+        )
+        self.client.force_login(self.user_doc1)
+        url = "/api/clinic/prescription-items/"
+        base = {
+            "hospital": str(self.hospital_a.id),
+            "prescription": str(prescription.id),
+            "dosage": "1 tab", "frequency": "OD", "duration_days": 5,
+            "quantity": 5,
+        }
+        missing = self.client.post(url, base, format="json", HTTP_X_HOSPITAL_ID=str(self.hospital_a.id))
+        self.assertEqual(missing.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("manual_medicine_name", missing.data)
+
+        conflicting = {
+            **base,
+            "medicine_id": str(self.medicine_a1.id),
+            "manual_medicine_name": "Different medicine",
+        }
+        response = self.client.post(url, conflicting, format="json", HTTP_X_HOSPITAL_ID=str(self.hospital_a.id))
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("manual_medicine_name", response.data)
 
     def test_consultation_detail_includes_nested_prescriptions(self):
         """ConsultationSerializer correctly includes nested prescriptions and items."""

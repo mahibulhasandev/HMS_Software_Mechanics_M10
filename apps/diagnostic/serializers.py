@@ -103,19 +103,36 @@ class DiagnosticTestSerializer(serializers.ModelSerializer):
 
 
 class TestOrderItemSerializer(serializers.ModelSerializer):
-    test_name = serializers.CharField(source="diagnostic_test.name", read_only=True)
-    test_code = serializers.CharField(source="diagnostic_test.test_code", read_only=True)
+    test_name = serializers.SerializerMethodField(read_only=True)
+    test_code = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = TestOrderItem
         fields = [
             "id", "hospital_id", "test_order", "diagnostic_test",
-            "test_name", "test_code", "processed_by_hospital_user_id",
+            "manual_test_name", "manual_test_details", "test_name", "test_code",
+            "processed_by_hospital_user_id",
             "price_at_order", "status", "sample_collected_at",
         ]
-        read_only_fields = ["id", "test_name", "test_code", "price_at_order"]
+        read_only_fields = [
+            "id", "test_name", "test_code", "processed_by_hospital_user_id",
+            "price_at_order", "sample_collected_at",
+        ]
+
+    def get_test_name(self, obj):
+        return obj.diagnostic_test.name if obj.diagnostic_test_id else obj.manual_test_name
+
+    def get_test_code(self, obj):
+        return obj.diagnostic_test.test_code if obj.diagnostic_test_id else ""
+
+    def validate_manual_test_name(self, value):
+        return value.strip()
 
     def validate(self, attrs):
+        if self.instance is None and attrs.get("status", TestOrderItem.Status.ORDERED) != TestOrderItem.Status.ORDERED:
+            raise serializers.ValidationError({
+                "status": "New diagnostic test items must start in the ordered state."
+            })
         hospital_id = attrs.get("hospital_id", getattr(self.instance, "hospital_id", None))
         if self.instance and "hospital_id" in attrs and attrs["hospital_id"] != self.instance.hospital_id:
             raise serializers.ValidationError({
@@ -124,6 +141,16 @@ class TestOrderItemSerializer(serializers.ModelSerializer):
 
         order = attrs.get("test_order", getattr(self.instance, "test_order", None))
         test = attrs.get("diagnostic_test", getattr(self.instance, "diagnostic_test", None))
+        manual_name = attrs.get("manual_test_name", getattr(self.instance, "manual_test_name", ""))
+        manual_details = attrs.get("manual_test_details", getattr(self.instance, "manual_test_details", ""))
+        if bool(test) == bool(manual_name.strip()):
+            raise serializers.ValidationError({
+                "diagnostic_test": "Provide exactly one of diagnostic_test or manual_test_name."
+            })
+        if test and manual_details.strip():
+            raise serializers.ValidationError({
+                "manual_test_details": "Manual test details cannot be combined with a catalog test."
+            })
         if hospital_id and order and order.hospital_id != hospital_id:
             raise serializers.ValidationError({
                 "test_order": "Test order does not belong to this hospital."
@@ -139,7 +166,8 @@ class TestOrderItemSerializer(serializers.ModelSerializer):
         return attrs
 
     def create(self, validated_data):
-        validated_data["price_at_order"] = validated_data["diagnostic_test"].price
+        test = validated_data.get("diagnostic_test")
+        validated_data["price_at_order"] = test.price if test else None
         instance = TestOrderItem(**validated_data)
         instance.full_clean()
         instance.save()
@@ -148,6 +176,7 @@ class TestOrderItemSerializer(serializers.ModelSerializer):
     def update(self, instance, validated_data):
         for key, value in validated_data.items():
             setattr(instance, key, value)
+        instance.price_at_order = instance.diagnostic_test.price if instance.diagnostic_test_id else None
         instance.full_clean()
         instance.save()
         return instance
@@ -174,6 +203,25 @@ class TestOrderSerializer(serializers.ModelSerializer):
         if self.instance and "hospital_id" in attrs and attrs["hospital_id"] != self.instance.hospital_id:
             raise serializers.ValidationError({
                 "hospital_id": "Changing hospital ownership is not allowed."
+            })
+
+        target_status = attrs.get("status", getattr(self.instance, "status", TestOrder.Status.PENDING))
+        if self.instance is None and target_status != TestOrder.Status.PENDING:
+            raise serializers.ValidationError({
+                "status": "New diagnostic orders must start in the pending state."
+            })
+        if self.instance and target_status != self.instance.status:
+            if self.instance.status in (TestOrder.Status.COMPLETED, TestOrder.Status.CANCELLED):
+                raise serializers.ValidationError({"status": "A terminal order cannot change status."})
+            if target_status != TestOrder.Status.CANCELLED:
+                raise serializers.ValidationError({
+                    "status": "Order status is derived from its items; cancel the order or update its items."
+                })
+            if self.instance.status == TestOrder.Status.CANCELLED:
+                raise serializers.ValidationError({"status": "A cancelled order cannot be reopened."})
+        if self.instance and "status" in attrs and target_status == TestOrder.Status.COMPLETED:
+            raise serializers.ValidationError({
+                "status": "Complete the required order items to complete the diagnostic order."
             })
 
         patient = attrs.get("patient", getattr(self.instance, "patient", None))

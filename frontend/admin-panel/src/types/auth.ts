@@ -48,6 +48,7 @@ export type PortalKey =
   | 'platform'
   | 'hospital'
   | 'doctor'
+  | 'doctors'
   | 'clinic'
   | 'patients'
   | 'diagnostic'

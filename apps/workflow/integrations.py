@@ -171,9 +171,14 @@ def on_consultation_completed(consultation, *, actor_user=None, actor_employee=N
             if sib_task.status in (WorkflowTask.Status.PENDING, WorkflowTask.Status.READY):
                 WorkflowOrchestrator.start_task(sib_task.id, assigned_employee=sib_doc_emp)
 
+        # A prescription is only a Pharmacy work item when it contains at least
+        # one medicine item. Doctor Portal may create an empty Prescription as
+        # the source reference for a diagnostic-only order; keep that record but
+        # do not create a required, undispensable Pharmacy task for it.
         prescriptions = Prescription.objects.select_related("consultation").filter(
-            consultation__patient_visit_id=workflow.patient_visit_id
-        )
+            consultation__patient_visit_id=workflow.patient_visit_id,
+            items__isnull=False,
+        ).distinct()
         for rx in prescriptions:
             if rx.consultation.patient_visit_id == workflow.patient_visit_id:
                 WorkflowOrchestrator.create_task(
@@ -219,6 +224,18 @@ def on_consultation_completed(consultation, *, actor_user=None, actor_employee=N
             task_type=WorkflowTask.TaskType.BILLING_SETTLEMENT,
             idempotency_key=f"billing_settlement:{workflow.patient_visit_id}",
             title=f"Billing Settlement - {workflow.patient.full_name}",
+            is_required=True,
+            reference_model="",
+            reference_id=None,
+            initial_status=WorkflowTask.Status.READY,
+        )
+
+        WorkflowOrchestrator.create_task(
+            workflow=workflow,
+            department_type=DepartmentType.CLINICAL,
+            task_type=WorkflowTask.TaskType.CLINIC_CHECKOUT,
+            idempotency_key=f"clinic_checkout:{workflow.patient_visit_id}",
+            title=f"Clinic Checkout - {workflow.patient.full_name}",
             is_required=True,
             reference_model="",
             reference_id=None,

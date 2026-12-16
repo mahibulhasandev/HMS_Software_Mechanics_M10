@@ -1,6 +1,7 @@
+import type { EmployeeRole } from './auth';
 export * from './hospital';
 
-export type UserRole = 'PLATFORM_SUPER_ADMIN' | 'HOSPITAL_ADMIN';
+export type UserRole = 'PLATFORM_SUPER_ADMIN' | 'HOSPITAL_ADMIN' | EmployeeRole;
 
 export interface UserProfile {
   name: string;

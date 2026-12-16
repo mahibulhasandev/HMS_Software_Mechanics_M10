@@ -384,6 +384,26 @@ class EndToEndPatientJourneyTests(TestCase):
         bill_task.refresh_from_db()
         wf = WorkflowInstance.objects.get(patient_visit=visit)
         self.assertEqual(bill_task.status, WorkflowTask.Status.COMPLETED)
+        # Explicit Clinic Checkout gate: visit stays in_progress until Receptionist checks out
+        self.assertEqual(wf.status, WorkflowInstance.Status.ACTIVE)
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+
+        # Unauthorized role (Doctor) cannot perform clinic checkout
+        self.client.force_authenticate(user=self.doc_user)
+        unauth_chk = self.client.post(f"/api/patient-visits/{visit.id}/checkout/", **headers)
+        self.assertEqual(unauth_chk.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Receptionist performs explicit Clinic Checkout
+        self.client.force_authenticate(user=self.rec_user)
+        co_res = self.client.post(f"/api/patient-visits/{visit.id}/checkout/", **headers)
+        self.assertEqual(co_res.status_code, status.HTTP_200_OK, co_res.data)
+
+        # Duplicate checkout is rejected
+        dup_co = self.client.post(f"/api/patient-visits/{visit.id}/checkout/", **headers)
+        self.assertEqual(dup_co.status_code, status.HTTP_400_BAD_REQUEST)
+
+        visit.refresh_from_db()
+        wf.refresh_from_db()
         self.assertEqual(wf.status, WorkflowInstance.Status.COMPLETED)
         self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
 
@@ -455,6 +475,12 @@ class EndToEndPatientJourneyTests(TestCase):
         )
         post_consultation_to_invoice(consultation_id=cons_id, invoice_id=inv.id, department_id=self.clinical_dept.id)
         inv = issue_invoice(invoice_id=inv.id, hospital_id=self.hospital.id)
+
+        # Checkout blocked while invoice is unpaid
+        self.client.force_authenticate(user=self.rec_user)
+        blocked_co = self.client.post(f"/api/patient-visits/{visit_id}/checkout/", **headers)
+        self.assertEqual(blocked_co.status_code, status.HTTP_400_BAD_REQUEST)
+
         record_invoice_payment(
             hospital_id=self.hospital.id,
             invoice_id=inv.id,
@@ -464,4 +490,134 @@ class EndToEndPatientJourneyTests(TestCase):
             received_by_hospital_user_id=self.cashier_emp.id,
             idempotency_key="direct-pay-1",
         )
+        self.assertEqual(PatientVisit.objects.get(id=visit_id).status, PatientVisit.Status.IN_PROGRESS)
+
+        co_ok = self.client.post(f"/api/patient-visits/{visit_id}/checkout/", **headers)
+        self.assertEqual(co_ok.status_code, status.HTTP_200_OK, co_ok.data)
         self.assertEqual(PatientVisit.objects.get(id=visit_id).status, PatientVisit.Status.COMPLETED)
+
+    def test_checkout_permissions_hospital_context_and_due_policy(self):
+        from unittest.mock import patch
+        from rest_framework.test import APIRequestFactory
+        from apps.hospitals.models import Hospital
+        from apps.patients.permissions import CanCheckoutPatientVisit
+
+        other_hospital = Hospital.objects.create(
+            registration_number="HOSP-E2E-OTHER",
+            name="Other Hospital",
+            address="Chattogram",
+            phone="01711000099",
+        )
+        patient = Patient.objects.create(
+            hospital=self.hospital,
+            patient_number="PAT-E2E-CHK-PERM",
+            first_name="Perm",
+            last_name="Check",
+            gender="male",
+            phone="01711000077",
+        )
+        appt = Appointment.objects.create(
+            hospital=self.hospital,
+            doctor=self.doctor,
+            patient=patient,
+            appointment_date=timezone.localdate(),
+            appointment_time=datetime.time(15, 0),
+            status=Appointment.Status.CONFIRMED,
+        )
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital.id)}
+        self.client.force_authenticate(user=self.rec_user)
+        chk = self.client.post(f"/api/clinic/appointments/{appt.id}/check-in/", **headers)
+        visit_id = chk.data["patient_visit"]["id"]
+        visit = PatientVisit.objects.get(id=visit_id)
+
+        self.client.force_authenticate(user=self.doc_user)
+        cons_res = self.client.post(
+            "/api/clinic/consultations/",
+            {
+                "hospital": str(self.hospital.id),
+                "doctor": str(self.doctor.id),
+                "patient_visit": visit_id,
+                "appointment": str(appt.id),
+                "complaints": "Checkout permission check",
+            },
+            format="json",
+            **headers,
+        )
+        cons_id = cons_res.data["id"]
+        self.client.post(f"/api/clinic/consultations/{cons_id}/complete/", **headers)
+
+        inv = create_visit_invoice(
+            hospital_id=self.hospital.id,
+            patient_visit_id=visit_id,
+            created_by_hospital_user_id=self.cashier_emp.id,
+        )
+        post_consultation_to_invoice(
+            consultation_id=cons_id,
+            invoice_id=inv.id,
+            department_id=self.clinical_dept.id,
+        )
+        inv = issue_invoice(invoice_id=inv.id, hospital_id=self.hospital.id)
+
+        # Partial payment leaves invoice PARTIALLY_PAID -> existing due policy blocks checkout
+        record_invoice_payment(
+            hospital_id=self.hospital.id,
+            invoice_id=inv.id,
+            account_id=self.cash_account.id,
+            amount=Decimal("200.00"),
+            method="cash",
+            received_by_hospital_user_id=self.cashier_emp.id,
+            idempotency_key="chk-perm-partial",
+        )
+        self.client.force_authenticate(user=self.rec_user)
+        partial_co = self.client.post(f"/api/patient-visits/{visit_id}/checkout/", **headers)
+        self.assertEqual(partial_co.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Settle remaining balance -> ready for checkout
+        record_invoice_payment(
+            hospital_id=self.hospital.id,
+            invoice_id=inv.id,
+            account_id=self.cash_account.id,
+            amount=Decimal("300.00"),
+            method="cash",
+            received_by_hospital_user_id=self.cashier_emp.id,
+            idempotency_key="chk-perm-final",
+        )
+
+        # 1. Superuser without X-Hospital-ID -> denied (403)
+        superuser = User.objects.create_superuser(email="super.chk@hms.org", password="Password123!")
+        self.client.force_authenticate(user=superuser)
+        no_hdr = self.client.post(f"/api/patient-visits/{visit_id}/checkout/")
+        self.assertEqual(no_hdr.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 2. Superuser with mismatched X-Hospital-ID -> denied (404 from queryset + False on object perm)
+        wrong_hdr = self.client.post(
+            f"/api/patient-visits/{visit_id}/checkout/",
+            HTTP_X_HOSPITAL_ID=str(other_hospital.id),
+        )
+        self.assertIn(wrong_hdr.status_code, (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND))
+        factory = APIRequestFactory()
+        req_mismatch = factory.post(
+            f"/api/patient-visits/{visit_id}/checkout/",
+            HTTP_X_HOSPITAL_ID=str(other_hospital.id),
+        )
+        req_mismatch.user = superuser
+        req_mismatch.query_params = {}
+        self.assertFalse(CanCheckoutPatientVisit().has_object_permission(req_mismatch, None, visit))
+
+        # 3. Generic staff user without Employee role -> denied (403); Employee unavailable -> fail closed
+        staff_user = User.objects.create_user(email="staff.chk@hms.org", password="Password123!", is_staff=True)
+        self.client.force_authenticate(user=staff_user)
+        staff_res = self.client.post(f"/api/patient-visits/{visit_id}/checkout/", **headers)
+        self.assertEqual(staff_res.status_code, status.HTTP_403_FORBIDDEN)
+        with patch("apps.patients.permissions.get_employee_model_and_enums", return_value=(None, None, None, None)):
+            req_staff = factory.post(f"/api/patient-visits/{visit_id}/checkout/", **headers)
+            req_staff.user = staff_user
+            req_staff.query_params = {}
+            self.assertFalse(CanCheckoutPatientVisit().has_permission(req_staff, None))
+
+        # 4. Authorized receptionist -> allowed (200) & completes PatientVisit via try_complete_visit()
+        self.client.force_authenticate(user=self.rec_user)
+        ok_res = self.client.post(f"/api/patient-visits/{visit_id}/checkout/", **headers)
+        self.assertEqual(ok_res.status_code, status.HTTP_200_OK, ok_res.data)
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)

@@ -1,6 +1,8 @@
 import uuid
 from decimal import Decimal
 from django.db import models
+from django.db.models import ProtectedError
+from django.utils.dateparse import parse_date
 from rest_framework import viewsets, status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import action
@@ -38,9 +40,59 @@ from apps.pharmacy.serializers import (
 from apps.pharmacy.services import (
     dispense_prescription,
     get_prescription_dispensing_summary,
+    receive_medicine_batch,
 )
 from apps.clinic.models import Prescription, PrescriptionItem
 from apps.patients.permissions import get_active_employee_for_hospital, get_employee_model_and_enums
+
+
+class BasePharmacyCatalogViewSet(viewsets.ModelViewSet):
+    """Shared hospital-scoped CRUD base for pharmacy catalog entities."""
+    authentication_classes = [SessionAuthentication]
+    permission_classes = [IsAuthenticated, IsPharmacyStaff]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        hospital_id = get_hospital_id_from_request(self.request, self)
+        if self.request.user.is_superuser:
+            return qs.filter(hospital_id=hospital_id) if hospital_id else qs
+        if not hospital_id:
+            return qs.none()
+        return qs.filter(hospital_id=hospital_id)
+
+    def perform_create(self, serializer):
+        hospital_id = get_hospital_id_from_request(self.request, self)
+        if not hospital_id:
+            raise ValidationError({"hospital": "Hospital context is required."})
+        target_hospital = serializer.validated_data.get("hospital")
+        if target_hospital and str(target_hospital.id) != hospital_id:
+            raise ValidationError({"hospital": "Hospital must match the active hospital context."})
+        serializer.save(hospital_id=hospital_id)
+
+    def perform_update(self, serializer):
+        instance = serializer.instance
+        target_hospital = serializer.validated_data.get("hospital")
+        if target_hospital and str(target_hospital.id) != str(instance.hospital_id):
+            raise ValidationError({"hospital": "Changing hospital ownership is not allowed."})
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        try:
+            instance.delete()
+        except ProtectedError:
+            raise ValidationError({
+                "detail": "Cannot delete this record because related pharmacy records exist."
+            })
+
+
+class MedicineCategoryViewSet(BasePharmacyCatalogViewSet):
+    queryset = MedicineCategory.objects.all()
+    serializer_class = MedicineCategorySerializer
+
+
+class SupplierViewSet(BasePharmacyCatalogViewSet):
+    queryset = Supplier.objects.all()
+    serializer_class = SupplierSerializer
 
 
 class MedicineViewSet(viewsets.ModelViewSet):
@@ -69,9 +121,15 @@ class MedicineViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         hospital_id = get_hospital_id_from_request(self.request, self)
         target_hospital = serializer.validated_data.get("hospital")
-        if not target_hospital and not hospital_id:
+        if not hospital_id:
             raise ValidationError({"hospital": "Hospital is required."})
-        serializer.save()
+        if target_hospital and str(target_hospital.id) != hospital_id:
+            raise ValidationError({"hospital": "Hospital must match the active hospital context."})
+        for relation in ("category", "manufacturer"):
+            related = serializer.validated_data.get(relation)
+            if related and str(related.hospital_id) != hospital_id:
+                raise ValidationError({relation: "Selected record must belong to the active hospital."})
+        serializer.save(hospital_id=hospital_id)
 
 
 class MedicineBatchViewSet(viewsets.ModelViewSet):
@@ -102,6 +160,41 @@ class MedicineBatchViewSet(viewsets.ModelViewSet):
         return qs
 
     def perform_create(self, serializer):
+        hospital_id = get_hospital_id_from_request(self.request, self)
+        if not hospital_id:
+            raise ValidationError({"hospital": "Hospital context is required."})
+        target_hospital = serializer.validated_data.get("hospital")
+        if target_hospital and str(target_hospital.id) != hospital_id:
+            raise ValidationError({"hospital": "Hospital must match the active hospital context."})
+        v = serializer.validated_data
+        batch = receive_medicine_batch(
+            hospital_id=hospital_id,
+            medicine=v.get("medicine"),
+            supplier=v.get("supplier"),
+            batch_number=v.get("batch_number", ""),
+            manufacturing_date=v.get("manufacturing_date"),
+            expiry_date=v.get("expiry_date"),
+            quantity_received=v.get("quantity_received"),
+            quantity_available=v.get("quantity_available"),
+            purchase_price=v.get("purchase_price"),
+            selling_price=v.get("selling_price"),
+        )
+        serializer.instance = batch
+
+    def perform_update(self, serializer):
+        instance = serializer.instance
+        v = serializer.validated_data
+        if "hospital" in v and str(v["hospital"].id) != str(instance.hospital_id):
+            raise ValidationError({"hospital": "Changing hospital ownership is not allowed."})
+        if "medicine" in v and v["medicine"].id != instance.medicine_id:
+            raise ValidationError({"medicine": "Changing batch medicine is not allowed."})
+        if "quantity_received" in v and v["quantity_received"] != instance.quantity_received:
+            raise ValidationError({"quantity_received": "Received quantity cannot be modified directly."})
+        if "quantity_available" in v and v["quantity_available"] != instance.quantity_available:
+            raise ValidationError({"quantity_available": "Available stock quantity cannot be modified directly."})
+        supplier = v.get("supplier")
+        if supplier and str(supplier.hospital_id) != str(instance.hospital_id):
+            raise ValidationError({"supplier": "Selected supplier must belong to the active hospital."})
         serializer.save()
 
 
@@ -169,6 +262,16 @@ class PharmacyPrescriptionViewSet(viewsets.ReadOnlyModelViewSet):
     authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsPharmacistOrAdmin]
 
+    @staticmethod
+    def _date_filter(query_params, name):
+        raw = query_params.get(name)
+        if raw is None:
+            return None
+        parsed = parse_date(raw)
+        if parsed is None:
+            raise ValidationError({name: "Use a valid date in YYYY-MM-DD format."})
+        return parsed
+
     def get_queryset(self):
         user = self.request.user
         qs = Prescription.objects.select_related(
@@ -204,6 +307,67 @@ class PharmacyPrescriptionViewSet(viewsets.ReadOnlyModelViewSet):
                 | models.Q(consultation__appointment__status="completed")
                 | models.Q(consultation__patient_visit__status="completed")
             )
+
+        # `date_from` / `date_to` filter prescription creation dates. The
+        # consultation-specific variants filter the linked PatientVisit date.
+        date_filters = (
+            ("date_from", "prescribed_at__date__gte"),
+            ("date_to", "prescribed_at__date__lte"),
+            ("prescription_date_from", "prescribed_at__date__gte"),
+            ("prescription_date_to", "prescribed_at__date__lte"),
+            ("consultation_date_from", "consultation__patient_visit__visit_date__date__gte"),
+            ("consultation_date_to", "consultation__patient_visit__visit_date__date__lte"),
+        )
+        parsed_dates = {}
+        for parameter, lookup in date_filters:
+            parsed = self._date_filter(self.request.query_params, parameter)
+            if parsed is not None:
+                qs = qs.filter(**{lookup: parsed})
+                parsed_dates[parameter] = parsed
+        for start_key, end_key in (
+            ("date_from", "date_to"),
+            ("prescription_date_from", "prescription_date_to"),
+            ("consultation_date_from", "consultation_date_to"),
+        ):
+            if parsed_dates.get(start_key) and parsed_dates.get(end_key) and parsed_dates[start_key] > parsed_dates[end_key]:
+                raise ValidationError({end_key: "Must be on or after the corresponding start date."})
+
+        dispensing_status = self.request.query_params.get("dispensing_status")
+        if dispensing_status:
+            valid_statuses = {"pending", "partially_dispensed", "fully_dispensed", "no_items"}
+            if dispensing_status not in valid_statuses:
+                raise ValidationError({"dispensing_status": f"Choose one of: {', '.join(sorted(valid_statuses))}."})
+
+            completed_items = MedicineSaleItem.objects.filter(
+                prescription_item__prescription_id=models.OuterRef("pk"),
+                sale__status=MedicineSale.Status.COMPLETED,
+            )
+            dispensed_for_item = MedicineSaleItem.objects.filter(
+                prescription_item_id=models.OuterRef("pk"),
+                sale__status=MedicineSale.Status.COMPLETED,
+            ).order_by().values("prescription_item_id").annotate(
+                total=models.Sum("quantity")
+            ).values("total")[:1]
+            incomplete_items = PrescriptionItem.objects.filter(
+                prescription_id=models.OuterRef("pk")
+            ).annotate(
+                _dispensed=models.Subquery(dispensed_for_item)
+            ).filter(
+                models.Q(_dispensed__isnull=True) | models.Q(_dispensed__lt=models.F("quantity"))
+            )
+            qs = qs.annotate(
+                _has_items=models.Exists(PrescriptionItem.objects.filter(prescription_id=models.OuterRef("pk"))),
+                _has_dispensed_items=models.Exists(completed_items),
+                _has_incomplete_items=models.Exists(incomplete_items),
+            )
+            if dispensing_status == "no_items":
+                qs = qs.filter(_has_items=False)
+            elif dispensing_status == "pending":
+                qs = qs.filter(_has_items=True, _has_dispensed_items=False)
+            elif dispensing_status == "partially_dispensed":
+                qs = qs.filter(_has_dispensed_items=True, _has_incomplete_items=True)
+            else:
+                qs = qs.filter(_has_items=True, _has_incomplete_items=False)
 
         return qs
 

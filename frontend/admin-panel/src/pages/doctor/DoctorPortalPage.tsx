@@ -1,11 +1,13 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  FileText,
   FlaskConical,
   Pill,
   Play,
   Plus,
   RefreshCw,
+  ShieldCheck,
   Stethoscope,
 } from 'lucide-react';
 import { DashboardLayout } from '../../components/layout/DashboardLayout';
@@ -47,7 +49,32 @@ interface DiagnosticTestOption {
   id: string;
   test_code: string;
   name: string;
-  price: string;
+  price: string | null;
+}
+
+interface DiagnosticItemDraft {
+  diagnostic_test?: string;
+  manual_test_name?: string;
+  manual_test_details?: string;
+  label: string;
+}
+
+interface DiagnosticReportSummary {
+  id: string;
+  test_order: string;
+  report_number: string;
+  summary: string;
+  status: 'draft' | 'ready_for_verification' | 'verified' | 'rejected';
+  verified_at: string | null;
+  released_at: string | null;
+  file_url: string;
+}
+
+interface DiagnosticOrderSummary {
+  id: string;
+  patient: string;
+  patient_name?: string;
+  visit_number?: string | null;
 }
 
 interface ConsultationDetail {
@@ -72,6 +99,8 @@ interface ConsultationDetail {
     items: Array<{
       id: string;
       medicine_name: string;
+      manual_medicine_name: string;
+      manual_medicine_details: string;
       dosage: string;
       frequency: string;
       duration_days: number;
@@ -102,7 +131,10 @@ export const DoctorPortalPage: React.FC = () => {
   const [diagnosisType, setDiagnosisType] = useState<'primary' | 'secondary' | 'provisional'>('primary');
 
   // Prescription Item form
+  const [medicineEntryMode, setMedicineEntryMode] = useState<'catalog' | 'manual'>('catalog');
   const [selectedMedicineId, setSelectedMedicineId] = useState('');
+  const [manualMedicineName, setManualMedicineName] = useState('');
+  const [manualMedicineDetails, setManualMedicineDetails] = useState('');
   const [dosage, setDosage] = useState('500mg');
   const [frequency, setFrequency] = useState('1-0-1');
   const [durationDays, setDurationDays] = useState(5);
@@ -110,7 +142,30 @@ export const DoctorPortalPage: React.FC = () => {
   const [medInstructions, setMedInstructions] = useState('After meals');
 
   // Diagnostic Test Order form
+  const [diagnosticEntryMode, setDiagnosticEntryMode] = useState<'catalog' | 'manual'>('catalog');
   const [selectedTestId, setSelectedTestId] = useState('');
+  const [manualTestName, setManualTestName] = useState('');
+  const [manualTestDetails, setManualTestDetails] = useState('');
+  const [pendingDiagnosticItems, setPendingDiagnosticItems] = useState<DiagnosticItemDraft[]>([]);
+  const [diagReports, setDiagReports] = useState<DiagnosticReportSummary[]>([]);
+  const [diagOrders, setDiagOrders] = useState<DiagnosticOrderSummary[]>([]);
+  const [verifyingReportId, setVerifyingReportId] = useState<string | null>(null);
+
+  const activeHospitalIdRef = useRef<string | null>(activeHospitalId);
+  const queueSeqRef = useRef(0);
+
+  useEffect(() => {
+    activeHospitalIdRef.current = activeHospitalId;
+    queueSeqRef.current += 1;
+    setQueue([]);
+    setDoctors([]);
+    setMedicines([]);
+    setDiagTests([]);
+    setDiagReports([]);
+    setDiagOrders([]);
+    setActiveConsultation(null);
+    setVerifyingReportId(null);
+  }, [activeHospitalId]);
 
   const loadQueue = useCallback(async () => {
     if (!activeHospitalId) {
@@ -118,23 +173,33 @@ export const DoctorPortalPage: React.FC = () => {
       setError('No active hospital selected.');
       return;
     }
+    const requestHospitalId = activeHospitalId;
+    const seq = ++queueSeqRef.current;
     setLoading(true);
     setError(null);
     try {
-      const [qRes, dRes, mRes, tRes] = await Promise.all([
-        apiFetch<QueueRow[]>('/api/clinic/doctor-queue/', { method: 'GET' }, { hospitalId: activeHospitalId }),
-        apiFetch<DoctorRecord[] | { results: DoctorRecord[] }>('/api/doctors/', { method: 'GET' }, { hospitalId: activeHospitalId }),
-        apiFetch<MedicineOption[] | { results: MedicineOption[] }>('/api/pharmacy/medicines/', { method: 'GET' }, { hospitalId: activeHospitalId }).catch(() => []),
-        apiFetch<DiagnosticTestOption[] | { results: DiagnosticTestOption[] }>('/api/diagnostic/diagnostic-tests/', { method: 'GET' }, { hospitalId: activeHospitalId }).catch(() => []),
+      const [qRes, dRes, mRes, tRes, repRes, ordRes] = await Promise.all([
+        apiFetch<QueueRow[]>('/api/clinic/doctor-queue/', { method: 'GET' }, { hospitalId: requestHospitalId }),
+        apiFetch<DoctorRecord[] | { results: DoctorRecord[] }>('/api/doctors/', { method: 'GET' }, { hospitalId: requestHospitalId }),
+        apiFetch<MedicineOption[] | { results: MedicineOption[] }>('/api/pharmacy/medicines/', { method: 'GET' }, { hospitalId: requestHospitalId }).catch(() => []),
+        apiFetch<DiagnosticTestOption[] | { results: DiagnosticTestOption[] }>('/api/diagnostic/diagnostic-tests/', { method: 'GET' }, { hospitalId: requestHospitalId }).catch(() => []),
+        apiFetch<DiagnosticReportSummary[] | { results: DiagnosticReportSummary[] }>('/api/diagnostic/diagnostic-reports/', { method: 'GET' }, { hospitalId: requestHospitalId }).catch(() => []),
+        apiFetch<DiagnosticOrderSummary[] | { results: DiagnosticOrderSummary[] }>('/api/diagnostic/test-orders/', { method: 'GET' }, { hospitalId: requestHospitalId }).catch(() => []),
       ]);
+      if (activeHospitalIdRef.current !== requestHospitalId || queueSeqRef.current !== seq) return;
       setQueue(qRes);
       setDoctors(unwrapList(dRes));
       setMedicines(unwrapList(mRes));
       setDiagTests(unwrapList(tRes));
+      setDiagReports(unwrapList(repRes));
+      setDiagOrders(unwrapList(ordRes));
     } catch (err) {
+      if (activeHospitalIdRef.current !== requestHospitalId || queueSeqRef.current !== seq) return;
       setError(err instanceof Error ? err.message : 'Failed to load doctor queue.');
     } finally {
-      setLoading(false);
+      if (activeHospitalIdRef.current === requestHospitalId && queueSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [activeHospitalId]);
 
@@ -163,7 +228,10 @@ export const DoctorPortalPage: React.FC = () => {
     [activeHospitalId]
   );
 
-  const myDoctor = doctors.find((d) => d.employee === activeEmployment?.id) ?? doctors[0];
+  const myDoctor =
+    activeEmployment?.role === 'doctor'
+      ? doctors.find((d) => d.employee === activeEmployment.id)
+      : (doctors.find((d) => d.employee === activeEmployment?.id) ?? doctors[0]);
 
   const handleStartConsultation = async (row: QueueRow) => {
     if (!activeHospitalId || !myDoctor) {
@@ -271,8 +339,17 @@ export const DoctorPortalPage: React.FC = () => {
 
   const handleAddPrescriptionItem = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeHospitalId || !activeConsultation || !selectedMedicineId) return;
+    if (!activeHospitalId || !activeConsultation) return;
+    if (medicineEntryMode === 'catalog' && !selectedMedicineId) {
+      setError('Select a catalog medicine.');
+      return;
+    }
+    if (medicineEntryMode === 'manual' && !manualMedicineName.trim()) {
+      setError('Enter a medicine name.');
+      return;
+    }
     setError(null);
+    setSuccess(null);
     try {
       const prescriptionId = await ensurePrescriptionId();
       await apiFetch(
@@ -282,7 +359,12 @@ export const DoctorPortalPage: React.FC = () => {
           body: JSON.stringify({
             hospital: activeHospitalId,
             prescription: prescriptionId,
-            medicine_id: selectedMedicineId,
+            ...(medicineEntryMode === 'catalog'
+              ? { medicine_id: selectedMedicineId }
+              : {
+                  manual_medicine_name: manualMedicineName.trim(),
+                  manual_medicine_details: manualMedicineDetails.trim(),
+                }),
             dosage,
             frequency,
             duration_days: Number(durationDays),
@@ -294,6 +376,8 @@ export const DoctorPortalPage: React.FC = () => {
       );
       setSuccess('Medicine added to prescription.');
       setSelectedMedicineId('');
+      setManualMedicineName('');
+      setManualMedicineDetails('');
       await loadConsultationDetail(activeConsultation.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to add medicine to prescription.');
@@ -302,12 +386,17 @@ export const DoctorPortalPage: React.FC = () => {
 
   const handleOrderDiagnosticTest = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeHospitalId || !activeConsultation || !selectedTestId) return;
+    if (!activeHospitalId || !activeConsultation) return;
+    if (!pendingDiagnosticItems.length) {
+      setError('Add at least one diagnostic test before creating the order.');
+      return;
+    }
     setError(null);
+    setSuccess(null);
     try {
       const prescriptionId = await ensurePrescriptionId();
-      const order = await apiFetch<{ id: string }>(
-        '/api/diagnostic/test-orders/',
+      await apiFetch(
+        '/api/diagnostic/test-orders/create-with-items/',
         {
           method: 'POST',
           body: JSON.stringify({
@@ -316,27 +405,74 @@ export const DoctorPortalPage: React.FC = () => {
             patient_visit: activeConsultation.patient_visit,
             source_type: 'internal_prescription',
             internal_prescription: prescriptionId,
+            items: pendingDiagnosticItems.map(({ label: _label, ...item }) => item),
           }),
         },
         { hospitalId: activeHospitalId }
       );
-      await apiFetch(
-        '/api/diagnostic/test-order-items/',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            hospital_id: activeHospitalId,
-            test_order: order.id,
-            diagnostic_test: selectedTestId,
-          }),
-        },
-        { hospitalId: activeHospitalId }
-      );
-      setSuccess('Diagnostic test ordered and linked to PatientVisit.');
+      setSuccess(`Diagnostic order with ${pendingDiagnosticItems.length} item(s) created and linked to PatientVisit.`);
+      setPendingDiagnosticItems([]);
       setSelectedTestId('');
+      setManualTestName('');
+      setManualTestDetails('');
       await loadConsultationDetail(activeConsultation.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to order diagnostic test.');
+    }
+  };
+
+  const handleAddDiagnosticItem = () => {
+    setError(null);
+    if (diagnosticEntryMode === 'catalog') {
+      const test = diagTests.find((candidate) => candidate.id === selectedTestId);
+      if (!test) {
+        setError('Select a catalog diagnostic test.');
+        return;
+      }
+      setPendingDiagnosticItems((current) => [
+        ...current,
+        { diagnostic_test: test.id, label: `${test.name}${test.test_code ? ` (${test.test_code})` : ''}` },
+      ]);
+      setSelectedTestId('');
+      return;
+    }
+    if (!manualTestName.trim()) {
+      setError('Enter a manual diagnostic test name.');
+      return;
+    }
+    setPendingDiagnosticItems((current) => [
+      ...current,
+      {
+        manual_test_name: manualTestName.trim(),
+        ...(manualTestDetails.trim() ? { manual_test_details: manualTestDetails.trim() } : {}),
+        label: `${manualTestName.trim()} (Manual)`,
+      },
+    ]);
+    setManualTestName('');
+    setManualTestDetails('');
+  };
+
+  const handleVerifyDiagnosticReport = async (reportId: string) => {
+    if (!activeHospitalId || verifyingReportId) return;
+    setVerifyingReportId(reportId);
+    setError(null);
+    setSuccess(null);
+    try {
+      const updated = await apiFetch<DiagnosticReportSummary>(
+        `/api/diagnostic/diagnostic-reports/${reportId}/verify/`,
+        { method: 'POST' },
+        { hospitalId: activeHospitalId }
+      );
+      setSuccess(
+        updated.released_at
+          ? `Diagnostic report ${updated.report_number} verified and released.`
+          : `Diagnostic report ${updated.report_number} verified. Release awaits invoice settlement.`
+      );
+      await loadQueue();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to verify diagnostic report.');
+    } finally {
+      setVerifyingReportId(null);
     }
   };
 
@@ -485,26 +621,45 @@ export const DoctorPortalPage: React.FC = () => {
               <h4 className="text-[12px] font-bold text-[#202033] flex items-center gap-1.5">
                 <Pill className="w-3.5 h-3.5 text-[#6d4aff]" /> Prescription Medicines
               </h4>
-              <div className="grid grid-cols-1 sm:grid-cols-6 gap-2">
-                <select required value={selectedMedicineId} onChange={(e) => setSelectedMedicineId(e.target.value)} className="sm:col-span-2 h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] bg-white text-[12px]">
-                  <option value="">Select Medicine...</option>
-                  {medicines.map((m) => (
-                    <option key={m.id} value={m.id}>{m.name} {m.strength} (Stock: {m.total_stock})</option>
-                  ))}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <select aria-label="Medicine source" value={medicineEntryMode} onChange={(e) => {
+                  setMedicineEntryMode(e.target.value as 'catalog' | 'manual');
+                  setSelectedMedicineId('');
+                  setManualMedicineName('');
+                  setManualMedicineDetails('');
+                }} className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] bg-white text-[12px]">
+                  <option value="catalog">Catalog medicine</option>
+                  <option value="manual">Manual medicine</option>
                 </select>
+                {medicineEntryMode === 'catalog' ? (
+                  <select required value={selectedMedicineId} onChange={(e) => setSelectedMedicineId(e.target.value)} className="sm:col-span-2 h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] bg-white text-[12px]">
+                    <option value="">Select hospital catalog medicine...</option>
+                    {medicines.map((m) => (
+                      <option key={m.id} value={m.id}>{m.name} {m.strength} (Stock: {m.total_stock})</option>
+                    ))}
+                  </select>
+                ) : (
+                  <>
+                    <input required value={manualMedicineName} onChange={(e) => setManualMedicineName(e.target.value)} placeholder="Medicine name" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
+                    <input value={manualMedicineDetails} onChange={(e) => setManualMedicineDetails(e.target.value)} placeholder="Optional medicine details" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
+                  </>
+                )}
                 <input required value={dosage} onChange={(e) => setDosage(e.target.value)} placeholder="Dosage" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
-                <input required value={frequency} onChange={(e) => setFrequency(e.target.value)} placeholder="Freq (1-0-1)" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
-                <input type="number" min={1} value={durationDays} onChange={(e) => setDurationDays(Number(e.target.value))} placeholder="Days" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
-                <div className="flex gap-2">
-                  <input type="number" min={1} value={medQuantity} onChange={(e) => setMedQuantity(Number(e.target.value))} placeholder="Qty" className="w-16 h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
-                  <input value={medInstructions} onChange={(e) => setMedInstructions(e.target.value)} placeholder="Instructions" className="flex-1 min-w-0 h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
-                  <Button type="submit" size="sm">Prescribe</Button>
-                </div>
+                <input required value={frequency} onChange={(e) => setFrequency(e.target.value)} placeholder="Frequency (1-0-1)" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
+                <input required type="number" min={1} value={durationDays} onChange={(e) => setDurationDays(Number(e.target.value))} placeholder="Days" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
+                <input required type="number" min={1} value={medQuantity} onChange={(e) => setMedQuantity(Number(e.target.value))} placeholder="Quantity" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
+                <input value={medInstructions} onChange={(e) => setMedInstructions(e.target.value)} placeholder="Instructions" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px] sm:col-span-2" />
+                <Button type="submit" size="sm">Add prescription item</Button>
               </div>
               {activeConsultation.prescriptions.flatMap((p) => p.items).length > 0 && (
                 <ul className="text-[11px] text-[#55556b] list-disc pl-5">
                   {activeConsultation.prescriptions.flatMap((p) => p.items).map((item) => (
-                    <li key={item.id}>{item.medicine_name || 'Medicine'} — {item.dosage}, {item.frequency} for {item.duration_days}d (Qty: {item.quantity})</li>
+                    <li key={item.id}>
+                      {item.medicine_name || item.manual_medicine_name || 'Medicine'}
+                      {item.manual_medicine_name && <span className="text-[#77778b]"> (Manual)</span>}
+                      {' — '}{item.dosage}, {item.frequency} for {item.duration_days}d (Qty: {item.quantity})
+                      {item.manual_medicine_details && <span className="text-[#77778b]"> · {item.manual_medicine_details}</span>}
+                    </li>
                   ))}
                 </ul>
               )}
@@ -515,18 +670,133 @@ export const DoctorPortalPage: React.FC = () => {
               <h4 className="text-[12px] font-bold text-[#202033] flex items-center gap-1.5">
                 <FlaskConical className="w-3.5 h-3.5 text-[#6d4aff]" /> Order Diagnostic Test (Optional)
               </h4>
-              <div className="flex flex-wrap gap-2">
-                <select required value={selectedTestId} onChange={(e) => setSelectedTestId(e.target.value)} className="min-w-[260px] h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] bg-white text-[12px]">
-                  <option value="">Select Diagnostic Test...</option>
-                  {diagTests.map((t) => (
-                    <option key={t.id} value={t.id}>{t.name} ({t.test_code}) — {t.price}</option>
-                  ))}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <select aria-label="Diagnostic test source" value={diagnosticEntryMode} onChange={(e) => {
+                  setDiagnosticEntryMode(e.target.value as 'catalog' | 'manual');
+                  setSelectedTestId('');
+                  setManualTestName('');
+                  setManualTestDetails('');
+                }} className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] bg-white text-[12px]">
+                  <option value="catalog">Catalog test</option>
+                  <option value="manual">Manual test</option>
                 </select>
-                <Button type="submit" size="sm" variant="outline">Order Test</Button>
+                {diagnosticEntryMode === 'catalog' ? (
+                  <select value={selectedTestId} onChange={(e) => setSelectedTestId(e.target.value)} className="sm:col-span-2 h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] bg-white text-[12px]">
+                    <option value="">Select hospital catalog test...</option>
+                    {diagTests.map((t) => (
+                      <option key={t.id} value={t.id}>{t.name} {t.test_code ? `(${t.test_code})` : ''}{t.price == null ? '' : ` — ${t.price}`}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <>
+                    <input value={manualTestName} onChange={(e) => setManualTestName(e.target.value)} placeholder="Manual test name" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
+                    <input value={manualTestDetails} onChange={(e) => setManualTestDetails(e.target.value)} placeholder="Optional test details" className="h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]" />
+                  </>
+                )}
+                <Button type="button" size="sm" variant="outline" onClick={handleAddDiagnosticItem}>Add Test</Button>
+                <Button type="submit" size="sm" disabled={!pendingDiagnosticItems.length}>Create Order ({pendingDiagnosticItems.length})</Button>
               </div>
+              {pendingDiagnosticItems.length > 0 && (
+                <ul className="text-[11px] text-[#55556b] list-disc pl-5">
+                  {pendingDiagnosticItems.map((item, index) => (
+                    <li key={`${item.label}-${index}`} className="flex items-center gap-2">
+                      <span>{item.label}</span>
+                      <button type="button" className="text-[#d95766]" onClick={() => setPendingDiagnosticItems((current) => current.filter((_, itemIndex) => itemIndex !== index))}>Remove</button>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </form>
           </div>
         )}
+
+        {/* Diagnostic Report Verification */}
+        <div className="bg-white border border-[#eae8f1] rounded-[12px] overflow-hidden shadow-sm">
+          <div className="px-4 py-3 border-b border-[#eae8f1] flex items-center justify-between">
+            <div className="flex items-center gap-2 font-bold text-[13px]">
+              <FileText className="w-4 h-4 text-[#6d4aff]" />
+              <span>Diagnostic Report Verification ({diagReports.filter((r) => r.status === 'ready_for_verification').length} pending)</span>
+            </div>
+            <Button size="sm" variant="outline" icon={<RefreshCw className="w-3 h-3" />} onClick={() => void loadQueue()}>
+              Refresh
+            </Button>
+          </div>
+          {loading ? (
+            <div className="p-6 text-center text-[12px] text-[#77778b]">Loading diagnostic reports...</div>
+          ) : diagReports.length === 0 ? (
+            <div className="p-6 text-center text-[12px] text-[#77778b]">No diagnostic reports found for this hospital.</div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-[12px]">
+                <thead>
+                  <tr className="bg-[#f8f7fb] border-b border-[#eae8f1] text-[10px] font-semibold uppercase text-[#77778b]">
+                    <th className="py-2.5 px-4">Report #</th>
+                    <th className="py-2.5 px-4">Patient &amp; Visit</th>
+                    <th className="py-2.5 px-4">Summary</th>
+                    <th className="py-2.5 px-4">Verification</th>
+                    <th className="py-2.5 px-4">Release</th>
+                    <th className="py-2.5 px-4 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#eae8f1]">
+                  {diagReports.map((report) => {
+                    const order = diagOrders.find((o) => o.id === report.test_order);
+                    const isBusy = verifyingReportId === report.id;
+                    return (
+                      <tr key={report.id}>
+                        <td className="py-2.5 px-4">
+                          <div className="font-mono font-semibold">{report.report_number}</div>
+                          {report.file_url && (
+                            <a
+                              href={report.file_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-[11px] text-[#6d4aff] hover:underline"
+                            >
+                              Report File
+                            </a>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-4">
+                          <div className="font-medium text-[#202033]">{order?.patient_name || order?.patient || 'Patient'}</div>
+                          <div className="text-[11px] text-[#77778b]">{order?.visit_number ? `Visit ${order.visit_number}` : 'Standalone'}</div>
+                        </td>
+                        <td className="py-2.5 px-4 max-w-xs">{report.summary || '—'}</td>
+                        <td className="py-2.5 px-4">
+                          <Badge variant={report.status === 'verified' ? 'active' : report.status === 'ready_for_verification' ? 'pending' : 'neutral'}>
+                            {report.status}
+                          </Badge>
+                        </td>
+                        <td className="py-2.5 px-4">
+                          {report.released_at ? (
+                            <Badge variant="active">Released</Badge>
+                          ) : report.status === 'verified' ? (
+                            <Badge variant="pending">Awaiting Invoice Settlement</Badge>
+                          ) : (
+                            <Badge variant="neutral">Not Released</Badge>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-4 text-right">
+                          {report.status === 'ready_for_verification' && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              icon={<ShieldCheck className="w-3 h-3" />}
+                              disabled={isBusy}
+                              onClick={() => void handleVerifyDiagnosticReport(report.id)}
+                            >
+                              {isBusy ? 'Verifying...' : 'Verify Report'}
+                            </Button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
       </div>
     </DashboardLayout>
   );

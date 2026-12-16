@@ -6,6 +6,15 @@ from apps.core.models import Employee
 from apps.clinic.permissions import get_hospital_id_from_request
 
 
+class DoctorDepartmentSerializer(serializers.ModelSerializer):
+    hospital_id = serializers.UUIDField(read_only=True)
+
+    class Meta:
+        model = DoctorDepartment
+        fields = ["id", "hospital_id", "name", "description", "is_active"]
+        read_only_fields = fields
+
+
 class DoctorSerializer(serializers.ModelSerializer):
     """Secure serializer for the ``Doctor`` model.
 
@@ -87,6 +96,8 @@ class DoctorSerializer(serializers.ModelSerializer):
         hospital_id = self._get_hospital_id()
         if str(value.hospital_id) != str(hospital_id):
             raise serializers.ValidationError("Department must belong to the current hospital.")
+        if not value.is_active:
+            raise serializers.ValidationError("Doctor department is inactive.")
         return value
 
     def validate_specialization(self, value: DoctorSpecialization):
@@ -111,6 +122,9 @@ class DoctorSerializer(serializers.ModelSerializer):
             errors.append("Employee must be approved.")
         if value.employment_status != "active":
             errors.append("Employee must be active.")
+        current_doctor_id = getattr(self.instance, "pk", None)
+        if Doctor.objects.filter(employee_id=value.pk).exclude(pk=current_doctor_id).exists():
+            errors.append("Employee already has a Doctor profile.")
         if errors:
             raise serializers.ValidationError(errors)
         return value

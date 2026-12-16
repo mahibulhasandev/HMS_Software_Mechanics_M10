@@ -223,11 +223,15 @@ class TestOrderItem(models.Model):
         DiagnosticTest,
         on_delete=models.PROTECT,
         related_name="order_items",
+        null=True,
+        blank=True,
     )
+    manual_test_name = models.CharField(max_length=200, blank=True)
+    manual_test_details = models.TextField(blank=True)
     processed_by_hospital_user_id = models.UUIDField(
         null=True, blank=True, db_index=True
     )
-    price_at_order = models.DecimalField(max_digits=12, decimal_places=2)
+    price_at_order = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
     status = models.CharField(
         max_length=24,
         choices=Status.choices,
@@ -243,6 +247,14 @@ class TestOrderItem(models.Model):
         ]
     def clean(self):
         errors = {}
+        if bool(self.diagnostic_test_id) == bool(self.manual_test_name.strip()):
+            errors["diagnostic_test"] = (
+                "Provide either a catalog diagnostic test or a manual test name, not both."
+            )
+        if self.diagnostic_test_id and self.manual_test_details.strip():
+            errors["manual_test_details"] = (
+                "Manual test details cannot be combined with a catalog diagnostic test."
+            )
         if self.test_order_id and self.test_order.hospital_id != self.hospital_id:
             errors["test_order"] = "Test order must belong to the same hospital."
         if self.diagnostic_test_id and self.diagnostic_test.hospital_id != self.hospital_id:

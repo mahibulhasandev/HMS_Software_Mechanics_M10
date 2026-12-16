@@ -16,7 +16,7 @@ from apps.accounting.services import (
     issue_invoice,
     post_consultation_to_invoice,
 )
-from apps.clinic.models import Consultation
+from apps.clinic.models import Consultation, Prescription, PrescriptionItem
 from apps.core.models import (
     ApprovalStatus,
     Department,
@@ -28,7 +28,7 @@ from apps.core.models import (
 from apps.doctors.models import Doctor, DoctorDepartment
 from apps.hospitals.models import Hospital
 from apps.patients.models import Patient, PatientVisit
-from apps.workflow.integrations import on_consultation_completed
+from apps.workflow.integrations import on_consultation_completed, on_pharmacy_dispensed
 from apps.workflow.models import WorkflowEvent, WorkflowInstance, WorkflowTask, WorkflowTransition
 from apps.workflow.services import WorkflowOrchestrator
 
@@ -139,6 +139,129 @@ class Phase2D41BillingTaskTests(TestCase):
         )
         self.assertEqual(billing_tasks.count(), 1)
 
+    def test_empty_prescription_skips_pharmacy_but_keeps_diagnostic_and_billing_gates(self):
+        from apps.diagnostic.models import TestOrder
+
+        visit, consultation = self._create_visit_and_consultation("empty-rx")
+        empty_rx = Prescription.objects.create(hospital=self.hospital, consultation=consultation)
+        order = TestOrder.objects.create(
+            hospital_id=self.hospital.id,
+            patient=self.patient,
+            patient_visit=visit,
+            source_type=TestOrder.SourceType.INTERNAL_PRESCRIPTION,
+            internal_prescription=empty_rx,
+        )
+        wf = WorkflowOrchestrator.ensure_workflow_for_visit(visit)
+
+        on_consultation_completed(
+            consultation, actor_user=self.doc_user, actor_employee=self.doc_emp
+        )
+
+        self.assertFalse(WorkflowTask.objects.filter(
+            workflow=wf,
+            task_type=WorkflowTask.TaskType.PHARMACY_DISPENSE,
+            reference_id=empty_rx.id,
+        ).exists())
+        self.assertTrue(WorkflowTask.objects.filter(
+            workflow=wf,
+            task_type=WorkflowTask.TaskType.DIAGNOSTIC_ORDER,
+            reference_id=order.id,
+            is_required=True,
+        ).exists())
+        billing = WorkflowTask.objects.get(
+            workflow=wf, task_type=WorkflowTask.TaskType.BILLING_SETTLEMENT
+        )
+        self.assertTrue(billing.is_required)
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+
+        diagnostic = WorkflowTask.objects.get(
+            workflow=wf, task_type=WorkflowTask.TaskType.DIAGNOSTIC_ORDER
+        )
+        WorkflowOrchestrator.complete_task(diagnostic.id, reason="Diagnostic test complete")
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+        WorkflowOrchestrator.complete_task(billing.id, reason="Settlement complete")
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+        checkout_task = WorkflowTask.objects.get(
+            workflow=wf, task_type=WorkflowTask.TaskType.CLINIC_CHECKOUT
+        )
+        WorkflowOrchestrator.complete_task(checkout_task.id, reason="Clinic checkout complete")
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
+
+    def test_catalog_and_manual_prescriptions_create_idempotent_pharmacy_tasks(self):
+        visit, consultation = self._create_visit_and_consultation("rx-items")
+        catalog_rx = Prescription.objects.create(hospital=self.hospital, consultation=consultation)
+        manual_rx = Prescription.objects.create(hospital=self.hospital, consultation=consultation)
+        PrescriptionItem.objects.create(
+            hospital=self.hospital,
+            prescription=catalog_rx,
+            medicine_id=uuid.uuid4(),
+            dosage="1 tablet",
+            frequency="twice daily",
+            duration_days=5,
+            quantity=10,
+        )
+        PrescriptionItem.objects.create(
+            hospital=self.hospital,
+            prescription=manual_rx,
+            manual_medicine_name="Manual medicine",
+            manual_medicine_details="Clinician-entered product",
+            dosage="1 dose",
+            frequency="once daily",
+            duration_days=3,
+            quantity=3,
+        )
+        wf = WorkflowOrchestrator.ensure_workflow_for_visit(visit)
+
+        for _ in range(2):
+            on_consultation_completed(
+                consultation, actor_user=self.doc_user, actor_employee=self.doc_emp
+            )
+
+        pharmacy_tasks = WorkflowTask.objects.filter(
+            workflow=wf, task_type=WorkflowTask.TaskType.PHARMACY_DISPENSE
+        )
+        self.assertEqual(pharmacy_tasks.count(), 2)
+        self.assertEqual(
+            set(pharmacy_tasks.values_list("reference_id", flat=True)),
+            {catalog_rx.id, manual_rx.id},
+        )
+        self.assertTrue(all(pharmacy_tasks.values_list("is_required", flat=True)))
+
+    def test_pharmacy_dispense_event_completes_only_matching_prescription_task(self):
+        from types import SimpleNamespace
+        from apps.pharmacy.models import MedicineSale
+
+        visit, consultation = self._create_visit_and_consultation("rx-dispensed")
+        rx = Prescription.objects.create(hospital=self.hospital, consultation=consultation)
+        PrescriptionItem.objects.create(
+            hospital=self.hospital,
+            prescription=rx,
+            medicine_id=uuid.uuid4(),
+            dosage="1 tablet",
+            frequency="daily",
+            duration_days=1,
+            quantity=1,
+        )
+        wf = WorkflowOrchestrator.ensure_workflow_for_visit(visit)
+        on_consultation_completed(consultation, actor_user=self.doc_user, actor_employee=self.doc_emp)
+        task = WorkflowTask.objects.get(
+            workflow=wf, idempotency_key=f"pharmacy_dispense:{rx.id}"
+        )
+
+        on_pharmacy_dispensed(
+            SimpleNamespace(id=uuid.uuid4(), status=MedicineSale.Status.COMPLETED),
+            rx,
+            "fully_dispensed",
+        )
+
+        task.refresh_from_db()
+        self.assertEqual(task.status, WorkflowTask.Status.COMPLETED)
+        self.assertEqual(task.reference_id, rx.id)
+
     def test_consultation_completion_without_prior_workflow_creates_billing_task(self):
         visit, consultation = self._create_visit_and_consultation("nowf")
         self.assertFalse(WorkflowInstance.objects.filter(patient_visit=visit).exists())
@@ -185,6 +308,22 @@ class Phase2D41BillingTaskTests(TestCase):
 
         visit.refresh_from_db()
         wf = WorkflowInstance.objects.get(patient_visit=visit)
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+        self.assertEqual(wf.status, WorkflowInstance.Status.ACTIVE)
+
+        checkout_task = WorkflowTask.objects.get(
+            patient_visit=visit,
+            task_type=WorkflowTask.TaskType.CLINIC_CHECKOUT,
+        )
+        WorkflowOrchestrator.complete_task(
+            checkout_task.id,
+            actor_user=self.doc_user,
+            actor_employee=self.doc_emp,
+            reason="Clinic checkout complete",
+        )
+
+        visit.refresh_from_db()
+        wf.refresh_from_db()
         self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
         self.assertEqual(wf.status, WorkflowInstance.Status.COMPLETED)
 
@@ -257,21 +396,26 @@ class Phase2D41LockOrderConcurrencyTests(TransactionTestCase):
     """
 
     def _fixture_teardown(self):
-        InvoiceItem.objects.all().delete()
-        Invoice.objects.all().delete()
-        WorkflowTransition.objects.all().delete()
-        WorkflowTask.objects.all().delete()
-        WorkflowEvent.objects.all().delete()
-        WorkflowInstance.objects.all().delete()
-        Consultation.objects.all().delete()
-        PatientVisit.objects.all().delete()
-        Patient.objects.all().delete()
-        Doctor.objects.all().delete()
-        DoctorDepartment.objects.all().delete()
-        Employee.objects.all().delete()
-        User.objects.all().delete()
-        Department.objects.all().delete()
-        Hospital.objects.all().delete()
+        if not hasattr(self, "hospital"):
+            return
+        # Transactions are append-only and Payment uses PROTECT on Invoice/Hospital.
+        # Scope cleanup strictly to this test's own hospital so prior tests' financial
+        # records are never touched and TRUNCATE triggers are not fired.
+        InvoiceItem.objects.filter(invoice__hospital_id=self.hospital.id).delete()
+        Invoice.objects.filter(hospital_id=self.hospital.id).delete()
+        WorkflowTransition.objects.filter(hospital=self.hospital).delete()
+        WorkflowTask.objects.filter(hospital=self.hospital).delete()
+        WorkflowEvent.objects.filter(hospital=self.hospital).delete()
+        WorkflowInstance.objects.filter(hospital=self.hospital).delete()
+        Consultation.objects.filter(hospital=self.hospital).delete()
+        PatientVisit.objects.filter(hospital=self.hospital).delete()
+        Patient.objects.filter(hospital=self.hospital).delete()
+        Doctor.objects.filter(hospital=self.hospital).delete()
+        DoctorDepartment.objects.filter(hospital=self.hospital).delete()
+        Employee.objects.filter(hospital=self.hospital).delete()
+        User.objects.filter(id=self.doc_user.id).delete()
+        Department.objects.filter(hospital=self.hospital).delete()
+        Hospital.objects.filter(id=self.hospital.id).delete()
 
     def setUp(self):
         self.hospital = Hospital.objects.create(

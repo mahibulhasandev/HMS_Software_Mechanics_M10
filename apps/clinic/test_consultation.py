@@ -522,6 +522,20 @@ class ConsultationAndDiagnosisAPITests(TestCase):
             reason="Test billing settlement completion",
         )
         visit.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+
+        checkout_task = WorkflowTask.objects.get(
+            patient_visit=visit,
+            task_type=WorkflowTask.TaskType.CLINIC_CHECKOUT,
+        )
+        self.assertTrue(checkout_task.is_required)
+        self.assertEqual(checkout_task.status, WorkflowTask.Status.READY)
+        WorkflowOrchestrator.complete_task(
+            checkout_task.id,
+            actor_user=self.user_doc1,
+            reason="Test clinic checkout completion",
+        )
+        visit.refresh_from_db()
         self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
         self.assertEqual(consultation.status, Consultation.Status.COMPLETED)
         self.assertIsNotNone(consultation.completed_at)
@@ -702,6 +716,20 @@ class ConsultationAndDiagnosisAPITests(TestCase):
             billing_task.id,
             actor_user=self.user_doc1,
             reason="Test billing settlement completion",
+        )
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
+
+        checkout_task = WorkflowTask.objects.get(
+            patient_visit=visit,
+            task_type=WorkflowTask.TaskType.CLINIC_CHECKOUT,
+        )
+        self.assertTrue(checkout_task.is_required)
+        self.assertEqual(checkout_task.status, WorkflowTask.Status.READY)
+        WorkflowOrchestrator.complete_task(
+            checkout_task.id,
+            actor_user=self.user_doc1,
+            reason="Test clinic checkout completion",
         )
         visit.refresh_from_db()
         self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)

@@ -1,4 +1,6 @@
+from django.contrib.auth import get_user_model
 from django.db import transaction
+from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import action
@@ -12,12 +14,16 @@ from django_filters.rest_framework import DjangoFilterBackend
 from apps.hospitals.models import Hospital
 from apps.hospitals.permissions import IsPlatformSuperAdmin, IsHospitalAdminUser
 from apps.hospitals.serializers import (
+    AssignInitialHospitalAdminSerializer,
     PlatformHospitalSerializer,
     HospitalProfileSerializer,
 )
 from apps.clinic.permissions import get_hospital_id_from_request
 from apps.patients.permissions import get_active_employee_for_hospital
-from apps.core.models import EmployeeRole
+from apps.core.models import ApprovalStatus, Employee, EmployeeRole, EmploymentStatus
+from apps.core.serializers import EmployeeSerializer
+
+User = get_user_model()
 
 
 class PlatformHospitalViewSet(viewsets.ModelViewSet):
@@ -90,6 +96,62 @@ class PlatformHospitalViewSet(viewsets.ModelViewSet):
                 "hospital": self.get_serializer(hospital).data,
             },
             status=status.HTTP_200_OK,
+        )
+
+    @action(detail=True, methods=["post"], url_path="assign-admin")
+    def assign_admin(self, request, pk=None):
+        """
+        POST /api/platform/hospitals/{id}/assign-admin/
+        Platform Super Admin-only endpoint to atomically provision the initial
+        Hospital Admin (User + Employee) for an existing hospital.
+        """
+        hospital_ref = self.get_object()
+
+        with transaction.atomic():
+            hospital = Hospital.objects.select_for_update().get(pk=hospital_ref.pk)
+            if Employee.objects.select_for_update().filter(
+                hospital=hospital, role=EmployeeRole.HOSPITAL_ADMIN
+            ).exists():
+                raise ValidationError({
+                    "non_field_errors": [
+                        "This hospital already has a Hospital Admin record. Initial admin provisioning is only allowed once."
+                    ]
+                })
+
+            serializer = AssignInitialHospitalAdminSerializer(
+                data=request.data, context={"hospital": hospital}
+            )
+            serializer.is_valid(raise_exception=True)
+            v = serializer.validated_data
+
+            user = User.objects.create_user(
+                email=v["email"],
+                phone=v["phone"],
+                password=v["password"],
+                first_name=v["first_name"],
+                last_name=v["last_name"],
+            )
+            employee = Employee(
+                user=user,
+                hospital=hospital,
+                department=None,
+                employee_id=v["employee_id"],
+                designation=v["designation"],
+                role=EmployeeRole.HOSPITAL_ADMIN,
+                joining_date=v["joining_date"],
+                employment_status=EmploymentStatus.ACTIVE,
+                approval_status=ApprovalStatus.APPROVED,
+                approved_at=timezone.now(),
+            )
+            employee.full_clean()
+            employee.save()
+
+        return Response(
+            {
+                "message": f"Initial Hospital Admin assigned for '{hospital.name}'.",
+                "employee": EmployeeSerializer(employee).data,
+            },
+            status=status.HTTP_201_CREATED,
         )
 
 

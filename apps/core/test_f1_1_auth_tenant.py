@@ -89,6 +89,10 @@ class PhaseF11AuthAndTenantTests(APITestCase):
         self.assertFalse(login_res.data["user"]["is_superuser"])
         self.assertEqual(len(login_res.data["employments"]), 1)
         self.assertEqual(
+            str(login_res.data["employments"][0]["id"]),
+            str(self.staff_emp.id),
+        )
+        self.assertEqual(
             str(login_res.data["employments"][0]["hospital_id"]),
             str(self.hospital_a.id),
         )

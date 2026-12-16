@@ -1,6 +1,9 @@
 import { getActiveHospitalId, getCsrfToken } from './authService';
 import {
   DepartmentItem,
+  DoctorDepartmentItem,
+  DoctorProfileItem,
+  CreateDoctorProfilePayload,
   EmployeeItem,
   OnboardStaffPayload,
   UpdateEmployeeStatusPayload,
@@ -15,6 +18,8 @@ const STAFF_ENDPOINTS = {
   reject: (id: string) => `${API_BASE}/api/employees/${id}/reject/`,
   updateStatus: (id: string) => `${API_BASE}/api/employees/${id}/status/`,
   departments: `${API_BASE}/api/departments/`,
+  doctorDepartments: `${API_BASE}/api/doctor-departments/`,
+  doctors: `${API_BASE}/api/doctors/`,
 } as const;
 
 export class StaffServiceError extends Error {
@@ -122,6 +127,35 @@ export const staffService = {
       hospitalId
     );
     return unwrapList(res);
+  },
+
+  async listDoctorDepartments(hospitalId?: string | null): Promise<DoctorDepartmentItem[]> {
+    const res = await staffFetch<DoctorDepartmentItem[] | { results: DoctorDepartmentItem[] }>(
+      STAFF_ENDPOINTS.doctorDepartments,
+      { method: 'GET' },
+      hospitalId
+    );
+    return unwrapList(res);
+  },
+
+  async listDoctorProfiles(hospitalId?: string | null): Promise<DoctorProfileItem[]> {
+    const res = await staffFetch<DoctorProfileItem[] | { results: DoctorProfileItem[] }>(
+      `${STAFF_ENDPOINTS.doctors}?include_inactive=true`,
+      { method: 'GET' },
+      hospitalId
+    );
+    return unwrapList(res);
+  },
+
+  async createDoctorProfile(
+    payload: CreateDoctorProfilePayload,
+    hospitalId?: string | null
+  ): Promise<DoctorProfileItem> {
+    return staffFetch<DoctorProfileItem>(
+      STAFF_ENDPOINTS.doctors,
+      { method: 'POST', body: JSON.stringify(payload) },
+      hospitalId
+    );
   },
 
   async onboardStaff(
