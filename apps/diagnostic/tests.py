@@ -3123,4 +3123,119 @@ class DiagnosticFinalCompletionTests(BaseDiagnosticTestCase):
         )
         self.assertEqual(post_res.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
 
+    def test_receptionist_front_desk_allowed_and_lab_operations_forbidden(self):
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        draft_report = DiagnosticReport.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=self.order_a,
+            report_number="DR-REC-DRAFT",
+            summary="Draft report for verification test",
+            status=DiagnosticReport.Status.DRAFT,
+        )
+        released_order = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        released_report = DiagnosticReport.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=released_order,
+            report_number="DR-REC-REL",
+            summary="Released report",
+            status=DiagnosticReport.Status.VERIFIED,
+            verified_at=timezone.now(),
+            released_at=timezone.now(),
+        )
+
+        self.client.force_authenticate(user=self.receptionist_a)
+
+        # Allowed front-desk diagnostic actions
+        lookup_res = self.client.get("/api/diagnostic/test-orders/patient-lookup/", **headers)
+        self.assertEqual(lookup_res.status_code, status.HTTP_200_OK)
+
+        order_res = self.client.post(
+            "/api/diagnostic/test-orders/create-with-items/",
+            {
+                "hospital_id": str(self.hospital_a.id),
+                "patient": str(self.patient_a.id),
+                "source_type": TestOrder.SourceType.SELF_REQUEST,
+                "items": [{"diagnostic_test": str(self.test_a.id)}],
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(order_res.status_code, status.HTTP_201_CREATED, order_res.data)
+
+        submit_res = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{draft_report.id}/submit-for-verification/",
+            **headers,
+        )
+        self.assertEqual(submit_res.status_code, status.HTTP_200_OK, submit_res.data)
+
+        delivery_res = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{released_report.id}/record-delivery/",
+            {"method": "printed", "delivered_to": "Front Desk"},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(delivery_res.status_code, status.HTTP_201_CREATED, delivery_res.data)
+
+        # Restricted clinical / laboratory / catalog / verification operations must return 403
+        self.assertEqual(
+            self.client.post(
+                "/api/diagnostic/test-categories/",
+                {"hospital_id": str(self.hospital_a.id), "name": "Forbidden Category"},
+                format="json",
+                **headers,
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/diagnostic/test-order-items/{self.order_item_a.id}/collect-sample/",
+                **headers,
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/diagnostic/test-results/",
+                {
+                    "hospital_id": str(self.hospital_a.id),
+                    "test_order_item": str(self.order_item_a.id),
+                    "result_value": "12.5",
+                },
+                format="json",
+                **headers,
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/diagnostic/diagnostic-reports/",
+                {
+                    "hospital_id": str(self.hospital_a.id),
+                    "test_order": str(self.order_a.id),
+                    "summary": "Unauthorized report create",
+                },
+                format="json",
+                **headers,
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/diagnostic/diagnostic-reports/{draft_report.id}/verify/",
+                **headers,
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/diagnostic/diagnostic-reports/{released_report.id}/issue-access-token/",
+                **headers,
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
 

@@ -228,7 +228,10 @@ export const DoctorPortalPage: React.FC = () => {
     [activeHospitalId]
   );
 
-  const myDoctor = doctors.find((d) => d.employee === activeEmployment?.id) ?? doctors[0];
+  const myDoctor =
+    activeEmployment?.role === 'doctor'
+      ? doctors.find((d) => d.employee === activeEmployment.id)
+      : (doctors.find((d) => d.employee === activeEmployment?.id) ?? doctors[0]);
 
   const handleStartConsultation = async (row: QueueRow) => {
     if (!activeHospitalId || !myDoctor) {

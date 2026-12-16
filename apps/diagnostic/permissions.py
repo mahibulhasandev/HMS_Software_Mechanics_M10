@@ -94,6 +94,12 @@ class IsHospitalStaffForDiagnostic(permissions.BasePermission):
             return {EmployeeRole.HOSPITAL_ADMIN}
         if view_name == "TestResultViewSet" and request.method not in permissions.SAFE_METHODS:
             return lab_processing_roles
+        if view_name == "DiagnosticReportViewSet" and action_name in (
+            "create",
+            "update",
+            "partial_update",
+        ):
+            return lab_processing_roles
         if view_name == "TestOrderItemViewSet" and action_name in ("update", "partial_update"):
             return lab_processing_roles
         if view_name == "TestOrderViewSet" and action_name in ("update", "partial_update"):
