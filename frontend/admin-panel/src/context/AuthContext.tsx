@@ -244,6 +244,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           id: 'hospital-employees',
           label: 'Staff Management',
           path: '/hospital/employees',
+        },
+        {
+          id: 'hospital-departments',
+          label: 'Departments',
+          path: '/hospital/departments',
         }
       );
     }

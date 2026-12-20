@@ -171,6 +171,8 @@ export const DiagnosticPage: React.FC = () => {
   const [reportStatusFilter, setReportStatusFilter] = useState<'all' | DiagnosticReport['status']>('all');
   const [reportReleaseFilter, setReportReleaseFilter] = useState<'all' | 'released' | 'awaiting_settlement' | 'unreleased'>('all');
   const [submittingReportActionId, setSubmittingReportActionId] = useState<string | null>(null);
+  const [submittingItemId, setSubmittingItemId] = useState<string | null>(null);
+  const [submittingResult, setSubmittingResult] = useState(false);
   const [issuedTokenInfo, setIssuedTokenInfo] = useState<{
     reportId: string;
     reportNumber: string;
@@ -661,6 +663,8 @@ export const DiagnosticPage: React.FC = () => {
   };
 
   const handleCollectSample = async (itemId: string) => {
+    if (submittingItemId) return;
+    setSubmittingItemId(itemId);
     setError(null);
     setSuccess(null);
     try {
@@ -673,10 +677,14 @@ export const DiagnosticPage: React.FC = () => {
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to collect sample.');
+    } finally {
+      setSubmittingItemId(null);
     }
   };
 
   const handleUpdateItemStatus = async (itemId: string, status: 'completed' | 'cancelled') => {
+    if (submittingItemId) return;
+    setSubmittingItemId(itemId);
     setError(null);
     setSuccess(null);
     try {
@@ -692,12 +700,15 @@ export const DiagnosticPage: React.FC = () => {
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update test item status.');
+    } finally {
+      setSubmittingItemId(null);
     }
   };
 
   const handleRecordResult = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeHospitalId || !resultItemId) return;
+    if (!activeHospitalId || !resultItemId || submittingResult) return;
+    setSubmittingResult(true);
     setError(null);
     setSuccess(null);
     try {
@@ -722,6 +733,8 @@ export const DiagnosticPage: React.FC = () => {
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to record test result.');
+    } finally {
+      setSubmittingResult(false);
     }
   };
 
@@ -1210,7 +1223,7 @@ export const DiagnosticPage: React.FC = () => {
                             {item.status}
                           </Badge>
                           {canCollectSamples && item.status === 'ordered' && (
-                            <Button size="sm" variant="outline" icon={<TestTube2 className="w-3 h-3" />} onClick={() => void handleCollectSample(item.id)}>
+                            <Button size="sm" variant="outline" icon={<TestTube2 className="w-3 h-3" />} disabled={submittingItemId === item.id} onClick={() => void handleCollectSample(item.id)}>
                               Collect Sample
                             </Button>
                           )}
@@ -1219,10 +1232,10 @@ export const DiagnosticPage: React.FC = () => {
                               <Button size="sm" variant="outline" onClick={() => setResultItemId(item.id)}>
                                 Enter Result
                               </Button>
-                              <Button size="sm" variant="secondary" icon={<CheckCircle2 className="w-3 h-3" />} onClick={() => void handleUpdateItemStatus(item.id, 'completed')}>
+                              <Button size="sm" variant="secondary" icon={<CheckCircle2 className="w-3 h-3" />} disabled={submittingItemId === item.id} onClick={() => void handleUpdateItemStatus(item.id, 'completed')}>
                                 Complete
                               </Button>
-                              <Button size="sm" variant="outline" icon={<XCircle className="w-3 h-3" />} onClick={() => void handleUpdateItemStatus(item.id, 'cancelled')}>
+                              <Button size="sm" variant="outline" icon={<XCircle className="w-3 h-3" />} disabled={submittingItemId === item.id} onClick={() => void handleUpdateItemStatus(item.id, 'cancelled')}>
                                 Decline
                               </Button>
                             </>
@@ -1253,7 +1266,7 @@ export const DiagnosticPage: React.FC = () => {
               </select>
             </div>
             <div className="flex gap-2">
-              <Button type="submit" size="sm">Save Result</Button>
+              <Button type="submit" size="sm" disabled={submittingResult}>{submittingResult ? 'Saving...' : 'Save Result'}</Button>
               <Button size="sm" variant="outline" onClick={() => setResultItemId('')}>Cancel</Button>
             </div>
           </form>

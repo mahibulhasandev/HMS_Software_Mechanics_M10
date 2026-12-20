@@ -114,10 +114,12 @@ export const HospitalDepartmentsPage: React.FC = () => {
           <input required value={code} onChange={(e) => setCode(e.target.value)} placeholder="Code (e.g. CARD)" className="h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]" />
           <select value={departmentType} onChange={(e) => setDepartmentType(e.target.value)} className="h-[38px] px-2.5 rounded-[8px] border border-[#dad7e8] bg-white text-[12px]">
             <option value="clinical">Clinical</option>
+            <option value="nursing">Nursing</option>
             <option value="diagnostic">Diagnostic / Laboratory</option>
             <option value="pharmacy">Pharmacy</option>
             <option value="accounting">Accounting &amp; Finance</option>
             <option value="administrative">Administrative &amp; Management</option>
+            <option value="support">Support &amp; Maintenance</option>
           </select>
           <input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Description" className="h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]" />
           <Button type="submit" disabled={submitting} icon={<Plus className="w-3.5 h-3.5" />}>

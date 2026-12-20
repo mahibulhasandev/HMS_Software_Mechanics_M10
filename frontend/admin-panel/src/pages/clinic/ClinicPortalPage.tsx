@@ -52,8 +52,20 @@ interface SimpleOption {
   label: string;
 }
 
+function getLocalDateString(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 export const ClinicPortalPage: React.FC = () => {
-  const { navItems, sidebarUserProfile, activeHospitalId } = useAuth();
+  const { navItems, sidebarUserProfile, activeHospitalId, activeEmployment, isPlatformSuperAdmin } = useAuth();
+  const canManageFrontDesk =
+    isPlatformSuperAdmin ||
+    activeEmployment?.role === 'receptionist' ||
+    activeEmployment?.role === 'hospital_admin';
   const [appointments, setAppointments] = useState<AppointmentItem[]>([]);
   const [visits, setVisits] = useState<PatientVisitItem[]>([]);
   const [patients, setPatients] = useState<SimpleOption[]>([]);
@@ -73,7 +85,7 @@ export const ClinicPortalPage: React.FC = () => {
   // Booking state
   const [selectedPatient, setSelectedPatient] = useState('');
   const [selectedDoctor, setSelectedDoctor] = useState('');
-  const [apptDate, setApptDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [apptDate, setApptDate] = useState(() => getLocalDateString());
   const [apptTime, setApptTime] = useState('');
   const [bookingSource, setBookingSource] = useState<'reception' | 'follow_up'>('reception');
   const [bookingReason, setBookingReason] = useState('');
@@ -84,6 +96,7 @@ export const ClinicPortalPage: React.FC = () => {
   const [walkInPatient, setWalkInPatient] = useState('');
   const [walkInComplaint, setWalkInComplaint] = useState('Walk-in OPD consultation');
   const [submitting, setSubmitting] = useState(false);
+  const [submittingActionId, setSubmittingActionId] = useState<string | null>(null);
 
   // Appointment search & filters
   const [apptSearch, setApptSearch] = useState('');
@@ -160,10 +173,11 @@ export const ClinicPortalPage: React.FC = () => {
         setSlots(nextSlots);
         setApptTime(nextSlots.length > 0 ? nextSlots[0].time : '');
       })
-      .catch(() => {
+      .catch((err) => {
         if (!cancelled) {
           setSlots([]);
           setApptTime('');
+          setError(err instanceof Error ? err.message : 'Failed to load available slots.');
         }
       })
       .finally(() => {
@@ -357,6 +371,8 @@ export const ClinicPortalPage: React.FC = () => {
   };
 
   const handleCheckIn = async (appointmentId: string) => {
+    if (submittingActionId) return;
+    setSubmittingActionId(appointmentId);
     setError(null);
     setSuccess(null);
     try {
@@ -369,10 +385,14 @@ export const ClinicPortalPage: React.FC = () => {
       await loadClinicData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to check in appointment.');
+    } finally {
+      setSubmittingActionId(null);
     }
   };
 
   const handleCheckout = async (visitId: string, visitNumber: string) => {
+    if (submittingActionId) return;
+    setSubmittingActionId(visitId);
     setError(null);
     setSuccess(null);
     try {
@@ -385,6 +405,8 @@ export const ClinicPortalPage: React.FC = () => {
       await loadClinicData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to checkout visit.');
+    } finally {
+      setSubmittingActionId(null);
     }
   };
 
@@ -404,13 +426,15 @@ export const ClinicPortalPage: React.FC = () => {
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <Button
-              variant="outline"
-              icon={<UserPlus className="w-3.5 h-3.5" />}
-              onClick={() => setShowQuickRegister((v) => !v)}
-            >
-              {showQuickRegister ? 'Close Registration' : 'Quick Register Patient'}
-            </Button>
+            {canManageFrontDesk && (
+              <Button
+                variant="outline"
+                icon={<UserPlus className="w-3.5 h-3.5" />}
+                onClick={() => setShowQuickRegister((v) => !v)}
+              >
+                {showQuickRegister ? 'Close Registration' : 'Quick Register Patient'}
+              </Button>
+            )}
             <Button variant="outline" icon={<RefreshCw className="w-3.5 h-3.5" />} onClick={() => void loadClinicData()}>
               Refresh
             </Button>
@@ -420,7 +444,7 @@ export const ClinicPortalPage: React.FC = () => {
         {success && <div className="p-3 rounded-[8px] bg-[#eefaf6] border border-[#cdeee3] text-[#159b72] text-[12px]">{success}</div>}
         {error && <div className="p-3 rounded-[8px] bg-[#fdf2f3] border border-[#f8d7da] text-[#d95766] text-[12px]">{error}</div>}
 
-        {showQuickRegister && (
+        {canManageFrontDesk && showQuickRegister && (
           <form onSubmit={handleQuickRegisterPatient} className="bg-white border border-[#eae8f1] rounded-[12px] p-4 grid grid-cols-1 sm:grid-cols-5 gap-3 items-end">
             <input required value={regFirstName} onChange={(e) => setRegFirstName(e.target.value)} placeholder="First Name *" className="h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]" />
             <input value={regLastName} onChange={(e) => setRegLastName(e.target.value)} placeholder="Last Name" className="h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]" />
@@ -435,6 +459,8 @@ export const ClinicPortalPage: React.FC = () => {
         )}
 
         {/* Book Appointment Form */}
+        {canManageFrontDesk && (
+        <>
         <form onSubmit={handleBookAppointment} className="bg-white border border-[#eae8f1] rounded-[12px] p-4 space-y-3 shadow-sm">
           <div className="grid grid-cols-1 sm:grid-cols-6 gap-3 items-end">
             <div className="sm:col-span-2">
@@ -532,6 +558,8 @@ export const ClinicPortalPage: React.FC = () => {
             Walk-in Check-in
           </Button>
         </form>
+        </>
+        )}
 
         {/* Reschedule / Cancel Inline Panels */}
         {rescheduleAppt && (
@@ -615,12 +643,18 @@ export const ClinicPortalPage: React.FC = () => {
                       <td className="py-2.5 px-4 uppercase text-[10px] text-[#77778b]">{a.booking_source}</td>
                       <td className="py-2.5 px-4"><Badge variant={a.status === 'completed' ? 'active' : a.status === 'cancelled' ? 'suspended' : 'neutral'}>{a.status}</Badge></td>
                       <td className="py-2.5 px-4 text-right space-x-1.5">
-                        {a.status === 'confirmed' && !a.patient_visit && (
-                          <Button size="sm" variant="secondary" icon={<CheckCircle className="w-3 h-3" />} onClick={() => void handleCheckIn(a.id)}>
-                            Check-in
+                        {canManageFrontDesk && a.status === 'confirmed' && !a.patient_visit && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            icon={<CheckCircle className="w-3 h-3" />}
+                            disabled={submittingActionId === a.id}
+                            onClick={() => void handleCheckIn(a.id)}
+                          >
+                            {submittingActionId === a.id ? 'Checking in...' : 'Check-in'}
                           </Button>
                         )}
-                        {(a.status === 'pending' || a.status === 'confirmed') && (
+                        {canManageFrontDesk && (a.status === 'pending' || a.status === 'confirmed') && (
                           <Button
                             size="sm"
                             variant="outline"
@@ -634,7 +668,7 @@ export const ClinicPortalPage: React.FC = () => {
                             Reschedule
                           </Button>
                         )}
-                        {(a.status === 'pending' || a.status === 'confirmed' || a.status === 'checked_in') && (
+                        {canManageFrontDesk && (a.status === 'pending' || a.status === 'confirmed' || a.status === 'checked_in') && (
                           <Button
                             size="sm"
                             variant="outline"
@@ -684,14 +718,15 @@ export const ClinicPortalPage: React.FC = () => {
                       <td className="py-2.5 px-4 uppercase text-[11px]">{v.visit_type}</td>
                       <td className="py-2.5 px-4"><Badge variant={v.status === 'completed' ? 'active' : 'inactive'}>{v.status}</Badge></td>
                       <td className="py-2.5 px-4 text-right">
-                        {v.status !== 'completed' && v.status !== 'cancelled' && (
+                        {canManageFrontDesk && v.status !== 'completed' && v.status !== 'cancelled' && (
                           <Button
                             size="sm"
                             variant="primary"
                             icon={<CheckCircle className="w-3 h-3" />}
+                            disabled={submittingActionId === v.id}
                             onClick={() => void handleCheckout(v.id, v.visit_number)}
                           >
-                            Checkout
+                            {submittingActionId === v.id ? 'Checking out...' : 'Checkout'}
                           </Button>
                         )}
                       </td>

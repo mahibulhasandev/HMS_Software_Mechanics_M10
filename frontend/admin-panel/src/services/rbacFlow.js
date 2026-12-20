@@ -30,6 +30,7 @@ export function resolvePortalsForRole(role, isSuperUser) {
       break;
     case 'nurse':
       portals.add('diagnostic');
+      portals.add('patients');
       break;
     case 'receptionist':
       portals.add('clinic');

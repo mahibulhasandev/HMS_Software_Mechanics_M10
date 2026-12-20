@@ -24,8 +24,13 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from apps.doctors.models import Doctor, DoctorDepartment
-from apps.doctors.serializers import DoctorDepartmentSerializer, DoctorSerializer
-from apps.doctors.permissions import IsDoctorTenantPermission
+from apps.doctors.serializers import (
+    DoctorDepartmentSerializer,
+    DoctorDepartmentWriteSerializer,
+    DoctorSerializer,
+)
+from apps.doctors.permissions import IsDoctorTenantPermission, _resolve_hospital_id
+from apps.hospitals.permissions import IsHospitalAdminUser
 from apps.core.models import EmployeeRole
 
 
@@ -42,6 +47,52 @@ class DoctorDepartmentViewSet(viewsets.ReadOnlyModelViewSet):
             hospital_id=hospital_id,
             is_active=True,
         ).order_by("name")
+
+
+class HospitalAdminDoctorDepartmentViewSet(viewsets.ModelViewSet):
+    """
+    /api/admin/doctor-departments/
+    Hospital-scoped DoctorDepartment management strictly for Hospital Admins
+    (and Superusers with explicit X-Hospital-ID). Preserves /api/doctor-departments/
+    as a read-only directory for general hospital staff.
+    """
+
+    serializer_class = DoctorDepartmentWriteSerializer
+    authentication_classes = [SessionAuthentication]
+    permission_classes = [IsAuthenticated, IsHospitalAdminUser]
+    http_method_names = ["get", "post", "patch", "put", "head", "options"]
+
+    def _require_hospital_id(self):
+        hospital_id = _resolve_hospital_id(self.request, self)
+        if not hospital_id:
+            raise PermissionDenied("Valid hospital context (X-Hospital-ID header) is required.")
+        return hospital_id
+
+    def get_queryset(self):
+        hospital_id = _resolve_hospital_id(self.request, self)
+        if not hospital_id:
+            return DoctorDepartment.objects.none()
+        return DoctorDepartment.objects.filter(hospital_id=hospital_id).order_by("name")
+
+    def perform_create(self, serializer):
+        hospital_id = self._require_hospital_id()
+        try:
+            with transaction.atomic():
+                serializer.save(hospital_id=hospital_id)
+        except IntegrityError:
+            raise ValidationError(
+                {"name": "A doctor department with this name already exists in this hospital."}
+            )
+
+    def perform_update(self, serializer):
+        self._require_hospital_id()
+        try:
+            with transaction.atomic():
+                serializer.save()
+        except IntegrityError:
+            raise ValidationError(
+                {"name": "A doctor department with this name already exists in this hospital."}
+            )
 
 
 class DoctorViewSet(viewsets.ModelViewSet):

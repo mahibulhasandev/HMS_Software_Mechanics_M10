@@ -198,26 +198,37 @@ class DiagnosticHospitalIsolationAndRBACTests(BaseDiagnosticTestCase):
         from django.utils import timezone
         import uuid
 
+        DoctorDepartment = apps.get_model("doctors", "DoctorDepartment")
+        Doctor = apps.get_model("doctors", "Doctor")
         PatientVisit = apps.get_model("patients", "PatientVisit")
         Consultation = apps.get_model("clinic", "Consultation")
         Prescription = apps.get_model("clinic", "Prescription")
 
-        if not (PatientVisit and Consultation and Prescription):
+        if not (DoctorDepartment and Doctor and PatientVisit and Consultation and Prescription):
             self.skipTest("PatientVisit / Consultation / Prescription models unavailable")
 
+        doc_dept = DoctorDepartment.objects.create(
+            hospital=self.hospital_a,
+            name=f"General-{uuid.uuid4().hex[:6]}",
+        )
+        doctor_profile = Doctor.objects.create(
+            hospital=self.hospital_a,
+            department=doc_dept,
+            doctor_code=f"DOC-{uuid.uuid4().hex[:6].upper()}",
+            first_name="Test",
+            last_name="Doctor",
+            phone=f"+88017{uuid.uuid4().int % 100000000:08d}",
+        )
         visit_a2 = PatientVisit.objects.create(
             hospital=self.hospital_a,
             patient=self.patient_a2,
             visit_number=f"V-{uuid.uuid4().hex[:8].upper()}",
             visit_date=timezone.now(),
         )
-        consultation = Consultation.objects.first()
-        if not consultation:
-            self.skipTest("No Consultation fixture available")
         consultation_a2 = Consultation.objects.create(
             hospital=self.hospital_a,
             patient_visit=visit_a2,
-            doctor=consultation.doctor,
+            doctor=doctor_profile,
             complaints="Follow-up",
         )
         prescription_a2 = Prescription.objects.create(

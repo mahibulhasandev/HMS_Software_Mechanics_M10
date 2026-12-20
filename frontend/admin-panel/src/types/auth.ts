@@ -11,7 +11,7 @@ export type EmployeeRole =
 
 export interface AuthUser {
   id: string;
-  email: string;
+  email: string | null;
   phone: string | null;
   first_name: string;
   last_name: string;

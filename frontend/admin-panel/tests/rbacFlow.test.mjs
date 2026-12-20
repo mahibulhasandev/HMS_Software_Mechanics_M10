@@ -17,6 +17,7 @@ test('receptionist resolves clinic, patients, doctors, and diagnostic portals', 
 
 test('other department roles keep their scoped portals', () => {
   assert.deepEqual(resolvePortalsForRole('doctor', false), ['doctor', 'diagnostic', 'clinic', 'patients']);
+  assert.deepEqual(resolvePortalsForRole('nurse', false), ['diagnostic', 'patients']);
   assert.deepEqual(resolvePortalsForRole('lab_technician', false), ['diagnostic']);
   assert.deepEqual(resolvePortalsForRole('pharmacist', false), ['pharmacy']);
   assert.deepEqual(resolvePortalsForRole('accountant', false), ['accounting']);

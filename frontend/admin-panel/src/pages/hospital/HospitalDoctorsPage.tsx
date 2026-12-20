@@ -110,6 +110,11 @@ export const HospitalDoctorsPage: React.FC = () => {
   >('active');
   const [submittingDoctor, setSubmittingDoctor] = useState(false);
 
+  // Quick Doctor Department creation (Hospital Admin only)
+  const [newDoctorDeptName, setNewDoctorDeptName] = useState('');
+  const [newDoctorDeptDesc, setNewDoctorDeptDesc] = useState('');
+  const [creatingDoctorDept, setCreatingDoctorDept] = useState(false);
+
   // Schedule Create / Edit state
   const [editingSchedule, setEditingSchedule] = useState<DoctorScheduleItem | null>(null);
   const [schedDoctorId, setSchedDoctorId] = useState('');
@@ -265,6 +270,37 @@ export const HospitalDoctorsPage: React.FC = () => {
     setConsultationFee(doc.consultation_fee);
     setFollowUpFee(doc.follow_up_fee);
     setDoctorStatus(doc.status);
+  };
+
+  const handleCreateDoctorDepartment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeHospitalId || !newDoctorDeptName.trim() || creatingDoctorDept) return;
+    setCreatingDoctorDept(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      const created = await apiFetch<DoctorDepartmentItem>(
+        '/api/admin/doctor-departments/',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            name: newDoctorDeptName.trim(),
+            description: newDoctorDeptDesc.trim(),
+            is_active: true,
+          }),
+        },
+        { hospitalId: activeHospitalId }
+      );
+      setNewDoctorDeptName('');
+      setNewDoctorDeptDesc('');
+      setSuccess(`Doctor department '${created.name}' created.`);
+      await loadData();
+      setDepartmentId(created.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create doctor department.');
+    } finally {
+      setCreatingDoctorDept(false);
+    }
   };
 
   const handleSaveDoctor = async (e: React.FormEvent) => {
@@ -436,6 +472,34 @@ export const HospitalDoctorsPage: React.FC = () => {
 
         {success && <div className="p-3 rounded-[8px] bg-[#eefaf6] border border-[#cdeee3] text-[#159b72] text-[12px]">{success}</div>}
         {error && <div className="p-3 rounded-[8px] bg-[#fdf2f3] border border-[#f8d7da] text-[#d95766] text-[12px]">{error}</div>}
+
+        {/* Create Doctor Department (Hospital Admin) */}
+        {canManageDoctors && (
+          <form onSubmit={handleCreateDoctorDepartment} className="bg-white border border-[#eae8f1] rounded-[12px] p-4 flex flex-wrap items-end gap-3 shadow-sm">
+            <div className="flex-1 min-w-[180px]">
+              <label className="block text-[10px] font-semibold text-[#77778b] mb-1">New Doctor Department *</label>
+              <input
+                required
+                value={newDoctorDeptName}
+                onChange={(e) => setNewDoctorDeptName(e.target.value)}
+                placeholder="e.g. Cardiology, General Medicine"
+                className="w-full h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]"
+              />
+            </div>
+            <div className="flex-1 min-w-[200px]">
+              <label className="block text-[10px] font-semibold text-[#77778b] mb-1">Description (optional)</label>
+              <input
+                value={newDoctorDeptDesc}
+                onChange={(e) => setNewDoctorDeptDesc(e.target.value)}
+                placeholder="Clinical specialty unit"
+                className="w-full h-[36px] px-2.5 rounded-[8px] border border-[#dad7e8] text-[12px]"
+              />
+            </div>
+            <Button type="submit" variant="outline" disabled={creatingDoctorDept || !activeHospitalId} icon={<Plus className="w-3.5 h-3.5" />}>
+              {creatingDoctorDept ? 'Adding...' : 'Add Doctor Department'}
+            </Button>
+          </form>
+        )}
 
         {/* Create / Edit Doctor Form */}
         {canManageDoctors && (

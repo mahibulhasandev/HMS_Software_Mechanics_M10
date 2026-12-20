@@ -61,7 +61,7 @@ class IsHospitalAdminUser(permissions.BasePermission):
         if request.user.is_superuser:
             return True
 
-        hospital_id = getattr(obj, "id", None) or getattr(obj, "hospital_id", None)
+        hospital_id = getattr(obj, "hospital_id", None) or getattr(obj, "id", None)
         if not hospital_id:
             return False
 

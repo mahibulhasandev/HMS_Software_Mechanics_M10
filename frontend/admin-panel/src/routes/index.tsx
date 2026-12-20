@@ -1,26 +1,59 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
-import { PlatformDashboard } from '../pages/platform/PlatformDashboard';
-import { HospitalListPage } from '../pages/platform/hospitals/HospitalListPage';
-import { HospitalDetailsPage } from '../pages/platform/hospitals/HospitalDetailsPage';
-import { HospitalCreatePage } from '../pages/platform/hospitals/HospitalCreatePage';
-import { HospitalEditPage } from '../pages/platform/hospitals/HospitalEditPage';
-import { HospitalDashboard } from '../pages/hospital/HospitalDashboard';
-import { HospitalEmployeesPage } from '../pages/hospital/HospitalEmployeesPage';
-import { HospitalDepartmentsPage } from '../pages/hospital/HospitalDepartmentsPage';
-import { HospitalProfilePage } from '../pages/hospital/HospitalProfilePage';
-import { HospitalDoctorsPage } from '../pages/hospital/HospitalDoctorsPage';
-import { PatientsPage } from '../pages/patients/PatientsPage';
-import { ClinicPortalPage } from '../pages/clinic/ClinicPortalPage';
-import { DoctorPortalPage } from '../pages/doctor/DoctorPortalPage';
-import { DiagnosticPage } from '../pages/diagnostic/DiagnosticPage';
-import { PharmacyPage } from '../pages/pharmacy/PharmacyPage';
-import { AccountingPage } from '../pages/accounting/AccountingPage';
 import { LoginPage } from '../pages/auth/LoginPage';
 import { ProtectedRoute } from '../components/auth/ProtectedRoute';
 import { PlaceholderPage } from '../components/layout/PlaceholderPage';
 import { Button } from '../components/common/Button';
 import { useAuth } from '../context/AuthContext';
+
+const PlatformDashboard = lazy(() =>
+  import('../pages/platform/PlatformDashboard').then((m) => ({ default: m.PlatformDashboard }))
+);
+const HospitalListPage = lazy(() =>
+  import('../pages/platform/hospitals/HospitalListPage').then((m) => ({ default: m.HospitalListPage }))
+);
+const HospitalDetailsPage = lazy(() =>
+  import('../pages/platform/hospitals/HospitalDetailsPage').then((m) => ({ default: m.HospitalDetailsPage }))
+);
+const HospitalCreatePage = lazy(() =>
+  import('../pages/platform/hospitals/HospitalCreatePage').then((m) => ({ default: m.HospitalCreatePage }))
+);
+const HospitalEditPage = lazy(() =>
+  import('../pages/platform/hospitals/HospitalEditPage').then((m) => ({ default: m.HospitalEditPage }))
+);
+const HospitalDashboard = lazy(() =>
+  import('../pages/hospital/HospitalDashboard').then((m) => ({ default: m.HospitalDashboard }))
+);
+const HospitalEmployeesPage = lazy(() =>
+  import('../pages/hospital/HospitalEmployeesPage').then((m) => ({ default: m.HospitalEmployeesPage }))
+);
+const HospitalDepartmentsPage = lazy(() =>
+  import('../pages/hospital/HospitalDepartmentsPage').then((m) => ({ default: m.HospitalDepartmentsPage }))
+);
+const HospitalProfilePage = lazy(() =>
+  import('../pages/hospital/HospitalProfilePage').then((m) => ({ default: m.HospitalProfilePage }))
+);
+const HospitalDoctorsPage = lazy(() =>
+  import('../pages/hospital/HospitalDoctorsPage').then((m) => ({ default: m.HospitalDoctorsPage }))
+);
+const PatientsPage = lazy(() =>
+  import('../pages/patients/PatientsPage').then((m) => ({ default: m.PatientsPage }))
+);
+const ClinicPortalPage = lazy(() =>
+  import('../pages/clinic/ClinicPortalPage').then((m) => ({ default: m.ClinicPortalPage }))
+);
+const DoctorPortalPage = lazy(() =>
+  import('../pages/doctor/DoctorPortalPage').then((m) => ({ default: m.DoctorPortalPage }))
+);
+const DiagnosticPage = lazy(() =>
+  import('../pages/diagnostic/DiagnosticPage').then((m) => ({ default: m.DiagnosticPage }))
+);
+const PharmacyPage = lazy(() =>
+  import('../pages/pharmacy/PharmacyPage').then((m) => ({ default: m.PharmacyPage }))
+);
+const AccountingPage = lazy(() =>
+  import('../pages/accounting/AccountingPage').then((m) => ({ default: m.AccountingPage }))
+);
 import {
   platformUserProfile,
   platformWorkspaceNav,
@@ -68,7 +101,14 @@ const UnauthorizedPage: React.FC = () => {
 
 export const AppRoutes: React.FC = () => {
   return (
-    <Routes>
+    <Suspense
+      fallback={
+        <div className="min-h-screen bg-[#f6f5fa] flex items-center justify-center text-[13px] text-[#77778b]">
+          Loading portal...
+        </div>
+      }
+    >
+      <Routes>
       {/* Public Authentication Route */}
       <Route path="/login" element={<LoginPage />} />
       <Route path="/unauthorized" element={<UnauthorizedPage />} />
@@ -352,7 +392,7 @@ export const AppRoutes: React.FC = () => {
       <Route
         path="/patients"
         element={
-          <ProtectedRoute allowedRoles={['doctor', 'receptionist', 'hospital_admin']}>
+          <ProtectedRoute allowedRoles={['doctor', 'receptionist', 'nurse', 'hospital_admin']}>
             <PatientsPage />
           </ProtectedRoute>
         }
@@ -384,6 +424,7 @@ export const AppRoutes: React.FC = () => {
 
       {/* Catch-all fallback */}
       <Route path="*" element={<HomeRedirect />} />
-    </Routes>
+      </Routes>
+    </Suspense>
   );
 };

@@ -1,6 +1,7 @@
 import json
 import datetime
 from django.test import TestCase, RequestFactory
+from django.utils import timezone
 from django.contrib.auth import get_user_model
 from django.contrib.admin.sites import AdminSite
 from django.contrib.admin.views.autocomplete import AutocompleteJsonView
@@ -241,14 +242,14 @@ class AdminTenantSecurityAndAutocompleteTests(TestCase):
             patient=cls.patient_a,
             visit_number="VIS-A-001",
             visit_type="opd",
-            visit_date=datetime.date.today(),
+            visit_date=timezone.now(),
         )
         cls.visit_b = PatientVisit.objects.create(
             hospital=cls.hospital_b,
             patient=cls.patient_b,
             visit_number="VIS-B-001",
             visit_type="opd",
-            visit_date=datetime.date.today(),
+            visit_date=timezone.now(),
         )
 
     def setUp(self):

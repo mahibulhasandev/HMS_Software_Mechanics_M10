@@ -149,6 +149,10 @@ export const PharmacyPage: React.FC = () => {
   const [newCategoryName, setNewCategoryName] = useState('');
   const [newSupplierName, setNewSupplierName] = useState('');
   const [newSupplierPhone, setNewSupplierPhone] = useState('');
+  const [dispensingId, setDispensingId] = useState<string | null>(null);
+  const [savingMedicine, setSavingMedicine] = useState(false);
+  const [creatingCategory, setCreatingCategory] = useState(false);
+  const [creatingSupplier, setCreatingSupplier] = useState(false);
 
   // Batch Stock Intake state
   const [batchMedicineId, setBatchMedicineId] = useState('');
@@ -259,8 +263,8 @@ export const PharmacyPage: React.FC = () => {
       setCategories(catList);
       setSuppliers(supList);
       setStockTransactions(unwrapList(txRes));
-      if (catList.length > 0 && !newMedCategory) setNewMedCategory(catList[0].id);
-      if (medList.length > 0 && !batchMedicineId) setBatchMedicineId(medList[0].id);
+      if (catList.length > 0) setNewMedCategory((prev) => prev || catList[0].id);
+      if (medList.length > 0) setBatchMedicineId((prev) => prev || medList[0].id);
     } catch (err) {
       setError(describeApiError(err, 'Failed to load pharmacy data.'));
     } finally {
@@ -308,13 +312,21 @@ export const PharmacyPage: React.FC = () => {
       is_fully_dispensed: false,
     };
 
-  const getAvailableBatches = (item: PharmacyPrescription['items'][number]) =>
-    item.medicine_id
-      ? batches.filter((batch) => batch.medicine === item.medicine_id && batch.quantity_available > 0)
+  const getAvailableBatches = (item: PharmacyPrescription['items'][number]) => {
+    const today = new Date().toISOString().slice(0, 10);
+    return item.medicine_id
+      ? batches.filter(
+          (batch) =>
+            batch.medicine === item.medicine_id &&
+            batch.quantity_available > 0 &&
+            batch.expiry_date >= today
+        )
       : [];
+  };
 
   const handleDispense = async (prescription: PharmacyPrescription) => {
-    if (!activeHospitalId) return;
+    if (!activeHospitalId || dispensingId) return;
+    setDispensingId(prescription.id);
     setError(null);
     setSuccess(null);
 
@@ -337,7 +349,8 @@ export const PharmacyPage: React.FC = () => {
       .filter((x): x is { prescription_item_id: string; batch_id: string; quantity: number } => x !== null);
 
     if (payloadItems.length === 0) {
-      setError('No catalog medicine has both remaining prescribed quantity and an available matching batch. Manual medicines require manual review.');
+      setDispensingId(null);
+      setError('No catalog medicine has both remaining prescribed quantity and an available non-expired matching batch. Manual medicines require manual review.');
       return;
     }
 
@@ -357,6 +370,8 @@ export const PharmacyPage: React.FC = () => {
       await loadData();
     } catch (err) {
       setError(describeApiError(err, 'Failed to dispense prescription.'));
+    } finally {
+      setDispensingId(null);
     }
   };
 
@@ -376,7 +391,8 @@ export const PharmacyPage: React.FC = () => {
 
   const handleSaveMedicine = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeHospitalId || !editingMed) return;
+    if (!activeHospitalId || !editingMed || savingMedicine) return;
+    setSavingMedicine(true);
     setError(null);
     setSuccess(null);
     try {
@@ -397,6 +413,8 @@ export const PharmacyPage: React.FC = () => {
       await loadData();
     } catch (err) {
       setError(describeApiError(err, 'Failed to update medicine.'));
+    } finally {
+      setSavingMedicine(false);
     }
   };
 
@@ -411,7 +429,8 @@ export const PharmacyPage: React.FC = () => {
 
   const handleQuickCreateCategory = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeHospitalId || !newCategoryName.trim()) return;
+    if (!activeHospitalId || !newCategoryName.trim() || creatingCategory) return;
+    setCreatingCategory(true);
     setError(null);
     setSuccess(null);
     try {
@@ -433,12 +452,15 @@ export const PharmacyPage: React.FC = () => {
       setNewMedCategory(created.id);
     } catch (err) {
       setError(describeApiError(err, 'Failed to create medicine category.'));
+    } finally {
+      setCreatingCategory(false);
     }
   };
 
   const handleQuickCreateSupplier = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeHospitalId || !newSupplierName.trim() || !newSupplierPhone.trim()) return;
+    if (!activeHospitalId || !newSupplierName.trim() || !newSupplierPhone.trim() || creatingSupplier) return;
+    setCreatingSupplier(true);
     setError(null);
     setSuccess(null);
     try {
@@ -689,14 +711,20 @@ export const PharmacyPage: React.FC = () => {
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="text-[12px]">
                         <span className="font-bold text-[#202033]">{p.patient_name || 'Patient'}</span>
-                        {p.doctor_name && <span className="text-[#77778b] ml-2">Dr. {p.doctor_name}</span>}
+                        {p.doctor_name && <span className="text-[#77778b] ml-2">{p.doctor_name}</span>}
                         <span className="text-[#77778b] ml-2">{new Date(p.prescribed_at).toLocaleDateString()}</span>
                       </div>
                       <div className="flex items-center gap-2">
                         <Badge variant={statusVariant}>{dispensingStatus.replace(/_/g, ' ')}</Badge>
                         {hasDispensableCatalogItem && (
-                          <Button size="sm" variant="primary" icon={<PackageCheck className="w-3 h-3" />} onClick={() => void handleDispense(p)}>
-                            Dispense catalog items
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            icon={<PackageCheck className="w-3 h-3" />}
+                            disabled={dispensingId === p.id}
+                            onClick={() => void handleDispense(p)}
+                          >
+                            {dispensingId === p.id ? 'Dispensing...' : 'Dispense catalog items'}
                           </Button>
                         )}
                       </div>

@@ -15,6 +15,31 @@ class DoctorDepartmentSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
 
+class DoctorDepartmentWriteSerializer(serializers.ModelSerializer):
+    hospital_id = serializers.UUIDField(read_only=True)
+
+    class Meta:
+        model = DoctorDepartment
+        fields = ["id", "hospital_id", "name", "description", "is_active"]
+        read_only_fields = ["id", "hospital_id"]
+
+    def validate_name(self, value):
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise serializers.ValidationError("Department name is required.")
+        request = self.context.get("request")
+        hospital_id = get_hospital_id_from_request(request) if request else None
+        if hospital_id:
+            qs = DoctorDepartment.objects.filter(hospital_id=hospital_id, name__iexact=cleaned)
+            if self.instance is not None:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError(
+                    "A doctor department with this name already exists in this hospital."
+                )
+        return cleaned
+
+
 class DoctorSerializer(serializers.ModelSerializer):
     """Secure serializer for the ``Doctor`` model.
 

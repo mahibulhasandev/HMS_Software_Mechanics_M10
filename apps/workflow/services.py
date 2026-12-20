@@ -4,6 +4,7 @@ from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
+from apps.core.models import DepartmentType
 from apps.patients.models import PatientVisit
 from apps.workflow.models import (
     WorkflowDependency,

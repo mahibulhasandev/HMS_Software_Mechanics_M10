@@ -41,6 +41,7 @@ interface WorkflowReportSummary {
       in_progress: number;
       blocked: number;
       completed: number;
+      cancelled: number;
       failed: number;
     }>;
   };
@@ -83,6 +84,7 @@ export const HospitalDashboard: React.FC = () => {
   const [visitLookupId, setVisitLookupId] = useState('');
   const [visitWorkflow, setVisitWorkflow] = useState<VisitWorkflowDetail | null>(null);
   const [overrideReason, setOverrideReason] = useState('');
+  const [actingId, setActingId] = useState<string | null>(null);
 
   const loadDashboard = useCallback(async () => {
     if (!activeHospitalId) {
@@ -111,6 +113,8 @@ export const HospitalDashboard: React.FC = () => {
   }, [loadDashboard]);
 
   const handleRetryEvent = async (eventId: string) => {
+    if (actingId) return;
+    setActingId(eventId);
     setActionMessage(null);
     try {
       await apiFetch(`/api/workflow/events/${eventId}/retry/`, { method: 'POST' }, { hospitalId: activeHospitalId });
@@ -118,6 +122,8 @@ export const HospitalDashboard: React.FC = () => {
       await loadDashboard();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to retry workflow event.');
+    } finally {
+      setActingId(null);
     }
   };
 
@@ -140,10 +146,12 @@ export const HospitalDashboard: React.FC = () => {
   };
 
   const handleUnblockTask = async (taskId: string) => {
+    if (actingId) return;
     if (!overrideReason.trim()) {
       setError('Please enter an override reason before unblocking or force-completing.');
       return;
     }
+    setActingId(taskId);
     setError(null);
     try {
       await apiFetch(
@@ -161,14 +169,18 @@ export const HospitalDashboard: React.FC = () => {
       await loadDashboard();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to unblock task.');
+    } finally {
+      setActingId(null);
     }
   };
 
   const handleForceComplete = async () => {
+    if (actingId) return;
     if (!visitWorkflow || !overrideReason.trim()) {
       setError('Please enter an override reason before force-completing workflow.');
       return;
     }
+    setActingId('force-complete');
     setError(null);
     try {
       const updated = await apiFetch<VisitWorkflowDetail>(
@@ -181,6 +193,8 @@ export const HospitalDashboard: React.FC = () => {
       await loadDashboard();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to force-complete workflow.');
+    } finally {
+      setActingId(null);
     }
   };
 
@@ -263,10 +277,12 @@ export const HospitalDashboard: React.FC = () => {
                 <thead>
                   <tr className="bg-[#f8f7fb] border-b border-[#eae8f1] text-[10px] font-semibold uppercase text-[#77778b]">
                     <th className="py-2.5 px-4">Department</th>
+                    <th className="py-2.5 px-4">Pending</th>
                     <th className="py-2.5 px-4">Ready</th>
                     <th className="py-2.5 px-4">In Progress</th>
                     <th className="py-2.5 px-4">Blocked</th>
                     <th className="py-2.5 px-4">Completed</th>
+                    <th className="py-2.5 px-4">Cancelled</th>
                     <th className="py-2.5 px-4">Failed</th>
                   </tr>
                 </thead>
@@ -276,10 +292,12 @@ export const HospitalDashboard: React.FC = () => {
                       <td className="py-2.5 px-4 font-semibold capitalize text-[#202033]">
                         {dept.department_type}
                       </td>
+                      <td className="py-2.5 px-4">{dept.pending}</td>
                       <td className="py-2.5 px-4">{dept.ready}</td>
                       <td className="py-2.5 px-4">{dept.in_progress}</td>
                       <td className="py-2.5 px-4 text-[#d95766] font-semibold">{dept.blocked}</td>
                       <td className="py-2.5 px-4 text-[#159b72] font-semibold">{dept.completed}</td>
+                      <td className="py-2.5 px-4">{dept.cancelled}</td>
                       <td className="py-2.5 px-4">{dept.failed}</td>
                     </tr>
                   ))}

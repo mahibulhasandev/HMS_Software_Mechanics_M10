@@ -781,6 +781,8 @@ class DoctorAPISecurityTests(TestCase):
 class StaffToDoctorProfileAPITests(TestCase):
     @classmethod
     def setUpTestData(cls):
+        from apps.core.models import Department, DepartmentType
+
         cls.hospital_a = Hospital.objects.create(
             registration_number="HOSP-DOC-FLOW-A",
             name="Doctor Flow Hospital A",
@@ -1038,4 +1040,146 @@ class StaffToDoctorProfileAPITests(TestCase):
         self.assertEqual(departments.status_code, drf_status.HTTP_200_OK)
         self.assertNotIn(
             str(self.department_a.id), {str(row["id"]) for row in departments.data}
+        )
+
+
+class HospitalAdminDoctorDepartmentAPITests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        from apps.core.models import Department, DepartmentType
+
+        cls.hospital_a = Hospital.objects.create(
+            registration_number="HOSP-DOCDEPT-A",
+            name="DocDept Hospital A",
+            address="Dhaka",
+            phone="01755000001",
+        )
+        cls.hospital_b = Hospital.objects.create(
+            registration_number="HOSP-DOCDEPT-B",
+            name="DocDept Hospital B",
+            address="Sylhet",
+            phone="01755000002",
+        )
+        cls.dept_core_a = Department.objects.create(
+            hospital=cls.hospital_a,
+            name="Clinical A",
+            department_type=DepartmentType.CLINICAL,
+        )
+        cls.admin_a = User.objects.create_user(
+            email="admin.docdept.a@hms.org", password="Password123!"
+        )
+        Employee.objects.create(
+            user=cls.admin_a,
+            hospital=cls.hospital_a,
+            department=cls.dept_core_a,
+            employee_id="ADM-DD-A",
+            designation="Hospital Admin",
+            role=EmployeeRole.HOSPITAL_ADMIN,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        )
+        cls.doctor_a = User.objects.create_user(
+            email="doc.docdept.a@hms.org", password="Password123!"
+        )
+        Employee.objects.create(
+            user=cls.doctor_a,
+            hospital=cls.hospital_a,
+            department=cls.dept_core_a,
+            employee_id="DOC-DD-A",
+            designation="Doctor",
+            role=EmployeeRole.DOCTOR,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        )
+        cls.superuser = User.objects.create_superuser(
+            email="super.docdept@hms.org", password="Password123!"
+        )
+
+    def test_hospital_admin_can_manage_doctor_departments_in_own_hospital(self):
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        self.client.force_login(self.admin_a)
+
+        # Create (even if body tries to spoof hospital_b, hospital_id is forced from X-Hospital-ID)
+        create_res = self.client.post(
+            "/api/admin/doctor-departments/",
+            {"name": "Cardiology", "description": "Heart care", "hospital": str(self.hospital_b.id)},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(create_res.status_code, drf_status.HTTP_201_CREATED, create_res.data)
+        self.assertEqual(str(create_res.data["hospital_id"]), str(self.hospital_a.id))
+        dept_id = create_res.data["id"]
+
+        # Duplicate name in same hospital rejected
+        dup_res = self.client.post(
+            "/api/admin/doctor-departments/",
+            {"name": "cardiology"},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(dup_res.status_code, drf_status.HTTP_400_BAD_REQUEST)
+
+        # Update description & toggle active
+        import json
+
+        patch_res = self.client.patch(
+            f"/api/admin/doctor-departments/{dept_id}/",
+            data=json.dumps({"description": "Updated Cardiology", "is_active": False}),
+            content_type="application/json",
+            **headers,
+        )
+        self.assertEqual(patch_res.status_code, drf_status.HTTP_200_OK, patch_res.data)
+        self.assertEqual(patch_res.data["is_active"], False)
+
+        # Read-only endpoint only returns active departments
+        ro_res = self.client.get("/api/doctor-departments/", **headers)
+        self.assertEqual(ro_res.status_code, drf_status.HTTP_200_OK)
+        self.assertNotIn(dept_id, {str(r["id"]) for r in ro_res.data})
+
+    def test_unauthorized_roles_and_cross_hospital_access_rejected(self):
+        headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        headers_b = {"HTTP_X_HOSPITAL_ID": str(self.hospital_b.id)}
+
+        # Non-admin doctor rejected on admin endpoint and read-only write
+        self.client.force_login(self.doctor_a)
+        self.assertEqual(
+            self.client.post(
+                "/api/admin/doctor-departments/",
+                {"name": "Neurology"},
+                format="json",
+                **headers_a,
+            ).status_code,
+            drf_status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/doctor-departments/",
+                {"name": "Neurology"},
+                format="json",
+                **headers_a,
+            ).status_code,
+            drf_status.HTTP_403_FORBIDDEN,
+        )
+
+        # Cross-hospital admin access rejected
+        self.client.force_login(self.admin_a)
+        self.assertEqual(
+            self.client.post(
+                "/api/admin/doctor-departments/",
+                {"name": "Orthopedics"},
+                format="json",
+                **headers_b,
+            ).status_code,
+            drf_status.HTTP_403_FORBIDDEN,
+        )
+
+        # Superuser without X-Hospital-ID rejected
+        self.client.force_login(self.superuser)
+        self.assertEqual(
+            self.client.post(
+                "/api/admin/doctor-departments/",
+                {"name": "Missing Context"},
+                format="json",
+            ).status_code,
+            drf_status.HTTP_403_FORBIDDEN,
         )

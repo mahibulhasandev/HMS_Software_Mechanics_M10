@@ -621,3 +621,193 @@ class EndToEndPatientJourneyTests(TestCase):
         self.assertEqual(ok_res.status_code, status.HTTP_200_OK, ok_res.data)
         visit.refresh_from_db()
         self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
+
+    def test_workflow_e_admin_onboarding_approval_role_and_department_access(self):
+        """
+        Workflow E: Hospital Admin -> Employee Onboard (Pending) -> Approve ->
+        DoctorDepartment + Doctor Profile Creation -> Authorized Department Access
+        & Cross-Hospital Isolation.
+        """
+        admin_user = User.objects.create_user(email="admin.wf_e@hms.org", password="Password123!")
+        Employee.objects.create(
+            user=admin_user,
+            hospital=self.hospital,
+            department=self.clinical_dept,
+            employee_id="ADM-WFE-1",
+            designation="Hospital Admin",
+            role=EmployeeRole.HOSPITAL_ADMIN,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        )
+        other_hospital = Hospital.objects.create(
+            registration_number="HOSP-WFE-OTHER",
+            name="Other WFE Hospital",
+            address="Sylhet",
+            phone="01788000099",
+        )
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital.id)}
+        self.client.force_authenticate(user=admin_user)
+
+        # 1. Onboard pending doctor employee
+        onboard_res = self.client.post(
+            "/api/employees/onboard/",
+            {
+                "first_name": "Nadia",
+                "last_name": "Karim",
+                "email": "nadia.wfe@hms.org",
+                "phone": "+8801788000001",
+                "password": "StrongStaffPassword123!",
+                "employee_id": "DOC-WFE-01",
+                "designation": "Cardiologist",
+                "department": str(self.clinical_dept.id),
+                "role": EmployeeRole.DOCTOR,
+                "auto_approve": False,
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(onboard_res.status_code, status.HTTP_201_CREATED, onboard_res.data)
+        emp_id = onboard_res.data["employee"]["id"]
+
+        # 2. Pending employee cannot access clinical or doctor-department endpoints
+        new_doc_user = User.objects.get(email="nadia.wfe@hms.org")
+        self.client.force_authenticate(user=new_doc_user)
+        self.assertEqual(
+            self.client.get("/api/clinic/doctor-queue/", **headers).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # 3. Hospital Admin approves employee, creates DoctorDepartment, and creates Doctor profile
+        self.client.force_authenticate(user=admin_user)
+        approve_res = self.client.post(f"/api/employees/{emp_id}/approve/", **headers)
+        self.assertEqual(approve_res.status_code, status.HTTP_200_OK, approve_res.data)
+
+        dd_res = self.client.post(
+            "/api/admin/doctor-departments/",
+            {"name": "Cardiology WFE"},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(dd_res.status_code, status.HTTP_201_CREATED, dd_res.data)
+
+        doc_res = self.client.post(
+            "/api/doctors/",
+            {
+                "department": dd_res.data["id"],
+                "employee": emp_id,
+                "doctor_code": "DOC-WFE-PROF-1",
+                "first_name": "Nadia",
+                "last_name": "Karim",
+                "gender": "female",
+                "phone": "+8801788000001",
+                "consultation_fee": "700.00",
+                "follow_up_fee": "350.00",
+                "status": "active",
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(doc_res.status_code, status.HTTP_201_CREATED, doc_res.data)
+
+        # 4. Approved doctor can access doctor queue in own hospital, but not pharmacy or other hospital
+        self.client.force_authenticate(user=new_doc_user)
+        self.assertEqual(
+            self.client.get("/api/clinic/doctor-queue/", **headers).status_code,
+            status.HTTP_200_OK,
+        )
+        self.assertEqual(
+            self.client.get("/api/pharmacy/medicines/", **headers).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.client.get(
+                "/api/clinic/doctor-queue/",
+                HTTP_X_HOSPITAL_ID=str(other_hospital.id),
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+    def test_checkout_creates_missing_clinic_checkout_task_without_name_error(self):
+        """
+        Regression test for Clinic checkout when CLINIC_CHECKOUT task was not
+        pre-created (exercises WorkflowOrchestrator.checkout_visit line creating
+        CLINIC_CHECKOUT with DepartmentType.CLINICAL).
+        """
+        patient = Patient.objects.create(
+            hospital=self.hospital,
+            patient_number="PAT-CHK-MISS-1",
+            first_name="Checkout",
+            last_name="Regression",
+            gender=Patient.Gender.FEMALE,
+            phone="01711000999",
+        )
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital.id)}
+        self.client.force_authenticate(user=self.rec_user)
+        visit_res = self.client.post(
+            "/api/patient-visits/",
+            {
+                "hospital": str(self.hospital.id),
+                "patient": str(patient.id),
+                "visit_type": PatientVisit.VisitType.OPD,
+                "visit_date": timezone.now().isoformat(),
+                "chief_complaint": "Walk-in checkout regression",
+            },
+            format="json",
+            **headers,
+        )
+        self.assertEqual(visit_res.status_code, status.HTTP_201_CREATED, visit_res.data)
+        visit_id = visit_res.data["id"]
+
+        workflow = WorkflowInstance.objects.get(patient_visit_id=visit_id)
+
+        inv = create_visit_invoice(
+            hospital_id=self.hospital.id,
+            patient_visit_id=visit_id,
+            created_by_hospital_user_id=self.cashier_emp.id,
+        )
+        from apps.accounting.models import InvoiceItem, InvoiceItemStatus
+
+        with accounting_rls_context(self.hospital.id):
+            InvoiceItem.objects.create(
+                hospital_id=self.hospital.id,
+                invoice=inv,
+                department_id=self.clinical_dept.id,
+                description="OPD Fee",
+                quantity=1,
+                unit_price=Decimal("200.00"),
+                line_total=Decimal("200.00"),
+                status=InvoiceItemStatus.ACTIVE,
+            )
+            inv.subtotal = Decimal("200.00")
+            inv.total = Decimal("200.00")
+            inv.save(update_fields=["subtotal", "total"])
+        inv = issue_invoice(invoice_id=inv.id, hospital_id=self.hospital.id)
+        record_invoice_payment(
+            hospital_id=self.hospital.id,
+            invoice_id=inv.id,
+            account_id=self.cash_account.id,
+            amount=Decimal("200.00"),
+            method="cash",
+            received_by_hospital_user_id=self.cashier_emp.id,
+            idempotency_key="chk-missing-task-pay",
+        )
+
+        # Complete remaining non-checkout tasks after payment so CLINIC_CHECKOUT is absent
+        WorkflowTask.objects.filter(workflow=workflow).exclude(
+            task_type=WorkflowTask.TaskType.CLINIC_CHECKOUT
+        ).update(status=WorkflowTask.Status.COMPLETED)
+        WorkflowTask.objects.filter(
+            workflow=workflow, task_type=WorkflowTask.TaskType.CLINIC_CHECKOUT
+        ).delete()
+        checkout_res = self.client.post(f"/api/patient-visits/{visit_id}/checkout/", **headers)
+        self.assertEqual(checkout_res.status_code, status.HTTP_200_OK, checkout_res.data)
+        visit = PatientVisit.objects.get(pk=visit_id)
+        self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
+        self.assertTrue(
+            WorkflowTask.objects.filter(
+                workflow=workflow,
+                task_type=WorkflowTask.TaskType.CLINIC_CHECKOUT,
+                status=WorkflowTask.Status.COMPLETED,
+                department_type=DepartmentType.CLINICAL,
+            ).exists()
+        )
