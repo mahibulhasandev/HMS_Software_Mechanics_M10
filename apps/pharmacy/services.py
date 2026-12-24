@@ -216,6 +216,24 @@ def dispense_prescription(
             {"prescription_id": "Prescription does not have an associated patient."}
         )
 
+    if invoice_id is not None:
+        from apps.accounting.models import Invoice, InvoiceStatus
+        from apps.accounting.rls import accounting_rls_context
+
+        with accounting_rls_context(hospital_id):
+            linked_invoice = Invoice.objects.filter(
+                id=invoice_id,
+                hospital_id=hospital_id,
+            ).first()
+        if linked_invoice is None:
+            raise ValidationError({"invoice_id": "Invoice not found in this hospital."})
+        if linked_invoice.status == InvoiceStatus.VOIDED:
+            raise ValidationError({"invoice_id": "Cannot link dispensing to a voided invoice."})
+        if linked_invoice.patient_id and linked_invoice.patient_id != patient.id:
+            raise ValidationError({"invoice_id": "Invoice does not belong to this patient."})
+        if visit_id and linked_invoice.patient_visit_id and linked_invoice.patient_visit_id != visit_id:
+            raise ValidationError({"invoice_id": "Invoice does not belong to this patient visit."})
+
     if not items_data:
         raise ValidationError({"items": "At least one item must be provided for dispensing."})
 
@@ -275,16 +293,34 @@ def dispense_prescription(
     if not sale_number:
         sale_number = f"SALE-{timezone.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
 
-    batch_ids = [item["batch_id"] for item in items_data]
+    batch_ids = sorted({str(item["batch_id"]) for item in items_data})
     batches = {
         str(b.id): b
         for b in MedicineBatch.objects.select_for_update()
         .filter(id__in=batch_ids, hospital_id=hospital_id)
+        .order_by("id")
     }
     for b_id in batch_ids:
-        if str(b_id) not in batches:
+        if b_id not in batches:
             raise ValidationError(
                 {"items": f"MedicineBatch '{b_id}' not found or belongs to another hospital."}
+            )
+
+    requested_by_batch = {}
+    for entry in items_data:
+        b_id = str(entry["batch_id"])
+        requested_by_batch[b_id] = requested_by_batch.get(b_id, 0) + int(entry["quantity"])
+
+    for b_id, total_requested in requested_by_batch.items():
+        batch = batches[b_id]
+        if batch.quantity_available < total_requested:
+            raise ValidationError(
+                {
+                    "items": (
+                        f"Insufficient stock in batch '{batch.batch_number}' for medicine '{batch.medicine.name}'. "
+                        f"Available: {batch.quantity_available}, Requested: {total_requested}."
+                    )
+                }
             )
 
     # Validate batches match the prescribed medicine and have sufficient quantity

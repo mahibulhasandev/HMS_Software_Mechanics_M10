@@ -1,5 +1,7 @@
 import datetime
-from django.db import models, transaction
+import hashlib
+from django.db import connection, models, transaction
+from django.db.models import ProtectedError
 from django.utils import timezone
 from rest_framework import viewsets, status
 from rest_framework.authentication import SessionAuthentication
@@ -34,6 +36,20 @@ from apps.clinic.permissions import (
 )
 from apps.doctors.models import Doctor
 from apps.patients.services import generate_visit_number
+
+
+def _acquire_appointment_slot_lock(hospital_id, doctor_id, appointment_date, appointment_time) -> None:
+    """
+    Acquire a PostgreSQL transaction-scoped advisory lock for an appointment slot
+    so concurrent bookings on an empty slot cannot double-book.
+    """
+    if connection.vendor != "postgresql":
+        return
+    raw_key = f"appt_slot:{hospital_id}:{doctor_id}:{appointment_date.isoformat()}:{appointment_time.isoformat()}"
+    digest = hashlib.sha256(raw_key.encode("utf-8")).digest()
+    lock_id = int.from_bytes(digest[:8], byteorder="big", signed=True)
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_advisory_xact_lock(%s)", [lock_id])
 from apps.patients.permissions import get_active_employee_for_hospital, get_employee_model_and_enums
 from apps.patients.models import PatientVisit
 from apps.patients.serializers import PatientVisitSerializer
@@ -144,7 +160,12 @@ class DoctorScheduleViewSet(viewsets.ModelViewSet):
             elif employee.role != "hospital_admin" and employee.role != "admin":
                 raise PermissionDenied("Only hospital administrators and the doctor themselves can delete schedules.")
 
-        instance.delete()
+        try:
+            instance.delete()
+        except ProtectedError:
+            raise ValidationError(
+                {"detail": "Cannot delete this doctor schedule because related records exist."}
+            )
 
 
 class AppointmentViewSet(viewsets.ModelViewSet):
@@ -157,6 +178,7 @@ class AppointmentViewSet(viewsets.ModelViewSet):
     serializer_class = AppointmentSerializer
     authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsClinicStaff]
+    http_method_names = ["get", "post", "put", "patch", "head", "options"]
 
     def get_queryset(self):
         user = self.request.user
@@ -221,10 +243,14 @@ class AppointmentViewSet(viewsets.ModelViewSet):
                 )
 
         # Critical Booking Concurrency Protection
-        # We acquire an atomic transaction with a database-level lock or deterministic check
+        # Acquire transaction-scoped advisory lock so empty slots cannot double-book
         with transaction.atomic():
-            # Concurrency double-booking check:
-            # Query active appointments for this doctor, date, and time using select_for_update
+            _acquire_appointment_slot_lock(
+                target_hospital.id,
+                target_doctor.id,
+                appointment_date,
+                appointment_time,
+            )
             active_statuses = [
                 Appointment.Status.PENDING,
                 Appointment.Status.CONFIRMED,
@@ -289,6 +315,12 @@ class AppointmentViewSet(viewsets.ModelViewSet):
             new_doctor != instance.doctor):
 
             with transaction.atomic():
+                _acquire_appointment_slot_lock(
+                    target_hospital.id,
+                    new_doctor.id,
+                    new_date,
+                    new_time,
+                )
                 active_statuses = [
                     Appointment.Status.PENDING,
                     Appointment.Status.CONFIRMED,
@@ -398,6 +430,109 @@ class AppointmentViewSet(viewsets.ModelViewSet):
             "appointment": appt_serializer.data,
             "patient_visit": visit_serializer.data,
         }, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"], url_path="cancel")
+    def cancel(self, request, pk=None):
+        """
+        POST /api/clinic/appointments/{id}/cancel/
+        Cancels an appointment atomically with mandatory cancellation_reason.
+        For CHECKED_IN appointments linked to a PatientVisit, verifies no
+        Consultation has started and delegates coordinated cancellation to
+        WorkflowOrchestrator.cancel_visit().
+        """
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from apps.workflow.models import WorkflowInstance
+        from apps.workflow.services import WorkflowOrchestrator
+
+        user = request.user
+        hospital_id = get_hospital_id_from_request(request, self)
+        if not hospital_id:
+            raise ValidationError({"hospital": "Hospital context is required for appointment cancellation."})
+
+        raw_reason = request.data.get("cancellation_reason")
+        if not isinstance(raw_reason, str) or not raw_reason.strip():
+            raise ValidationError({
+                "cancellation_reason": "Cancellation reason must be a non-empty string."
+            })
+        cancellation_reason = raw_reason.strip()
+
+        employee = None
+        if not user.is_superuser:
+            employee = get_active_employee_for_hospital(user, hospital_id)
+            if not employee:
+                raise PermissionDenied("You are not authorized for this hospital.")
+            if employee.role not in {"receptionist", "hospital_admin", "admin", "doctor"}:
+                raise PermissionDenied(f"Role '{employee.role}' cannot cancel appointments.")
+
+        try:
+            with transaction.atomic():
+                visit_id = (
+                    Appointment.objects.filter(pk=pk, hospital_id=hospital_id)
+                    .values_list("patient_visit_id", flat=True)
+                    .first()
+                )
+                if visit_id:
+                    WorkflowInstance.objects.select_for_update().filter(
+                        patient_visit_id=visit_id
+                    ).first()
+                    PatientVisit.objects.select_for_update().get(pk=visit_id)
+
+                appointment = (
+                    Appointment.objects.select_for_update(of=("self",))
+                    .select_related("doctor__employee")
+                    .get(pk=pk, hospital_id=hospital_id)
+                )
+
+                if visit_id is None and appointment.patient_visit_id is not None:
+                    raise ValidationError({
+                        "status": "Appointment was concurrently checked in; retry cancellation."
+                    })
+
+                if not user.is_superuser and employee.role == "doctor":
+                    if not hasattr(appointment.doctor, "employee") or appointment.doctor.employee_id != employee.id:
+                        raise PermissionDenied("Doctors can only cancel their own assigned appointments.")
+
+                if appointment.status in (
+                    Appointment.Status.COMPLETED,
+                    Appointment.Status.NO_SHOW,
+                    Appointment.Status.CANCELLED,
+                ):
+                    raise ValidationError({
+                        "status": f"Cannot cancel an appointment with status '{appointment.status}'."
+                    })
+
+                if appointment.status == Appointment.Status.CHECKED_IN and appointment.patient_visit_id:
+                    if Consultation.objects.filter(
+                        hospital_id=appointment.hospital_id,
+                        patient_visit_id=appointment.patient_visit_id,
+                    ).exists():
+                        raise ValidationError({
+                            "status": "Cannot cancel a checked-in appointment after consultation has started."
+                        })
+                    appointment.cancellation_reason = cancellation_reason
+                    appointment.save(update_fields=["cancellation_reason", "updated_at"])
+                    try:
+                        WorkflowOrchestrator.cancel_visit(
+                            appointment.patient_visit_id,
+                            actor_user=user,
+                            actor_employee=employee,
+                            reason=cancellation_reason,
+                        )
+                    except DjangoValidationError as exc:
+                        detail = exc.message_dict if hasattr(exc, "message_dict") else {"detail": exc.messages}
+                        raise ValidationError(detail)
+                    appointment.refresh_from_db()
+                else:
+                    appointment.status = Appointment.Status.CANCELLED
+                    appointment.cancellation_reason = cancellation_reason
+                    appointment.save(update_fields=["status", "cancellation_reason", "updated_at"])
+        except Appointment.DoesNotExist:
+            raise NotFound("Appointment not found for this hospital.")
+
+        return Response(
+            AppointmentSerializer(appointment, context={"request": request}).data,
+            status=status.HTTP_200_OK,
+        )
 
 
 class DoctorAvailabilityView(viewsets.ViewSet):
@@ -513,6 +648,7 @@ class ConsultationViewSet(viewsets.ModelViewSet):
     serializer_class = ConsultationSerializer
     authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsClinicStaff]
+    http_method_names = ["get", "post", "put", "patch", "head", "options"]
 
     def get_queryset(self):
         user = self.request.user
@@ -668,7 +804,11 @@ class ConsultationViewSet(viewsets.ModelViewSet):
                 WorkflowInstance.objects.select_for_update().filter(
                     patient_visit_id=consultation.patient_visit_id
                 ).first()
-                PatientVisit.objects.select_for_update().get(pk=consultation.patient_visit_id)
+                locked_visit = PatientVisit.objects.select_for_update().get(pk=consultation.patient_visit_id)
+                if locked_visit.status == PatientVisit.Status.CANCELLED:
+                    raise ValidationError({
+                        "patient_visit": "Cannot complete a consultation for a cancelled patient visit."
+                    })
 
             locked_consultation = Consultation.objects.select_for_update().get(pk=consultation.pk)
 
@@ -816,6 +956,7 @@ class PrescriptionViewSet(viewsets.ModelViewSet):
     serializer_class = PrescriptionSerializer
     authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsClinicalOrPharmacyStaff]
+    http_method_names = ["get", "post", "put", "patch", "head", "options"]
 
     def get_queryset(self):
         user = self.request.user
@@ -1062,7 +1203,12 @@ class PrescriptionItemViewSet(viewsets.ModelViewSet):
             if not hasattr(consultation.doctor, "employee") or consultation.doctor.employee_id != employee.id:
                 raise PermissionDenied("Doctors can only delete items from their own prescriptions.")
 
-        instance.delete()
+        try:
+            instance.delete()
+        except ProtectedError:
+            raise ValidationError(
+                {"detail": "Cannot delete this prescription item because dispensing records exist."}
+            )
 
 
 class DoctorQueueView(viewsets.ViewSet):
@@ -1103,6 +1249,8 @@ class DoctorQueueView(viewsets.ViewSet):
             .order_by("created_at")
         )
 
+        is_doctor = False
+        doctor_profile = None
         if not user.is_superuser:
             employee = get_active_employee_for_hospital(user, hospital_id)
             if not employee:
@@ -1110,6 +1258,13 @@ class DoctorQueueView(viewsets.ViewSet):
             if employee.role == "receptionist":
                 raise PermissionDenied("Reception staff cannot access the clinical consultation queue.")
             if employee.role == "doctor":
+                is_doctor = True
+                doctor_profile = Doctor.objects.filter(
+                    employee=employee,
+                    hospital_id=hospital_id,
+                ).first()
+                if doctor_profile is None:
+                    return Response([], status=status.HTTP_200_OK)
                 qs = qs.filter(assigned_employee=employee)
 
         status_filter = request.query_params.get("status")
@@ -1122,21 +1277,39 @@ class DoctorQueueView(viewsets.ViewSet):
         if unassigned and unassigned.lower() in ("true", "1"):
             qs = qs.filter(assigned_employee__isnull=True)
 
-        visit_ids = [t.patient_visit_id for t in qs]
-        consultations_by_visit = {
-            c.patient_visit_id: c
-            for c in Consultation.objects.select_related("doctor").filter(
-                hospital_id=hospital_id,
-                patient_visit_id__in=visit_ids,
+        tasks = list(qs)
+        visit_ids = [t.patient_visit_id for t in tasks]
+        all_consultations_qs = Consultation.objects.select_related("doctor").filter(
+            hospital_id=hospital_id,
+            patient_visit_id__in=visit_ids,
+        )
+        other_doctor_visit_ids = set()
+        if is_doctor:
+            other_doctor_visit_ids = set(
+                all_consultations_qs.exclude(doctor=doctor_profile).values_list(
+                    "patient_visit_id", flat=True
+                )
             )
-        }
+            consultations_qs = list(all_consultations_qs.filter(doctor=doctor_profile))
+        else:
+            consultations_qs = list(all_consultations_qs)
+
+        consultations_by_id = {c.id: c for c in consultations_qs}
+        consultations_by_visit = {c.patient_visit_id: c for c in consultations_qs}
 
         results = []
-        for task in qs:
+        for task in tasks:
             visit = task.patient_visit
             patient = visit.patient
             appt = getattr(visit, "appointment", None)
-            consultation = consultations_by_visit.get(visit.id)
+            if task.reference_model == "clinic.Consultation" and task.reference_id:
+                consultation = consultations_by_id.get(task.reference_id)
+                if is_doctor and consultation is None:
+                    continue
+            else:
+                consultation = consultations_by_visit.get(visit.id)
+                if is_doctor and consultation is None and visit.id in other_doctor_visit_ids:
+                    continue
 
             assigned_doctor_id = None
             if consultation and consultation.doctor_id:

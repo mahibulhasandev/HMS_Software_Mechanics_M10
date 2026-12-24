@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarClock,
   Pencil,
@@ -128,9 +128,42 @@ export const HospitalDoctorsPage: React.FC = () => {
   const [isAvailable, setIsAvailable] = useState(true);
   const [submittingSchedule, setSubmittingSchedule] = useState(false);
 
-  const loadData = useCallback(async () => {
+  const activeHospitalIdRef = useRef<string | null>(activeHospitalId);
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    activeHospitalIdRef.current = activeHospitalId;
+    loadSeqRef.current += 1;
+    setDoctors([]);
+    setDepartments([]);
+    setEmployees([]);
+    setSchedules([]);
+    setEditingDoctor(null);
+    setSelectedEmployeeId('');
+    setDepartmentId('');
+    setDoctorCode('');
+    setFirstName('');
+    setLastName('');
+    setPhone('');
+    setEmail('');
+    setQualifications('');
+    setExperienceYears(0);
+    setEditingSchedule(null);
+    setSchedDoctorId('');
+    setScheduleDoctorFilter('all');
+    setSearchTerm('');
+    setStatusFilter('all');
+    setNewDoctorDeptName('');
+    setNewDoctorDeptDesc('');
     setError(null);
-    if (!activeHospitalId) {
+    setSuccess(null);
+  }, [activeHospitalId]);
+
+  const loadData = useCallback(async () => {
+    const reqSeq = ++loadSeqRef.current;
+    const reqHospitalId = activeHospitalId;
+    setError(null);
+    if (!reqHospitalId) {
       setDoctors([]);
       setDepartments([]);
       setEmployees([]);
@@ -146,22 +179,26 @@ export const HospitalDoctorsPage: React.FC = () => {
         apiFetch<DoctorItem[] | { results: DoctorItem[] }>(
           canManageDoctors ? '/api/doctors/?include_inactive=true' : '/api/doctors/',
           { method: 'GET' },
-          { hospitalId: activeHospitalId }
+          { hospitalId: reqHospitalId }
         ),
         apiFetch<DoctorDepartmentItem[] | { results: DoctorDepartmentItem[] }>(
           '/api/doctor-departments/',
           { method: 'GET' },
-          { hospitalId: activeHospitalId }
+          { hospitalId: reqHospitalId }
         ),
         canManageDoctors
-          ? staffService.listEmployees(activeHospitalId)
+          ? staffService.listEmployees(reqHospitalId)
           : Promise.resolve([] as EmployeeItem[]),
         apiFetch<DoctorScheduleItem[] | { results: DoctorScheduleItem[] }>(
           '/api/clinic/schedules/',
           { method: 'GET' },
-          { hospitalId: activeHospitalId }
+          { hospitalId: reqHospitalId }
         ),
       ]);
+
+      if (reqSeq !== loadSeqRef.current || activeHospitalIdRef.current !== reqHospitalId) {
+        return;
+      }
 
       const docList = unwrapList(docRes);
       const deptList = unwrapList(deptRes);
@@ -170,15 +207,20 @@ export const HospitalDoctorsPage: React.FC = () => {
       setEmployees(empRes);
       setSchedules(unwrapList(schedRes));
 
-      if (deptList.length > 0 && !departmentId) {
-        setDepartmentId(deptList[0].id);
-      }
+      setDepartmentId((prev) =>
+        prev && deptList.some((d) => d.id === prev) ? prev : (deptList[0]?.id ?? '')
+      );
     } catch (err) {
+      if (reqSeq !== loadSeqRef.current || activeHospitalIdRef.current !== reqHospitalId) {
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Failed to load doctor and schedule data.');
     } finally {
-      setLoading(false);
+      if (reqSeq === loadSeqRef.current && activeHospitalIdRef.current === reqHospitalId) {
+        setLoading(false);
+      }
     }
-  }, [activeHospitalId, departmentId, canManageDoctors]);
+  }, [activeHospitalId, canManageDoctors]);
 
   useEffect(() => {
     void loadData();
@@ -330,7 +372,7 @@ export const HospitalDoctorsPage: React.FC = () => {
     try {
       if (editingDoctor) {
         await apiFetch(
-          `/api/doctors/${editingDoctor.id}/`,
+          `/api/doctors/${editingDoctor.id}/?include_inactive=true`,
           { method: 'PATCH', body: JSON.stringify(payload) },
           { hospitalId: activeHospitalId }
         );

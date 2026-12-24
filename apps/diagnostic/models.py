@@ -328,6 +328,9 @@ class DiagnosticReport(models.Model):
     )
     verified_at = models.DateTimeField(null=True, blank=True)
     released_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    rejection_reason = models.TextField(blank=True)
+    rejected_by_hospital_user_id = models.UUIDField(null=True, blank=True)
+    rejected_at = models.DateTimeField(null=True, blank=True)
     file_url = models.TextField(blank=True)
 
     class Meta:

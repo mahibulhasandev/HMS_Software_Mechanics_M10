@@ -67,6 +67,8 @@ interface DiagnosticReportSummary {
   status: 'draft' | 'ready_for_verification' | 'verified' | 'rejected';
   verified_at: string | null;
   released_at: string | null;
+  rejection_reason?: string;
+  rejected_at?: string | null;
   file_url: string;
 }
 
@@ -150,6 +152,9 @@ export const DoctorPortalPage: React.FC = () => {
   const [diagReports, setDiagReports] = useState<DiagnosticReportSummary[]>([]);
   const [diagOrders, setDiagOrders] = useState<DiagnosticOrderSummary[]>([]);
   const [verifyingReportId, setVerifyingReportId] = useState<string | null>(null);
+  const [rejectReportTarget, setRejectReportTarget] = useState<DiagnosticReportSummary | null>(null);
+  const [rejectReportReason, setRejectReportReason] = useState('');
+  const [rejectingReport, setRejectingReport] = useState(false);
 
   const activeHospitalIdRef = useRef<string | null>(activeHospitalId);
   const queueSeqRef = useRef(0);
@@ -165,6 +170,9 @@ export const DoctorPortalPage: React.FC = () => {
     setDiagOrders([]);
     setActiveConsultation(null);
     setVerifyingReportId(null);
+    setRejectReportTarget(null);
+    setRejectReportReason('');
+    setRejectingReport(false);
   }, [activeHospitalId]);
 
   const loadQueue = useCallback(async () => {
@@ -181,7 +189,7 @@ export const DoctorPortalPage: React.FC = () => {
       const [qRes, dRes, mRes, tRes, repRes, ordRes] = await Promise.all([
         apiFetch<QueueRow[]>('/api/clinic/doctor-queue/', { method: 'GET' }, { hospitalId: requestHospitalId }),
         apiFetch<DoctorRecord[] | { results: DoctorRecord[] }>('/api/doctors/', { method: 'GET' }, { hospitalId: requestHospitalId }),
-        apiFetch<MedicineOption[] | { results: MedicineOption[] }>('/api/pharmacy/medicines/', { method: 'GET' }, { hospitalId: requestHospitalId }).catch(() => []),
+        apiFetch<MedicineOption[] | { results: MedicineOption[] }>('/api/pharmacy/prescribing-catalog/', { method: 'GET' }, { hospitalId: requestHospitalId }).catch(() => []),
         apiFetch<DiagnosticTestOption[] | { results: DiagnosticTestOption[] }>('/api/diagnostic/diagnostic-tests/', { method: 'GET' }, { hospitalId: requestHospitalId }).catch(() => []),
         apiFetch<DiagnosticReportSummary[] | { results: DiagnosticReportSummary[] }>('/api/diagnostic/diagnostic-reports/', { method: 'GET' }, { hospitalId: requestHospitalId }).catch(() => []),
         apiFetch<DiagnosticOrderSummary[] | { results: DiagnosticOrderSummary[] }>('/api/diagnostic/test-orders/', { method: 'GET' }, { hospitalId: requestHospitalId }).catch(() => []),
@@ -222,7 +230,13 @@ export const DoctorPortalPage: React.FC = () => {
         setAdvice(detail.advice || '');
         setFollowUpDate(detail.follow_up_date || '');
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to load consultation details.');
+        setActiveConsultation(null);
+        const msg = err instanceof Error ? err.message : 'Failed to load consultation details.';
+        if (/not found|no consultation|forbidden|permission/i.test(msg)) {
+          setError('This consultation is unavailable or assigned to another doctor.');
+        } else {
+          setError(msg);
+        }
       }
     },
     [activeHospitalId]
@@ -473,6 +487,36 @@ export const DoctorPortalPage: React.FC = () => {
       setError(err instanceof Error ? err.message : 'Failed to verify diagnostic report.');
     } finally {
       setVerifyingReportId(null);
+    }
+  };
+
+  const handleRejectDiagnosticReport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeHospitalId || !rejectReportTarget || rejectingReport) return;
+    if (!rejectReportReason.trim()) {
+      setError('Rejection reason is required.');
+      return;
+    }
+    setRejectingReport(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      await apiFetch<DiagnosticReportSummary>(
+        `/api/diagnostic/diagnostic-reports/${rejectReportTarget.id}/reject/`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason: rejectReportReason.trim() }),
+        },
+        { hospitalId: activeHospitalId }
+      );
+      setSuccess(`Diagnostic report ${rejectReportTarget.report_number} rejected.`);
+      setRejectReportTarget(null);
+      setRejectReportReason('');
+      await loadQueue();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to reject diagnostic report.');
+    } finally {
+      setRejectingReport(false);
     }
   };
 
@@ -763,9 +807,29 @@ export const DoctorPortalPage: React.FC = () => {
                         </td>
                         <td className="py-2.5 px-4 max-w-xs">{report.summary || '—'}</td>
                         <td className="py-2.5 px-4">
-                          <Badge variant={report.status === 'verified' ? 'active' : report.status === 'ready_for_verification' ? 'pending' : 'neutral'}>
+                          <Badge
+                            variant={
+                              report.status === 'verified'
+                                ? 'active'
+                                : report.status === 'ready_for_verification'
+                                  ? 'pending'
+                                  : report.status === 'rejected'
+                                    ? 'suspended'
+                                    : 'neutral'
+                            }
+                          >
                             {report.status}
                           </Badge>
+                          {report.rejection_reason && (
+                            <div className="text-[11px] text-[#d95766] mt-1">
+                              Rejected: {report.rejection_reason}
+                            </div>
+                          )}
+                          {report.rejected_at && (
+                            <div className="text-[10px] text-[#77778b] mt-0.5">
+                              {new Date(report.rejected_at).toLocaleString()}
+                            </div>
+                          )}
                         </td>
                         <td className="py-2.5 px-4">
                           {report.released_at ? (
@@ -778,15 +842,28 @@ export const DoctorPortalPage: React.FC = () => {
                         </td>
                         <td className="py-2.5 px-4 text-right">
                           {report.status === 'ready_for_verification' && (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              icon={<ShieldCheck className="w-3 h-3" />}
-                              disabled={isBusy}
-                              onClick={() => void handleVerifyDiagnosticReport(report.id)}
-                            >
-                              {isBusy ? 'Verifying...' : 'Verify Report'}
-                            </Button>
+                            <div className="inline-flex items-center gap-1.5">
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                icon={<ShieldCheck className="w-3 h-3" />}
+                                disabled={isBusy || rejectingReport}
+                                onClick={() => void handleVerifyDiagnosticReport(report.id)}
+                              >
+                                {isBusy ? 'Verifying...' : 'Verify Report'}
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={isBusy || rejectingReport}
+                                onClick={() => {
+                                  setRejectReportTarget(report);
+                                  setRejectReportReason('');
+                                }}
+                              >
+                                Reject
+                              </Button>
+                            </div>
                           )}
                         </td>
                       </tr>
@@ -797,6 +874,27 @@ export const DoctorPortalPage: React.FC = () => {
             </div>
           )}
         </div>
+
+        {rejectReportTarget && (
+          <form onSubmit={handleRejectDiagnosticReport} className="bg-white border border-[#f8d7da] rounded-[12px] p-4 space-y-3">
+            <h3 className="text-[13px] font-bold text-[#d95766]">
+              Reject Diagnostic Report {rejectReportTarget.report_number}
+            </h3>
+            <input
+              required
+              value={rejectReportReason}
+              onChange={(e) => setRejectReportReason(e.target.value)}
+              placeholder="Rejection reason *"
+              className="w-full h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]"
+            />
+            <div className="flex gap-2">
+              <Button type="submit" size="sm" variant="secondary" disabled={rejectingReport || !rejectReportReason.trim()}>
+                {rejectingReport ? 'Rejecting...' : 'Confirm Reject Report'}
+              </Button>
+              <Button type="button" size="sm" variant="outline" onClick={() => setRejectReportTarget(null)}>Close</Button>
+            </div>
+          </form>
+        )}
       </div>
     </DashboardLayout>
   );

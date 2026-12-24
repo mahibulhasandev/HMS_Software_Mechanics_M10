@@ -54,14 +54,25 @@ def resolve_request_hospital_id(request, obj=None, raise_on_conflict=True):
         else None
     )
 
-    provided = [str(v).strip() for v in (header_hid, query_hid, body_hid) if v not in (None, "")]
-    unique_provided = set(provided)
+    normalized_provided = []
+    for raw in (header_hid, query_hid, body_hid):
+        if raw in (None, ""):
+            continue
+        cleaned = str(raw).strip()
+        if not cleaned:
+            continue
+        try:
+            normalized_provided.append(str(uuid.UUID(cleaned)))
+        except (ValueError, TypeError, AttributeError):
+            raise ValidationError({"hospital_id": "Invalid hospital UUID."})
+
+    unique_provided = set(normalized_provided)
     if raise_on_conflict and len(unique_provided) > 1:
         raise ValidationError({
             "hospital_id": "Conflicting hospital identifiers provided across header, query, or payload."
         })
 
-    req_hid = str(header_hid or query_hid or body_hid or "").strip() or None
+    req_hid = normalized_provided[0] if normalized_provided else None
     if obj is not None and getattr(obj, "hospital_id", None):
         obj_hid = str(obj.hospital_id)
         if raise_on_conflict and req_hid and req_hid != obj_hid:
@@ -98,9 +109,12 @@ class IsHospitalStaffForDiagnostic(permissions.BasePermission):
             "create",
             "update",
             "partial_update",
+            "submit_for_verification",
         ):
             return lab_processing_roles
         if view_name == "TestOrderItemViewSet" and action_name in ("update", "partial_update"):
+            return lab_processing_roles
+        if view_name == "TestOrderViewSet" and action_name == "cancel":
             return lab_processing_roles
         if view_name == "TestOrderViewSet" and action_name in ("update", "partial_update"):
             if "status" in getattr(request, "data", {}):
@@ -121,7 +135,7 @@ class IsHospitalStaffForDiagnostic(permissions.BasePermission):
                 EmployeeRole.HOSPITAL_ADMIN,
                 EmployeeRole.ACCOUNTANT,
             }
-        if action_name in ("verify", "issue_access_token", "revoke_access_tokens"):
+        if action_name in ("verify", "reject", "issue_access_token", "revoke_access_tokens"):
             return {
                 EmployeeRole.HOSPITAL_ADMIN,
                 EmployeeRole.DOCTOR,
@@ -148,6 +162,11 @@ class IsHospitalStaffForDiagnostic(permissions.BasePermission):
             EmployeeRole.RECEPTIONIST,
         }
         if request.method in permissions.SAFE_METHODS:
+            if (
+                view_name in ("TestResultViewSet", "DiagnosticReportViewSet")
+                or action_name == "patient_history"
+            ):
+                return read_roles - {EmployeeRole.ACCOUNTANT}
             return read_roles
         if request.method in ("POST", "PUT", "PATCH"):
             return write_roles

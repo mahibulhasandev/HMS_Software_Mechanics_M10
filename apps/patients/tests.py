@@ -8,6 +8,7 @@ from rest_framework.test import APITestCase
 
 from apps.hospitals.models import Hospital
 from apps.patients.models import Patient, PatientVisit
+from apps.patients.services import resolve_hospital_local_date
 from apps.core.models import (
     Employee,
     EmployeeRole,
@@ -491,7 +492,7 @@ class PatientSecurityAndRBACTests(APITestCase):
             HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
         )
         self.assertEqual(res.status_code, status.HTTP_201_CREATED)
-        expected_prefix = f"VIS-{timezone.localdate().strftime('%Y%m%d')}-"
+        expected_prefix = f"VIS-{resolve_hospital_local_date(self.hospital_a, now).strftime('%Y%m%d')}-"
         self.assertEqual(res.data["visit_number"], f"{expected_prefix}0001")
 
     def test_client_supplied_visit_number_is_ignored(self):
@@ -513,13 +514,14 @@ class PatientSecurityAndRBACTests(APITestCase):
         )
         self.assertEqual(res.status_code, status.HTTP_201_CREATED)
         self.assertNotEqual(res.data["visit_number"], "CLIENT-SPOOF-9999")
-        expected_prefix = f"VIS-{timezone.localdate().strftime('%Y%m%d')}-"
+        expected_prefix = f"VIS-{resolve_hospital_local_date(self.hospital_a, now).strftime('%Y%m%d')}-"
         self.assertTrue(res.data["visit_number"].startswith(expected_prefix))
 
     def test_same_day_visits_in_different_hospitals_start_at_0001(self):
         """Hospital-specific sequences start independently at 0001 on the same day."""
-        today_str = timezone.localdate().strftime("%Y%m%d")
         now = timezone.now()
+        today_str_a = resolve_hospital_local_date(self.hospital_a, now).strftime("%Y%m%d")
+        today_str_b = resolve_hospital_local_date(self.hospital_b, now).strftime("%Y%m%d")
 
         self.client.force_authenticate(user=self.receptionist_a_user)
         res_a = self.client.post(
@@ -535,7 +537,7 @@ class PatientSecurityAndRBACTests(APITestCase):
             HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
         )
         self.assertEqual(res_a.status_code, status.HTTP_201_CREATED)
-        self.assertEqual(res_a.data["visit_number"], f"VIS-{today_str}-0001")
+        self.assertEqual(res_a.data["visit_number"], f"VIS-{today_str_a}-0001")
 
         self.client.force_authenticate(user=self.admin_b_user)
         res_b = self.client.post(
@@ -551,7 +553,48 @@ class PatientSecurityAndRBACTests(APITestCase):
             HTTP_X_HOSPITAL_ID=str(self.hospital_b.id),
         )
         self.assertEqual(res_b.status_code, status.HTTP_201_CREATED)
-        self.assertEqual(res_b.data["visit_number"], f"VIS-{today_str}-0001")
+        self.assertEqual(res_b.data["visit_number"], f"VIS-{today_str_b}-0001")
+
+    def test_asia_dhaka_midnight_boundary_numbering(self):
+        """UTC 2026-12-23T18:05:00Z is 2026-12-24 00:05+06:00 in Asia/Dhaka."""
+        from unittest.mock import patch
+
+        self.hospital_a.timezone = "Asia/Dhaka"
+        self.hospital_a.save(update_fields=["timezone"])
+        boundary_utc = datetime.datetime(2026, 12, 23, 18, 5, 0, tzinfo=datetime.timezone.utc)
+        self.assertEqual(resolve_hospital_local_date(self.hospital_a, boundary_utc).strftime("%Y%m%d"), "20261224")
+
+        self.client.force_authenticate(user=self.receptionist_a_user)
+        with patch("django.utils.timezone.now", return_value=boundary_utc):
+            pat_res = self.client.post(
+                reverse("patient-list"),
+                {
+                    "hospital": str(self.hospital_a.id),
+                    "first_name": "Midnight",
+                    "last_name": "Boundary",
+                    "gender": "male",
+                    "phone": "01799990011",
+                },
+                format="json",
+                HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+            )
+            self.assertEqual(pat_res.status_code, status.HTTP_201_CREATED)
+            self.assertTrue(pat_res.data["patient_number"].startswith("PAT-20261224-"))
+
+            visit_res = self.client.post(
+                reverse("patient-visit-list"),
+                {
+                    "hospital": str(self.hospital_a.id),
+                    "patient": pat_res.data["id"],
+                    "visit_type": "opd",
+                    "visit_date": boundary_utc.isoformat(),
+                    "status": "registered",
+                },
+                format="json",
+                HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+            )
+            self.assertEqual(visit_res.status_code, status.HTTP_201_CREATED)
+            self.assertTrue(visit_res.data["visit_number"].startswith("VIS-20261224-"))
 
     def test_creating_consultation_on_completed_patient_visit_is_rejected(self):
         """Creating a Consultation on a COMPLETED PatientVisit returns 400 Bad Request."""
@@ -662,7 +705,7 @@ class PatientSecurityAndRBACTests(APITestCase):
         self.assertEqual(visit.status, PatientVisit.Status.CANCELLED)
 
     def test_legitimate_visit_cancellation_via_api_still_works(self):
-        """Registered or in-progress PatientVisit can still be legitimately cancelled via PATCH."""
+        """Registered or in-progress PatientVisit can be cancelled via dedicated cancel action."""
         visit = PatientVisit.objects.create(
             hospital=self.hospital_a,
             patient=self.patient_a,
@@ -671,13 +714,846 @@ class PatientSecurityAndRBACTests(APITestCase):
             visit_date=timezone.now(),
             status=PatientVisit.Status.REGISTERED,
         )
-        self.client.force_authenticate(user=self.doctor_a_user)
-        res = self.client.patch(
-            reverse("patient-visit-detail", args=[visit.id]),
-            {"status": PatientVisit.Status.CANCELLED},
+        self.client.force_authenticate(user=self.receptionist_a_user)
+        res = self.client.post(
+            reverse("patient-visit-cancel", args=[visit.id]),
+            {"reason": "Patient requested cancellation"},
             format="json",
             HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
         )
-        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.status_code, status.HTTP_200_OK, res.data)
         visit.refresh_from_db()
         self.assertEqual(visit.status, PatientVisit.Status.CANCELLED)
+        self.assertEqual(visit.cancellation_reason, "Patient requested cancellation")
+        self.assertIsNotNone(visit.cancelled_at)
+
+    def test_l2_patient_visit_cancel_lifecycle_and_guards(self):
+        from decimal import Decimal
+        import uuid
+        from apps.accounting.models import Invoice, InvoiceStatus
+        from apps.accounting.rls import accounting_rls_context
+        from apps.clinic.models import Consultation, Prescription
+        from apps.diagnostic.models import DiagnosticReport, TestOrder
+        from apps.doctors.models import Doctor, DoctorDepartment
+        from apps.pharmacy.models import MedicineSale
+        from apps.workflow.models import WorkflowInstance, WorkflowTask, WorkflowTransition
+        from apps.workflow.services import WorkflowOrchestrator
+
+        headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+
+        # 1. Generic PATCH status=cancelled blocked
+        visit_patch = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L2-PATCH",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.REGISTERED,
+        )
+        self.client.force_authenticate(user=self.doctor_a_user)
+        patch_res = self.client.patch(
+            reverse("patient-visit-detail", args=[visit_patch.id]),
+            {"status": PatientVisit.Status.CANCELLED},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(patch_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("status", patch_res.data)
+        visit_patch.refresh_from_db()
+        self.assertEqual(visit_patch.status, PatientVisit.Status.REGISTERED)
+
+        # 2. Missing/blank reason rejected; unauthorized role & cross-hospital rejected
+        self.client.force_authenticate(user=self.receptionist_a_user)
+        blank_res = self.client.post(
+            reverse("patient-visit-cancel", args=[visit_patch.id]),
+            {"reason": "   "},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(blank_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("reason", blank_res.data)
+
+        self.client.force_authenticate(user=self.doctor_a_user)
+        doc_res = self.client.post(
+            reverse("patient-visit-cancel", args=[visit_patch.id]),
+            {"reason": "Doctor attempt"},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(doc_res.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=self.admin_b_user)
+        cross_res = self.client.post(
+            reverse("patient-visit-cancel", args=[visit_patch.id]),
+            {"reason": "Cross hospital attempt"},
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_b.id),
+        )
+        self.assertIn(cross_res.status_code, (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND))
+
+        # 3. Valid cancellation syncs WorkflowInstance, open WorkflowTasks, and WorkflowTransition
+        wf = WorkflowOrchestrator.ensure_workflow_for_visit(visit_patch)
+        task, _ = WorkflowOrchestrator.create_task(
+            workflow=wf,
+            department_type="clinical",
+            task_type=WorkflowTask.TaskType.CONSULTATION,
+            idempotency_key=f"consultation:{visit_patch.id}",
+            title="Initial consult",
+            is_required=True,
+            initial_status=WorkflowTask.Status.READY,
+        )
+        self.client.force_authenticate(user=self.receptionist_a_user)
+        ok_res = self.client.post(
+            reverse("patient-visit-cancel", args=[visit_patch.id]),
+            {"reason": "Patient left clinic"},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(ok_res.status_code, status.HTTP_200_OK, ok_res.data)
+        visit_patch.refresh_from_db()
+        wf.refresh_from_db()
+        task.refresh_from_db()
+        self.assertEqual(visit_patch.status, PatientVisit.Status.CANCELLED)
+        self.assertEqual(visit_patch.cancellation_reason, "Patient left clinic")
+        self.assertIsNotNone(visit_patch.cancelled_at)
+        self.assertEqual(wf.status, WorkflowInstance.Status.CANCELLED)
+        self.assertEqual(task.status, WorkflowTask.Status.CANCELLED)
+        self.assertTrue(
+            WorkflowTransition.objects.filter(
+                workflow=wf,
+                task__isnull=True,
+                to_status=WorkflowInstance.Status.CANCELLED,
+                reason="Patient left clinic",
+            ).exists()
+        )
+
+        # Already-cancelled & completed visit rejections
+        dup_res = self.client.post(
+            reverse("patient-visit-cancel", args=[visit_patch.id]),
+            {"reason": "Duplicate cancel"},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(dup_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        comp_visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L2-COMP",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.COMPLETED,
+        )
+        comp_res = self.client.post(
+            reverse("patient-visit-cancel", args=[comp_visit.id]),
+            {"reason": "Try cancel completed"},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(comp_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 4. Protected clinical & financial guards
+        doc_dept = DoctorDepartment.objects.create(
+            hospital=self.hospital_a,
+            name="L2 General",
+        )
+        doctor = Doctor.objects.create(
+            hospital=self.hospital_a,
+            department=doc_dept,
+            first_name="Dr",
+            last_name="Guard",
+            registration_number="BMDC-L2-001",
+            status=Doctor.Status.ACTIVE,
+        )
+
+        # Completed consultation guard
+        v_cons = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L2-CONS",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        Consultation.objects.create(
+            hospital=self.hospital_a,
+            doctor=doctor,
+            patient_visit=v_cons,
+            status=Consultation.Status.COMPLETED,
+            completed_at=timezone.now(),
+        )
+        self.assertEqual(
+            self.client.post(
+                reverse("patient-visit-cancel", args=[v_cons.id]),
+                {"reason": "Blocked by consult"},
+                format="json",
+                **headers_a,
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        v_cons.refresh_from_db()
+        self.assertEqual(v_cons.status, PatientVisit.Status.IN_PROGRESS)
+
+        # Completed medicine sale guard
+        v_sale = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L2-SALE",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        cons_sale = Consultation.objects.create(
+            hospital=self.hospital_a,
+            doctor=doctor,
+            patient_visit=v_sale,
+            status=Consultation.Status.IN_PROGRESS,
+        )
+        rx_sale = Prescription.objects.create(
+            hospital=self.hospital_a,
+            consultation=cons_sale,
+        )
+        MedicineSale.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            prescription=rx_sale,
+            sale_number="SALE-L2-001",
+            sale_date=timezone.now(),
+            subtotal=Decimal("100.00"),
+            discount=Decimal("0.00"),
+            total_amount=Decimal("100.00"),
+            status=MedicineSale.Status.COMPLETED,
+        )
+        self.assertEqual(
+            self.client.post(
+                reverse("patient-visit-cancel", args=[v_sale.id]),
+                {"reason": "Blocked by sale"},
+                format="json",
+                **headers_a,
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Paid / partially-paid invoice guard (under Accounting RLS)
+        v_inv = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L2-INV",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        with accounting_rls_context(self.hospital_a.id):
+            Invoice.objects.create(
+                hospital_id=self.hospital_a.id,
+                patient_visit_id=v_inv.id,
+                created_by_hospital_user_id=uuid.uuid4(),
+                invoice_number="INV-L2-001",
+                subtotal=Decimal("500.00"),
+                discount=Decimal("0.00"),
+                total=Decimal("500.00"),
+                amount_paid=Decimal("200.00"),
+                status=InvoiceStatus.PARTIALLY_PAID,
+                issued_at=timezone.now(),
+            )
+        self.assertEqual(
+            self.client.post(
+                reverse("patient-visit-cancel", args=[v_inv.id]),
+                {"reason": "Blocked by payment"},
+                format="json",
+                **headers_a,
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Verified/released diagnostic report guard
+        v_rep = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L2-REP",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        order_rep = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            patient_visit=v_rep,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        DiagnosticReport.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=order_rep,
+            report_number="DR-L2-GUARD",
+            summary="Verified result",
+            status=DiagnosticReport.Status.VERIFIED,
+            verified_at=timezone.now(),
+        )
+        self.assertEqual(
+            self.client.post(
+                reverse("patient-visit-cancel", args=[v_rep.id]),
+                {"reason": "Blocked by report"},
+                format="json",
+                **headers_a,
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_l1_patient_visit_delete_disabled(self):
+        visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L1-NODEL",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.REGISTERED,
+        )
+        self.client.force_authenticate(user=self.admin_a_user)
+        res = self.client.delete(
+            reverse("patient-visit-detail", args=[visit.id]),
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(res.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        self.assertTrue(PatientVisit.objects.filter(id=visit.id).exists())
+
+    def test_l2_6_patient_visit_cancel_rejects_non_string_reason(self):
+        visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L26-REASON",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.REGISTERED,
+        )
+        self.client.force_authenticate(user=self.receptionist_a_user)
+        for bad_reason in (123, ["x"], {}, None, "   "):
+            res = self.client.post(
+                reverse("patient-visit-cancel", args=[visit.id]),
+                {"reason": bad_reason},
+                format="json",
+                HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+            )
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST, bad_reason)
+            self.assertIn("reason", res.data)
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.REGISTERED)
+
+    def test_l3_1_accountant_read_only_visit_access_and_tenant_isolation(self):
+        visit_a = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L31-ACC-A",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.REGISTERED,
+        )
+        visit_b = PatientVisit.objects.create(
+            hospital=self.hospital_b,
+            patient=self.patient_b,
+            visit_number="VIS-L31-ACC-B",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.REGISTERED,
+        )
+
+        headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        self.client.force_authenticate(user=self.accountant_a_user)
+
+        # Same-hospital read-only access allowed for Accounting initial load
+        list_res = self.client.get(reverse("patient-visit-list"), **headers_a)
+        self.assertEqual(list_res.status_code, status.HTTP_200_OK, list_res.data)
+        returned_ids = [item["id"] for item in (list_res.data.get("results") if isinstance(list_res.data, dict) else list_res.data)]
+        self.assertIn(str(visit_a.id), returned_ids)
+        self.assertNotIn(str(visit_b.id), returned_ids)
+
+        detail_res = self.client.get(reverse("patient-visit-detail", args=[visit_a.id]), **headers_a)
+        self.assertEqual(detail_res.status_code, status.HTTP_200_OK, detail_res.data)
+
+        # Cross-hospital visit read denied
+        cross_res = self.client.get(
+            reverse("patient-visit-detail", args=[visit_b.id]),
+            HTTP_X_HOSPITAL_ID=str(self.hospital_b.id),
+        )
+        self.assertIn(cross_res.status_code, (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND))
+
+        # Mutations strictly forbidden (403)
+        self.assertEqual(
+            self.client.post(
+                reverse("patient-visit-list"),
+                {
+                    "hospital": str(self.hospital_a.id),
+                    "patient": str(self.patient_a.id),
+                    "visit_type": PatientVisit.VisitType.OPD,
+                    "visit_date": timezone.now().isoformat(),
+                },
+                format="json",
+                **headers_a,
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.client.patch(
+                reverse("patient-visit-detail", args=[visit_a.id]),
+                {"notes": "Unauthorized"},
+                format="json",
+                **headers_a,
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.client.post(
+                reverse("patient-visit-checkout", args=[visit_a.id]),
+                {"reason": "Unauthorized checkout"},
+                format="json",
+                **headers_a,
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.client.post(
+                reverse("patient-visit-cancel", args=[visit_a.id]),
+                {"reason": "Unauthorized cancel"},
+                format="json",
+                **headers_a,
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # Patient clinical list remains strictly forbidden (403)
+        self.assertEqual(
+            self.client.get(reverse("patient-list"), **headers_a).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+    def test_l3_5_patient_and_visit_immutable_hospital_update(self):
+        visit_a = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L35-IDOR-A",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.REGISTERED,
+        )
+        headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        self.client.force_authenticate(user=self.receptionist_a_user)
+
+        # 1. Patient PATCH cannot move patient to Hospital B
+        pat_res = self.client.patch(
+            reverse("patient-detail", args=[self.patient_a.id]),
+            {"hospital": str(self.hospital_b.id)},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(pat_res.status_code, status.HTTP_400_BAD_REQUEST, pat_res.data)
+        self.patient_a.refresh_from_db()
+        self.assertEqual(self.patient_a.hospital_id, self.hospital_a.id)
+
+        # 2. PatientVisit PATCH cannot move visit to Hospital B (even with Hospital B patient)
+        self.client.force_authenticate(user=self.admin_a_user)
+        visit_res = self.client.patch(
+            reverse("patient-visit-detail", args=[visit_a.id]),
+            {"hospital": str(self.hospital_b.id), "patient": str(self.patient_b.id)},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(visit_res.status_code, status.HTTP_400_BAD_REQUEST, visit_res.data)
+        visit_a.refresh_from_db()
+        self.assertEqual(visit_a.hospital_id, self.hospital_a.id)
+        self.assertEqual(visit_a.patient_id, self.patient_a.id)
+
+        # 3. PatientVisit PATCH cannot swap patient to another hospital's patient
+        swap_res = self.client.patch(
+            reverse("patient-visit-detail", args=[visit_a.id]),
+            {"patient": str(self.patient_b.id)},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(swap_res.status_code, status.HTTP_400_BAD_REQUEST, swap_res.data)
+        visit_a.refresh_from_db()
+        self.assertEqual(visit_a.patient_id, self.patient_a.id)
+
+    def test_l3_5_accountant_visit_serializer_hides_pii_and_clinical_notes(self):
+        visit_a = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L35-ACC-SAFE",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.REGISTERED,
+            chief_complaint="Confidential chest pain",
+            notes="Sensitive clinical note",
+            cancellation_reason="Private reason",
+        )
+        headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+
+        # Accountant receives minimal billing-safe representation only
+        self.client.force_authenticate(user=self.accountant_a_user)
+        acc_list = self.client.get(reverse("patient-visit-list"), **headers_a)
+        self.assertEqual(acc_list.status_code, status.HTTP_200_OK, acc_list.data)
+        acc_items = acc_list.data.get("results") if isinstance(acc_list.data, dict) else acc_list.data
+        acc_item = next(item for item in acc_items if item["id"] == str(visit_a.id))
+        for forbidden_field in ("patient_details", "chief_complaint", "notes", "cancellation_reason"):
+            self.assertNotIn(forbidden_field, acc_item)
+        for required_field in ("id", "hospital", "patient", "visit_number", "visit_type", "visit_date", "status"):
+            self.assertIn(required_field, acc_item)
+
+        acc_detail = self.client.get(reverse("patient-visit-detail", args=[visit_a.id]), **headers_a)
+        self.assertEqual(acc_detail.status_code, status.HTTP_200_OK, acc_detail.data)
+        for forbidden_field in ("patient_details", "chief_complaint", "notes", "cancellation_reason"):
+            self.assertNotIn(forbidden_field, acc_detail.data)
+
+        # Receptionist still receives full PatientVisitSerializer
+        self.client.force_authenticate(user=self.receptionist_a_user)
+        rec_detail = self.client.get(reverse("patient-visit-detail", args=[visit_a.id]), **headers_a)
+        self.assertEqual(rec_detail.status_code, status.HTTP_200_OK, rec_detail.data)
+        self.assertIn("patient_details", rec_detail.data)
+        self.assertEqual(rec_detail.data["chief_complaint"], "Confidential chest pain")
+
+    def test_l3_5_patient_history_handles_manual_diagnostic_items(self):
+        from apps.diagnostic.models import TestOrder, TestOrderItem
+
+        visit_a = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L35-MANUAL",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        order = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            patient_visit=visit_a,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        TestOrderItem.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=order,
+            diagnostic_test=None,
+            manual_test_name="Special Culture Panel",
+            manual_test_details="Outside reference lab",
+            price_at_order=None,
+        )
+
+        self.client.force_authenticate(user=self.doctor_a_user)
+        res = self.client.get(
+            reverse("patient-history", args=[self.patient_a.id]),
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK, res.data)
+        visit_entry = next(v for v in res.data["visits"] if v["id"] == str(visit_a.id))
+        items = visit_entry["diagnostic_orders"][0]["items"]
+        self.assertEqual(len(items), 1)
+        self.assertIsNone(items[0]["diagnostic_test_id"])
+        self.assertEqual(items[0]["test_code"], "")
+        self.assertEqual(items[0]["test_name"], "Special Culture Panel")
+        self.assertEqual(items[0]["manual_test_name"], "Special Culture Panel")
+        self.assertIsNone(items[0]["price_at_order"])
+
+    def test_l3_7_cross_hospital_post_role_bypass_blocked(self):
+        from apps.core.models import ApprovalStatus, Employee, EmployeeRole, EmploymentStatus
+
+        # Multi-hospital user: DOCTOR in Hospital A, ACCOUNTANT in Hospital B
+        dual_user = self.doctor_a_user
+        Employee.objects.create(
+            user=dual_user,
+            hospital=self.hospital_b,
+            employee_id="DUAL-ACC-B-L37",
+            designation="Accountant",
+            role=EmployeeRole.ACCOUNTANT,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        )
+        self.client.force_authenticate(user=dual_user)
+
+        # 1. Conflicting header (A) vs body (B) rejected with 400 on Patient and PatientVisit POST
+        pat_conflict = self.client.post(
+            reverse("patient-list"),
+            {
+                "hospital": str(self.hospital_b.id),
+                "first_name": "Bypass",
+                "last_name": "Test",
+                "gender": "male",
+                "phone": "01799998888",
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(pat_conflict.status_code, status.HTTP_400_BAD_REQUEST, pat_conflict.data)
+
+        visit_conflict = self.client.post(
+            reverse("patient-visit-list"),
+            {
+                "hospital": str(self.hospital_b.id),
+                "patient": str(self.patient_b.id),
+                "visit_type": PatientVisit.VisitType.OPD,
+                "visit_date": timezone.now().isoformat(),
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(visit_conflict.status_code, status.HTTP_400_BAD_REQUEST, visit_conflict.data)
+
+        # 2. Matching header (B) + body (B) rejected with 403 because role in B is ACCOUNTANT
+        pat_b = self.client.post(
+            reverse("patient-list"),
+            {
+                "hospital": str(self.hospital_b.id),
+                "first_name": "Bypass",
+                "last_name": "Test",
+                "gender": "male",
+                "phone": "01799998889",
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_b.id),
+        )
+        self.assertEqual(pat_b.status_code, status.HTTP_403_FORBIDDEN, pat_b.data)
+
+        visit_b = self.client.post(
+            reverse("patient-visit-list"),
+            {
+                "hospital": str(self.hospital_b.id),
+                "patient": str(self.patient_b.id),
+                "visit_type": PatientVisit.VisitType.OPD,
+                "visit_date": timezone.now().isoformat(),
+            },
+            format="json",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_b.id),
+        )
+        self.assertEqual(visit_b.status_code, status.HTTP_403_FORBIDDEN, visit_b.data)
+
+    def test_l3_7_multi_hospital_accountant_pii_and_search_oracle_blocked(self):
+        from apps.core.models import ApprovalStatus, Employee, EmployeeRole, EmploymentStatus
+
+        visit_a = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L37-ORACLE-99",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.REGISTERED,
+            chief_complaint="Secret complaint",
+            notes="Secret clinical note",
+        )
+        # Dual-role user: ACCOUNTANT in Hospital A, DOCTOR in Hospital B
+        Employee.objects.create(
+            user=self.accountant_a_user,
+            hospital=self.hospital_b,
+            employee_id="DUAL-DOC-B-L37",
+            designation="Doctor",
+            role=EmployeeRole.DOCTOR,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        )
+        self.client.force_authenticate(user=self.accountant_a_user)
+
+        # 1. Without X-Hospital-ID, must fail closed to minimal billing-safe serializer
+        unscoped_res = self.client.get(reverse("patient-visit-list"))
+        self.assertEqual(unscoped_res.status_code, status.HTTP_200_OK, unscoped_res.data)
+        items = unscoped_res.data.get("results") if isinstance(unscoped_res.data, dict) else unscoped_res.data
+        row_a = next(r for r in items if r["id"] == str(visit_a.id))
+        for field in ("patient_details", "chief_complaint", "notes", "cancellation_reason"):
+            self.assertNotIn(field, row_a)
+
+        # 2. Search oracle blocked for accountant (?search=phone and ?search=first_name return empty)
+        headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        by_phone = self.client.get(
+            f"{reverse('patient-visit-list')}?search={self.patient_a.phone}",
+            **headers_a,
+        )
+        self.assertEqual(by_phone.status_code, status.HTTP_200_OK, by_phone.data)
+        phone_items = by_phone.data.get("results") if isinstance(by_phone.data, dict) else by_phone.data
+        self.assertEqual(phone_items, [])
+
+        by_name = self.client.get(
+            f"{reverse('patient-visit-list')}?search={self.patient_a.first_name}",
+            **headers_a,
+        )
+        self.assertEqual(by_name.status_code, status.HTTP_200_OK, by_name.data)
+        name_items = by_name.data.get("results") if isinstance(by_name.data, dict) else by_name.data
+        self.assertEqual(name_items, [])
+
+        # 3. Search by visit_number still works for billing staff
+        by_visit_no = self.client.get(
+            f"{reverse('patient-visit-list')}?search={visit_a.visit_number}",
+            **headers_a,
+        )
+        self.assertEqual(by_visit_no.status_code, status.HTTP_200_OK, by_visit_no.data)
+        vn_items = by_visit_no.data.get("results") if isinstance(by_visit_no.data, dict) else by_visit_no.data
+        self.assertEqual([r["id"] for r in vn_items], [str(visit_a.id)])
+
+    def test_l3_7_patient_history_handles_manual_prescription_item(self):
+        from apps.clinic.models import Consultation, Prescription, PrescriptionItem
+        from apps.doctors.models import Doctor, DoctorDepartment
+
+        dept = DoctorDepartment.objects.create(hospital=self.hospital_a, name="OPD L37")
+        doc = Doctor.objects.create(
+            hospital=self.hospital_a,
+            department=dept,
+            doctor_code="DOC-L37-RX",
+            first_name="Manual",
+            last_name="Doc",
+            phone="01711112233",
+            consultation_fee="500.00",
+        )
+        visit_a = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L37-MANRX",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        cons = Consultation.objects.create(
+            hospital=self.hospital_a,
+            patient_visit=visit_a,
+            doctor=doc,
+            status=Consultation.Status.COMPLETED,
+        )
+        rx = Prescription.objects.create(hospital=self.hospital_a, consultation=cons)
+        PrescriptionItem.objects.create(
+            hospital=self.hospital_a,
+            prescription=rx,
+            medicine_id=None,
+            manual_medicine_name="Compounded Ointment",
+            manual_medicine_details="Apply twice daily",
+            dosage="thin layer",
+            frequency="BD",
+            duration_days=5,
+            quantity=1,
+        )
+        self.client.force_authenticate(user=self.doctor_a_user)
+        res = self.client.get(
+            reverse("patient-history", args=[self.patient_a.id]),
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK, res.data)
+        visit_entry = next(v for v in res.data["visits"] if v["id"] == str(visit_a.id))
+        rx_item = visit_entry["consultations"][0]["prescriptions"][0]["items"][0]
+        self.assertIsNone(rx_item["medicine_id"])
+        self.assertEqual(rx_item["manual_medicine_name"], "Compounded Ointment")
+        self.assertEqual(rx_item["manual_medicine_details"], "Apply twice daily")
+
+    def test_l3_9_quick_register_auto_patient_number_and_walkin_visit_date(self):
+        from apps.patients.services import resolve_hospital_local_date
+
+        headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        self.client.force_authenticate(user=self.receptionist_a_user)
+
+        # 1. Quick Register omitting patient_number auto-generates unique PAT-YYYYMMDD-NNNN
+        today_local = resolve_hospital_local_date(self.hospital_a)
+        expected_prefix = f"PAT-{today_local:%Y%m%d}-"
+        r1 = self.client.post(
+            reverse("patient-list"),
+            {
+                "hospital": str(self.hospital_a.id),
+                "first_name": "AutoOne",
+                "last_name": "Synth",
+                "gender": "male",
+                "phone": "01788880001",
+            },
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(r1.status_code, status.HTTP_201_CREATED, r1.data)
+        self.assertTrue(r1.data["patient_number"].startswith(expected_prefix), r1.data["patient_number"])
+
+        r2 = self.client.post(
+            reverse("patient-list"),
+            {
+                "hospital": str(self.hospital_a.id),
+                "first_name": "AutoTwo",
+                "last_name": "Synth",
+                "gender": "female",
+                "phone": "01788880002",
+            },
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(r2.status_code, status.HTTP_201_CREATED, r2.data)
+        self.assertNotEqual(r1.data["patient_number"], r2.data["patient_number"])
+
+        # Explicit duplicate patient_number in same hospital still returns 400
+        dup = self.client.post(
+            reverse("patient-list"),
+            {
+                "hospital": str(self.hospital_a.id),
+                "patient_number": r1.data["patient_number"],
+                "first_name": "Dup",
+                "last_name": "Synth",
+                "gender": "male",
+                "phone": "01788880003",
+            },
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(dup.status_code, status.HTTP_400_BAD_REQUEST, dup.data)
+
+        # 2. Walk-in Check-in omitting visit_date succeeds using hospital-local date
+        w1 = self.client.post(
+            reverse("patient-visit-list"),
+            {
+                "hospital": str(self.hospital_a.id),
+                "patient": r1.data["id"],
+                "visit_type": PatientVisit.VisitType.OPD,
+                "chief_complaint": "Walk-in auto date",
+            },
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(w1.status_code, status.HTTP_201_CREATED, w1.data)
+        self.assertTrue(
+            w1.data["visit_number"].startswith(f"VIS-{today_local:%Y%m%d}-"),
+            w1.data["visit_number"],
+        )
+
+        # 3. Walk-in Check-in with explicit ISO visit_date also succeeds
+        w2 = self.client.post(
+            reverse("patient-visit-list"),
+            {
+                "hospital": str(self.hospital_a.id),
+                "patient": r2.data["id"],
+                "visit_type": PatientVisit.VisitType.OPD,
+                "visit_date": timezone.now().isoformat(),
+                "chief_complaint": "Walk-in explicit date",
+            },
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(w2.status_code, status.HTTP_201_CREATED, w2.data)
+
+        # 4. Creating a visit with cancelled status remains rejected
+        w_bad = self.client.post(
+            reverse("patient-visit-list"),
+            {
+                "hospital": str(self.hospital_a.id),
+                "patient": r1.data["id"],
+                "visit_type": PatientVisit.VisitType.OPD,
+                "status": PatientVisit.Status.CANCELLED,
+            },
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(w_bad.status_code, status.HTTP_400_BAD_REQUEST, w_bad.data)
+
+    def test_l4_1_malformed_hospital_uuid_returns_400(self):
+        """Malformed X-Hospital-ID or ?hospital= must return 400, never 500."""
+        self.client.force_authenticate(user=self.receptionist_a_user)
+        for url_name in ("patient-list", "patient-visit-list"):
+            url = reverse(url_name)
+            r_hdr = self.client.get(url, HTTP_X_HOSPITAL_ID="not-a-uuid")
+            self.assertEqual(r_hdr.status_code, status.HTTP_400_BAD_REQUEST, r_hdr.data)
+            r_q = self.client.get(f"{url}?hospital=not-a-uuid")
+            self.assertEqual(r_q.status_code, status.HTTP_400_BAD_REQUEST, r_q.data)
+
+        su = User.objects.create_superuser(
+            email="su.l41.uuid@hms.test",
+            password="SuperPassword123!",
+            first_name="Super",
+            last_name="UUID",
+        )
+        self.client.force_authenticate(user=su)
+        for url_name in ("patient-list", "patient-visit-list"):
+            url = reverse(url_name)
+            r_su = self.client.get(url, HTTP_X_HOSPITAL_ID="not-a-uuid")
+            self.assertEqual(r_su.status_code, status.HTTP_400_BAD_REQUEST, r_su.data)

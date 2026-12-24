@@ -1968,6 +1968,393 @@ class RefundAndInvoiceVoidAPITests(APITestCase):
             status.HTTP_400_BAD_REQUEST,
         )
 
+    def test_l3_3_payment_rejects_inactive_account_cancelled_visit_and_rolls_back(self):
+        from apps.accounting.models import Invoice, InvoiceItem, InvoiceItemStatus, Payment, PaymentKind, PaymentMethod, Transaction
+        from apps.accounting.rls import accounting_rls_context
+        from apps.patients.models import PatientVisit
+        from unittest.mock import patch
+
+        headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        self.client.force_authenticate(user=self.acc_user_a)
+
+        # Create active visit + issued invoice
+        visit_active = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L33-PAY-1",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        with accounting_rls_context(self.hospital_a.id):
+            inv = Invoice.objects.create(
+                hospital_id=self.hospital_a.id,
+                patient_id=self.patient_a.id,
+                patient_visit_id=visit_active.id,
+                created_by_hospital_user_id=self.acc_user_a.id,
+                invoice_number="INV-L33-PAY-1",
+                subtotal=Decimal("300.00"),
+                discount=Decimal("0.00"),
+                total=Decimal("300.00"),
+                amount_paid=Decimal("0.00"),
+                status=InvoiceStatus.ISSUED,
+                issued_at=timezone.now(),
+            )
+            InvoiceItem.objects.create(
+                hospital_id=self.hospital_a.id,
+                invoice=inv,
+                department_id=self.dept_a.id,
+                description="Consultation",
+                quantity=1,
+                unit_price=Decimal("300.00"),
+                line_total=Decimal("300.00"),
+                status=InvoiceItemStatus.ACTIVE,
+            )
+        inv_id = str(inv.id)
+
+        # 1. Inactive account rejected with 400
+        with accounting_rls_context(self.hospital_a.id):
+            inactive_acct = Account.objects.create(
+                hospital_id=self.hospital_a.id,
+                name="Inactive Cash L33",
+                account_type=AccountType.CASH,
+                account_number="CASH-L33-INACT",
+                opening_balance=Decimal("0.00"),
+                is_active=False,
+            )
+        inactive_res = self.client.post(
+            f"/api/accounting/invoices/{inv_id}/payments/",
+            {
+                "account_id": str(inactive_acct.id),
+                "amount": "100.00",
+                "method": PaymentMethod.CASH,
+                "idempotency_key": "l33-inactive-acct",
+            },
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(inactive_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("account_id", inactive_res.data)
+
+        # 2. Simulated Transaction.objects.create failure rolls back Payment & Invoice settlement
+        with accounting_rls_context(self.hospital_a.id):
+            before_payments = Payment.objects.filter(hospital_id=self.hospital_a.id, kind=PaymentKind.PAYMENT).count()
+            before_txs = Transaction.objects.filter(hospital_id=self.hospital_a.id).count()
+        with patch("apps.accounting.services.Transaction.objects.create", side_effect=RuntimeError("Ledger down")):
+            with self.assertRaises(RuntimeError):
+                self.client.post(
+                    f"/api/accounting/invoices/{inv_id}/payments/",
+                    {
+                        "account_id": str(self.acct_a.id),
+                        "amount": "100.00",
+                        "method": PaymentMethod.CASH,
+                        "idempotency_key": "l33-pay-rollback",
+                    },
+                    format="json",
+                    **headers_a,
+                )
+        with accounting_rls_context(self.hospital_a.id):
+            self.assertEqual(
+                Payment.objects.filter(hospital_id=self.hospital_a.id, kind=PaymentKind.PAYMENT).count(),
+                before_payments,
+            )
+            self.assertEqual(
+                Transaction.objects.filter(hospital_id=self.hospital_a.id).count(),
+                before_txs,
+            )
+
+        # 3. Payment against CANCELLED visit rejected with 400
+        visit_active.status = PatientVisit.Status.CANCELLED
+        visit_active.save(update_fields=["status"])
+        cancelled_res = self.client.post(
+            f"/api/accounting/invoices/{inv_id}/payments/",
+            {
+                "account_id": str(self.acct_a.id),
+                "amount": "100.00",
+                "method": PaymentMethod.CASH,
+                "idempotency_key": "l33-cancelled-visit",
+            },
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(cancelled_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("patient_visit_id", cancelled_res.data)
+
+    def test_l3_5_cancelled_visit_blocks_invoice_create_and_issue(self):
+        from datetime import datetime, timezone as dt_timezone
+        from apps.patients.models import PatientVisit
+
+        headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        self.client.force_authenticate(user=self.acc_user_a)
+
+        visit_cancel = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L35-CXL-INV",
+            visit_date=datetime(2026, 12, 16, tzinfo=dt_timezone.utc),
+            status=PatientVisit.Status.CANCELLED,
+        )
+        create_blocked = self.client.post(
+            "/api/accounting/invoices/",
+            {"patient_visit_id": str(visit_cancel.id)},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(create_blocked.status_code, status.HTTP_400_BAD_REQUEST, create_blocked.data)
+        self.assertIn("patient_visit_id", create_blocked.data)
+
+        # Create draft invoice on active visit, cancel visit, then verify issue is blocked
+        visit_later = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L35-LATER-CXL",
+            visit_date=datetime(2026, 12, 17, tzinfo=dt_timezone.utc),
+            status=PatientVisit.Status.REGISTERED,
+        )
+        inv_res = self.client.post(
+            "/api/accounting/invoices/",
+            {"patient_visit_id": str(visit_later.id)},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(inv_res.status_code, status.HTTP_201_CREATED, inv_res.data)
+        inv_id = inv_res.data["id"]
+
+        visit_later.status = PatientVisit.Status.CANCELLED
+        visit_later.save(update_fields=["status"])
+
+        issue_blocked = self.client.post(
+            f"/api/accounting/invoices/{inv_id}/issue/",
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(issue_blocked.status_code, status.HTTP_400_BAD_REQUEST, issue_blocked.data)
+        self.assertIn("patient_visit_id", issue_blocked.data)
+
+    def test_l3_5_void_second_unpaid_invoice_settles_billing_task_for_checkout(self):
+        from datetime import datetime, timezone as dt_timezone
+        from apps.patients.models import PatientVisit
+        from apps.workflow.models import WorkflowTask
+        from apps.workflow.services import WorkflowOrchestrator
+
+        headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        self.client.force_authenticate(user=self.acc_user_a)
+
+        visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L35-VOID-SYNC",
+            visit_date=datetime(2026, 12, 18, tzinfo=dt_timezone.utc),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        wf = WorkflowOrchestrator.ensure_workflow_for_visit(visit)
+        billing_task, _ = WorkflowOrchestrator.create_task(
+            workflow=wf,
+            department_type=DepartmentType.ACCOUNTING,
+            task_type=WorkflowTask.TaskType.BILLING_SETTLEMENT,
+            idempotency_key=f"billing:{visit.id}",
+            title="Billing Settlement",
+            is_required=True,
+            initial_status=WorkflowTask.Status.READY,
+        )
+        WorkflowOrchestrator.create_task(
+            workflow=wf,
+            department_type=DepartmentType.CLINICAL,
+            task_type=WorkflowTask.TaskType.CLINIC_CHECKOUT,
+            idempotency_key=f"clinic_checkout:{visit.id}",
+            title="Clinic Checkout",
+            is_required=True,
+            initial_status=WorkflowTask.Status.READY,
+        )
+        from django.db import transaction
+        from apps.accounting.models import InvoiceItem, InvoiceItemStatus, PaymentMethod
+        from apps.accounting.rls import accounting_rls_context
+
+        inv1_res = self.client.post(
+            "/api/accounting/invoices/",
+            {"patient_visit_id": str(visit.id)},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(inv1_res.status_code, status.HTTP_201_CREATED, inv1_res.data)
+        inv1_id = inv1_res.data["id"]
+        with transaction.atomic():
+            with accounting_rls_context(self.hospital_a.id):
+                InvoiceItem.objects.create(
+                    hospital_id=self.hospital_a.id,
+                    invoice_id=inv1_id,
+                    department_id=self.dept_a.id,
+                    description="OPD Consultation",
+                    quantity=1,
+                    unit_price=Decimal("200.00"),
+                    line_total=Decimal("200.00"),
+                    status=InvoiceItemStatus.ACTIVE,
+                )
+        issue1 = self.client.post(f"/api/accounting/invoices/{inv1_id}/issue/", format="json", **headers_a)
+        self.assertEqual(issue1.status_code, status.HTTP_200_OK, issue1.data)
+
+        inv2_res = self.client.post(
+            "/api/accounting/invoices/",
+            {"patient_visit_id": str(visit.id), "allow_multiple": True},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(inv2_res.status_code, status.HTTP_201_CREATED, inv2_res.data)
+        inv2_id = inv2_res.data["id"]
+
+        # Paying inv1 does NOT settle billing because inv2 is still DRAFT
+        pay1 = self.client.post(
+            f"/api/accounting/invoices/{inv1_id}/payments/",
+            {
+                "account_id": str(self.acct_a.id),
+                "amount": "200.00",
+                "method": PaymentMethod.CASH,
+                "idempotency_key": "l35-void-sync-pay1",
+            },
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(pay1.status_code, status.HTTP_201_CREATED, pay1.data)
+        billing_task.refresh_from_db()
+        self.assertEqual(billing_task.status, WorkflowTask.Status.READY)
+
+        # Voiding unpaid inv2 leaves only PAID inv1 -> completes BILLING_SETTLEMENT
+        void2 = self.client.post(
+            f"/api/accounting/invoices/{inv2_id}/void/",
+            {"void_reason": "Duplicate draft invoice"},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(void2.status_code, status.HTTP_200_OK, void2.data)
+        billing_task.refresh_from_db()
+        self.assertEqual(billing_task.status, WorkflowTask.Status.COMPLETED)
+
+        # Checkout now succeeds cleanly without manual override
+        WorkflowOrchestrator.checkout_visit(visit.id, reason="L3.5 void settlement checkout")
+        visit.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.COMPLETED)
+
+    def test_l3_7_cancelled_visit_blocks_discount_and_charge_posting(self):
+        from datetime import datetime, timezone as dt_timezone
+        from django.db import transaction
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+        from apps.accounting.models import Invoice, InvoiceStatus
+        from apps.accounting.rls import accounting_rls_context
+        from apps.accounting.services import (
+            post_consultation_to_invoice,
+            post_medicine_sale_to_invoice,
+            post_test_order_to_invoice,
+            update_draft_invoice_discount,
+        )
+        from apps.clinic.models import Consultation, Prescription
+        from apps.diagnostic.models import TestOrder
+        from apps.doctors.models import Doctor, DoctorDepartment
+        from apps.patients.models import PatientVisit
+        from apps.pharmacy.models import MedicineSale
+
+        visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L37-CXL-CHG",
+            visit_date=datetime(2026, 12, 19, tzinfo=dt_timezone.utc),
+            status=PatientVisit.Status.REGISTERED,
+        )
+        with transaction.atomic():
+            with accounting_rls_context(self.hospital_a.id):
+                draft_inv = Invoice.objects.create(
+                    hospital_id=self.hospital_a.id,
+                    patient_id=self.patient_a.id,
+                    patient_visit_id=visit.id,
+                    invoice_number="INV-L37-CXL-CHG",
+                    subtotal=Decimal("0.00"),
+                    discount=Decimal("0.00"),
+                    total=Decimal("0.00"),
+                    amount_paid=Decimal("0.00"),
+                    status=InvoiceStatus.DRAFT,
+                    issued_at=datetime(2026, 12, 19, tzinfo=dt_timezone.utc),
+                    created_by_hospital_user_id=uuid.uuid4(),
+                )
+        doc_dept = DoctorDepartment.objects.create(hospital=self.hospital_a, name="L37 Doc Dept")
+        doc = Doctor.objects.create(
+            hospital=self.hospital_a,
+            department=doc_dept,
+            doctor_code="DOC-L37-ACC",
+            first_name="Cancel",
+            last_name="Guard",
+            phone="01726009911",
+            consultation_fee=Decimal("500.00"),
+        )
+        cons = Consultation.objects.create(
+            hospital=self.hospital_a,
+            patient_visit=visit,
+            doctor=doc,
+            status=Consultation.Status.IN_PROGRESS,
+        )
+        rx = Prescription.objects.create(hospital=self.hospital_a, consultation=cons)
+        sale = MedicineSale.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            prescription=rx,
+            sale_number="SALE-L37-CXL",
+            sale_date=datetime(2026, 12, 19, tzinfo=dt_timezone.utc),
+            subtotal=Decimal("100.00"),
+            discount=Decimal("0.00"),
+            total_amount=Decimal("100.00"),
+            status=MedicineSale.Status.COMPLETED,
+        )
+        order = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            patient_visit=visit,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+
+        # Cancel visit and verify all four accounting services fail closed
+        visit.status = PatientVisit.Status.CANCELLED
+        visit.save(update_fields=["status"])
+
+        with self.assertRaises(DRFValidationError):
+            update_draft_invoice_discount(
+                invoice_id=draft_inv.id,
+                hospital_id=self.hospital_a.id,
+                discount=Decimal("10.00"),
+            )
+        with self.assertRaises(DRFValidationError):
+            post_consultation_to_invoice(
+                consultation_id=cons.id,
+                invoice_id=draft_inv.id,
+                department_id=self.dept_a.id,
+            )
+        with self.assertRaises(DRFValidationError):
+            post_test_order_to_invoice(
+                test_order=order,
+                invoice_id=draft_inv.id,
+                department_id=self.dept_a.id,
+            )
+        with self.assertRaises(DRFValidationError):
+            post_medicine_sale_to_invoice(
+                medicine_sale_id=sale.id,
+                invoice_id=draft_inv.id,
+                department_id=self.dept_a.id,
+            )
+
+    def test_l4_1_malformed_query_params_return_400(self):
+        """Malformed UUID or date filter params on expenses/invoices return 400, not 500."""
+        headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        self.client.force_authenticate(user=self.acc_user_a)
+
+        for param in (
+            "expense_category_id=not-a-uuid",
+            "account_id=not-a-uuid",
+            "date_from=not-a-date",
+            "date_to=2026-99-99",
+        ):
+            res = self.client.get(f"/api/accounting/expenses/?{param}", **headers_a)
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST, f"{param}: {res.data}")
+
+        inv_res = self.client.get("/api/accounting/invoices/?patient_visit_id=not-a-uuid", **headers_a)
+        self.assertEqual(inv_res.status_code, status.HTTP_400_BAD_REQUEST, inv_res.data)
+
 
 
 

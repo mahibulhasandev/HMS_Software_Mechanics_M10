@@ -213,12 +213,13 @@ class TestOrderSerializer(serializers.ModelSerializer):
         if self.instance and target_status != self.instance.status:
             if self.instance.status in (TestOrder.Status.COMPLETED, TestOrder.Status.CANCELLED):
                 raise serializers.ValidationError({"status": "A terminal order cannot change status."})
-            if target_status != TestOrder.Status.CANCELLED:
+            if target_status == TestOrder.Status.CANCELLED:
                 raise serializers.ValidationError({
-                    "status": "Order status is derived from its items; cancel the order or update its items."
+                    "status": "Use POST /api/diagnostic/test-orders/{id}/cancel/ to cancel a test order."
                 })
-            if self.instance.status == TestOrder.Status.CANCELLED:
-                raise serializers.ValidationError({"status": "A cancelled order cannot be reopened."})
+            raise serializers.ValidationError({
+                "status": "Order status is derived from its items; cancel the order or update its items."
+            })
         if self.instance and "status" in attrs and target_status == TestOrder.Status.COMPLETED:
             raise serializers.ValidationError({
                 "status": "Complete the required order items to complete the diagnostic order."
@@ -354,14 +355,24 @@ class DiagnosticReportSerializer(serializers.ModelSerializer):
         fields = [
             "id", "hospital_id", "test_order", "verified_by_hospital_user_id",
             "report_number", "summary", "status", "verified_at", "released_at",
+            "rejection_reason", "rejected_by_hospital_user_id", "rejected_at",
             "file_url",
         ]
         read_only_fields = [
             "id", "status", "verified_by_hospital_user_id",
             "verified_at", "released_at",
+            "rejection_reason", "rejected_by_hospital_user_id", "rejected_at",
         ]
 
     def validate(self, attrs):
+        if self.instance and (
+            self.instance.status == DiagnosticReport.Status.VERIFIED
+            or self.instance.released_at is not None
+        ):
+            raise serializers.ValidationError({
+                "status": "Verified or released diagnostic reports cannot be modified."
+            })
+
         hospital_id = attrs.get("hospital_id", getattr(self.instance, "hospital_id", None))
         if self.instance and "hospital_id" in attrs and attrs["hospital_id"] != self.instance.hospital_id:
             raise serializers.ValidationError({

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Building2, Plus, RefreshCw } from 'lucide-react';
 import { DashboardLayout } from '../../components/layout/DashboardLayout';
 import { Button } from '../../components/common/Button';
@@ -28,8 +28,25 @@ export const HospitalDepartmentsPage: React.FC = () => {
   const [description, setDescription] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
+  const activeHospitalIdRef = useRef<string | null>(activeHospitalId);
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    activeHospitalIdRef.current = activeHospitalId;
+    loadSeqRef.current += 1;
+    setDepartments([]);
+    setName('');
+    setCode('');
+    setDescription('');
+    setError(null);
+    setSuccess(null);
+  }, [activeHospitalId]);
+
   const loadDepartments = useCallback(async () => {
-    if (!activeHospitalId) {
+    const reqSeq = ++loadSeqRef.current;
+    const reqHospitalId = activeHospitalId;
+    if (!reqHospitalId) {
+      setDepartments([]);
       setLoading(false);
       setError('No active hospital selected.');
       return;
@@ -40,13 +57,21 @@ export const HospitalDepartmentsPage: React.FC = () => {
       const res = await apiFetch<DepartmentRecord[] | { results: DepartmentRecord[] }>(
         '/api/departments/',
         { method: 'GET' },
-        { hospitalId: activeHospitalId }
+        { hospitalId: reqHospitalId }
       );
+      if (reqSeq !== loadSeqRef.current || activeHospitalIdRef.current !== reqHospitalId) {
+        return;
+      }
       setDepartments(unwrapList(res));
     } catch (err) {
+      if (reqSeq !== loadSeqRef.current || activeHospitalIdRef.current !== reqHospitalId) {
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Failed to load departments.');
     } finally {
-      setLoading(false);
+      if (reqSeq === loadSeqRef.current && activeHospitalIdRef.current === reqHospitalId) {
+        setLoading(false);
+      }
     }
   }, [activeHospitalId]);
 

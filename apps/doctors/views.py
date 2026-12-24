@@ -17,6 +17,7 @@ Security model
 """
 
 from django.db import IntegrityError, transaction
+from django.db.models import ProtectedError
 from rest_framework import viewsets, status
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -199,5 +200,12 @@ class DoctorViewSet(viewsets.ModelViewSet):
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
-        instance.delete()
+        try:
+            instance.delete()
+        except ProtectedError:
+            raise ValidationError(
+                {
+                    "detail": "Cannot delete this doctor because related schedules, appointments, or clinical records exist."
+                }
+            )
         return Response(status=status.HTTP_204_NO_CONTENT)

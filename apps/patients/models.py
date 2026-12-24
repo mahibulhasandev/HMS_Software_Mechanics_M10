@@ -222,6 +222,15 @@ class PatientVisit(models.Model):
         db_index=True,
     )
 
+    cancellation_reason = models.TextField(
+        blank=True,
+    )
+
+    cancelled_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
     created_at = models.DateTimeField(
         auto_now_add=True,
     )

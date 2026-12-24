@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarPlus,
   CheckCircle,
@@ -38,6 +38,8 @@ interface PatientVisitItem {
   visit_type: string;
   status: string;
   visit_date: string;
+  cancellation_reason?: string;
+  cancelled_at?: string | null;
 }
 
 interface AvailableSlot {
@@ -71,12 +73,14 @@ export const ClinicPortalPage: React.FC = () => {
   const [patients, setPatients] = useState<SimpleOption[]>([]);
   const [doctors, setDoctors] = useState<SimpleOption[]>([]);
   const [loading, setLoading] = useState(true);
+  const [doctorsLoadError, setDoctorsLoadError] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
   // Patient search & quick registration
   const [patientSearch, setPatientSearch] = useState('');
   const [showQuickRegister, setShowQuickRegister] = useState(false);
+  const [regPatientNumber, setRegPatientNumber] = useState('');
   const [regFirstName, setRegFirstName] = useState('');
   const [regLastName, setRegLastName] = useState('');
   const [regGender, setRegGender] = useState<'male' | 'female' | 'other'>('male');
@@ -110,14 +114,64 @@ export const ClinicPortalPage: React.FC = () => {
   const [reschedTime, setReschedTime] = useState('');
   const [cancelAppt, setCancelAppt] = useState<AppointmentItem | null>(null);
   const [cancelReason, setCancelReason] = useState('');
+  const [cancelVisit, setCancelVisit] = useState<PatientVisitItem | null>(null);
+  const [cancelVisitReason, setCancelVisitReason] = useState('');
+
+  const loadSeqRef = useRef(0);
+  const activeHospitalIdRef = useRef(activeHospitalId);
+
+  useEffect(() => {
+    activeHospitalIdRef.current = activeHospitalId;
+  }, [activeHospitalId]);
+
+  useEffect(() => {
+    loadSeqRef.current += 1;
+    setAppointments([]);
+    setVisits([]);
+    setPatients([]);
+    setDoctors([]);
+    setPatientSearch('');
+    setShowQuickRegister(false);
+    setRegPatientNumber('');
+    setRegFirstName('');
+    setRegLastName('');
+    setRegGender('male');
+    setRegPhone('');
+    setDoctorsLoadError(false);
+    setSelectedPatient('');
+    setSelectedDoctor('');
+    setApptDate(getLocalDateString());
+    setApptTime('');
+    setBookingSource('reception');
+    setBookingReason('');
+    setSlots([]);
+    setSlotsLoading(false);
+    setWalkInPatient('');
+    setWalkInComplaint('Walk-in OPD consultation');
+    setApptSearch('');
+    setStatusFilter('all');
+    setDoctorFilter('all');
+    setDateFilter('');
+    setRescheduleAppt(null);
+    setReschedDate('');
+    setReschedTime('');
+    setCancelAppt(null);
+    setCancelReason('');
+    setCancelVisit(null);
+    setCancelVisitReason('');
+    setError(null);
+    setSuccess(null);
+  }, [activeHospitalId]);
 
   const loadClinicData = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     if (!activeHospitalId) {
       setLoading(false);
       setError('No active hospital selected.');
       return;
     }
     setLoading(true);
+    setDoctorsLoadError(false);
     setError(null);
     try {
       const [apptRes, visitRes, patRes, docRes] = await Promise.all([
@@ -126,25 +180,36 @@ export const ClinicPortalPage: React.FC = () => {
         apiFetch<Array<{ id: string; first_name: string; last_name: string; patient_number: string; phone?: string }> | { results: Array<{ id: string; first_name: string; last_name: string; patient_number: string; phone?: string }> }>('/api/patients/', { method: 'GET' }, { hospitalId: activeHospitalId }),
         apiFetch<Array<{ id: string; first_name: string; last_name: string; doctor_code: string; status: string }> | { results: Array<{ id: string; first_name: string; last_name: string; doctor_code: string; status: string }> }>('/api/doctors/', { method: 'GET' }, { hospitalId: activeHospitalId }),
       ]);
+      if (seq !== loadSeqRef.current) return;
       setAppointments(unwrapList(apptRes));
       setVisits(unwrapList(visitRes));
-      setPatients(
-        unwrapList(patRes).map((p) => ({
-          id: p.id,
-          label: `${p.first_name} ${p.last_name} (${p.patient_number}${p.phone ? ` · ${p.phone}` : ''})`,
-        }))
+      const patientOptions = unwrapList(patRes).map((p) => ({
+        id: p.id,
+        label: `${p.first_name} ${p.last_name} (${p.patient_number}${p.phone ? ` · ${p.phone}` : ''})`,
+      }));
+      setPatients(patientOptions);
+      setSelectedPatient((selected) =>
+        patientOptions.some((p) => p.id === selected) ? selected : ''
+      );
+      setWalkInPatient((selected) =>
+        patientOptions.some((p) => p.id === selected) ? selected : ''
       );
       const activeDoctorOptions = toActiveDoctorOptions(unwrapList(docRes));
       setDoctors(activeDoctorOptions);
       setSelectedDoctor((selected) =>
         activeDoctorOptions.some((doctor) => doctor.id === selected) ? selected : ''
       );
+      setDoctorFilter((selected) =>
+        selected === 'all' || activeDoctorOptions.some((doctor) => doctor.id === selected) ? selected : 'all'
+      );
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setDoctors([]);
       setSelectedDoctor('');
+      setDoctorsLoadError(true);
       setError(err instanceof Error ? err.message : 'Failed to load clinic appointments.');
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   }, [activeHospitalId]);
 
@@ -212,36 +277,45 @@ export const ClinicPortalPage: React.FC = () => {
 
   const handleQuickRegisterPatient = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeHospitalId || submitting) return;
+    const requestHospitalId = activeHospitalId;
+    if (!requestHospitalId || submitting) return;
     setSubmitting(true);
     setError(null);
     setSuccess(null);
     try {
+      const patientPayload: Record<string, string> = {
+        hospital: requestHospitalId,
+        first_name: regFirstName.trim(),
+        last_name: regLastName.trim(),
+        gender: regGender,
+        phone: regPhone.trim(),
+      };
+      if (regPatientNumber.trim()) {
+        patientPayload.patient_number = regPatientNumber.trim();
+      }
       const created = await apiFetch<{ id: string; patient_number: string }>(
         '/api/patients/',
         {
           method: 'POST',
-          body: JSON.stringify({
-            hospital: activeHospitalId,
-            first_name: regFirstName.trim(),
-            last_name: regLastName.trim(),
-            gender: regGender,
-            phone: regPhone.trim(),
-          }),
+          body: JSON.stringify(patientPayload),
         },
-        { hospitalId: activeHospitalId }
+        { hospitalId: requestHospitalId }
       );
+      if (activeHospitalIdRef.current !== requestHospitalId) return;
       setSuccess(`Patient ${created.patient_number} registered.`);
       setShowQuickRegister(false);
+      setRegPatientNumber('');
       setRegFirstName('');
       setRegLastName('');
       setRegPhone('');
       await loadClinicData();
+      if (activeHospitalIdRef.current !== requestHospitalId) return;
       setSelectedPatient(created.id);
     } catch (err) {
+      if (activeHospitalIdRef.current !== requestHospitalId) return;
       setError(err instanceof Error ? err.message : 'Failed to register patient.');
     } finally {
-      setSubmitting(false);
+      if (activeHospitalIdRef.current === requestHospitalId) setSubmitting(false);
     }
   };
 
@@ -319,11 +393,10 @@ export const ClinicPortalPage: React.FC = () => {
     setSuccess(null);
     try {
       await apiFetch(
-        `/api/clinic/appointments/${cancelAppt.id}/`,
+        `/api/clinic/appointments/${cancelAppt.id}/cancel/`,
         {
-          method: 'PATCH',
+          method: 'POST',
           body: JSON.stringify({
-            status: 'cancelled',
             cancellation_reason: cancelReason.trim(),
           }),
         },
@@ -340,9 +413,42 @@ export const ClinicPortalPage: React.FC = () => {
     }
   };
 
+  const handleCancelVisitSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeHospitalId || !cancelVisit || submitting) return;
+    if (!cancelVisitReason.trim()) {
+      setError('Cancellation reason is required.');
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      await apiFetch(
+        `/api/patient-visits/${cancelVisit.id}/cancel/`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            reason: cancelVisitReason.trim(),
+          }),
+        },
+        { hospitalId: activeHospitalId }
+      );
+      setSuccess(`Visit ${cancelVisit.visit_number} cancelled.`);
+      setCancelVisit(null);
+      setCancelVisitReason('');
+      await loadClinicData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to cancel patient visit.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const handleWalkInCheckIn = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeHospitalId || !walkInPatient || submitting) return;
+    const requestHospitalId = activeHospitalId;
+    if (!requestHospitalId || !walkInPatient || submitting) return;
     setSubmitting(true);
     setError(null);
     setSuccess(null);
@@ -352,21 +458,24 @@ export const ClinicPortalPage: React.FC = () => {
         {
           method: 'POST',
           body: JSON.stringify({
-            hospital: activeHospitalId,
+            hospital: requestHospitalId,
             patient: walkInPatient,
             visit_type: 'opd',
+            visit_date: new Date().toISOString(),
             chief_complaint: walkInComplaint,
           }),
         },
-        { hospitalId: activeHospitalId }
+        { hospitalId: requestHospitalId }
       );
+      if (activeHospitalIdRef.current !== requestHospitalId) return;
       setSuccess(`Walk-in PatientVisit ${visit.visit_number} created and queued.`);
       setWalkInPatient('');
       await loadClinicData();
     } catch (err) {
+      if (activeHospitalIdRef.current !== requestHospitalId) return;
       setError(err instanceof Error ? err.message : 'Failed to create walk-in visit.');
     } finally {
-      setSubmitting(false);
+      if (activeHospitalIdRef.current === requestHospitalId) setSubmitting(false);
     }
   };
 
@@ -445,7 +554,8 @@ export const ClinicPortalPage: React.FC = () => {
         {error && <div className="p-3 rounded-[8px] bg-[#fdf2f3] border border-[#f8d7da] text-[#d95766] text-[12px]">{error}</div>}
 
         {canManageFrontDesk && showQuickRegister && (
-          <form onSubmit={handleQuickRegisterPatient} className="bg-white border border-[#eae8f1] rounded-[12px] p-4 grid grid-cols-1 sm:grid-cols-5 gap-3 items-end">
+          <form onSubmit={handleQuickRegisterPatient} className="bg-white border border-[#eae8f1] rounded-[12px] p-4 grid grid-cols-1 sm:grid-cols-6 gap-3 items-end">
+            <input value={regPatientNumber} onChange={(e) => setRegPatientNumber(e.target.value)} placeholder="Patient # (auto if blank)" className="h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]" />
             <input required value={regFirstName} onChange={(e) => setRegFirstName(e.target.value)} placeholder="First Name *" className="h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]" />
             <input value={regLastName} onChange={(e) => setRegLastName(e.target.value)} placeholder="Last Name" className="h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]" />
             <select value={regGender} onChange={(e) => setRegGender(e.target.value as 'male' | 'female' | 'other')} className="h-[38px] px-2.5 rounded-[8px] border border-[#dad7e8] bg-white text-[12px]">
@@ -482,7 +592,7 @@ export const ClinicPortalPage: React.FC = () => {
               <label className="block text-[10px] font-semibold text-[#77778b] mb-1">Doctor *</label>
               <select required value={selectedDoctor} onChange={(e) => setSelectedDoctor(e.target.value)} className="w-full h-[38px] px-2.5 rounded-[8px] border border-[#dad7e8] bg-white text-[12px]">
                 <option value="">
-                  {doctorDropdownPlaceholder({ loading, error: Boolean(error), doctors })}
+                  {doctorDropdownPlaceholder({ loading, error: doctorsLoadError, doctors })}
                 </option>
                 {doctors.map((d) => <option key={d.id} value={d.id}>{d.label}</option>)}
               </select>
@@ -692,6 +802,25 @@ export const ClinicPortalPage: React.FC = () => {
         </div>
 
         {/* Active PatientVisits */}
+        {cancelVisit && (
+          <form onSubmit={handleCancelVisitSubmit} className="bg-white border border-[#f8d7da] rounded-[12px] p-4 flex flex-wrap items-end gap-3">
+            <div className="text-[12px] font-semibold text-[#d95766] mr-2">
+              Cancel Visit: {cancelVisit.visit_number}
+            </div>
+            <input
+              required
+              value={cancelVisitReason}
+              onChange={(e) => setCancelVisitReason(e.target.value)}
+              placeholder="Cancellation reason *"
+              className="flex-1 min-w-[220px] h-[36px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]"
+            />
+            <Button type="submit" size="sm" variant="secondary" disabled={submitting || !cancelVisitReason.trim()}>
+              {submitting ? 'Cancelling...' : 'Confirm Cancel Visit'}
+            </Button>
+            <Button type="button" size="sm" variant="outline" onClick={() => setCancelVisit(null)}>Close</Button>
+          </form>
+        )}
+
         <div className="bg-white border border-[#eae8f1] rounded-[12px] overflow-hidden shadow-sm">
           <div className="px-4 py-3 border-b border-[#eae8f1] font-bold text-[13px] text-[#202033]">
             Patient Visits ({visits.length})
@@ -716,18 +845,46 @@ export const ClinicPortalPage: React.FC = () => {
                       <td className="py-2.5 px-4 font-semibold">{v.visit_number}</td>
                       <td className="py-2.5 px-4 font-mono text-[10px] text-[#77778b]">{v.id}</td>
                       <td className="py-2.5 px-4 uppercase text-[11px]">{v.visit_type}</td>
-                      <td className="py-2.5 px-4"><Badge variant={v.status === 'completed' ? 'active' : 'inactive'}>{v.status}</Badge></td>
+                      <td className="py-2.5 px-4">
+                        <Badge variant={v.status === 'completed' ? 'active' : v.status === 'cancelled' ? 'suspended' : 'inactive'}>
+                          {v.status}
+                        </Badge>
+                        {v.status === 'cancelled' && v.cancellation_reason && (
+                          <div className="text-[11px] text-[#d95766] mt-1">
+                            Reason: {v.cancellation_reason}
+                          </div>
+                        )}
+                        {v.status === 'cancelled' && v.cancelled_at && (
+                          <div className="text-[10px] text-[#77778b] mt-0.5">
+                            {new Date(v.cancelled_at).toLocaleString()}
+                          </div>
+                        )}
+                      </td>
                       <td className="py-2.5 px-4 text-right">
                         {canManageFrontDesk && v.status !== 'completed' && v.status !== 'cancelled' && (
-                          <Button
-                            size="sm"
-                            variant="primary"
-                            icon={<CheckCircle className="w-3 h-3" />}
-                            disabled={submittingActionId === v.id}
-                            onClick={() => void handleCheckout(v.id, v.visit_number)}
-                          >
-                            {submittingActionId === v.id ? 'Checking out...' : 'Checkout'}
-                          </Button>
+                          <div className="inline-flex items-center gap-1.5">
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              icon={<CheckCircle className="w-3 h-3" />}
+                              disabled={submittingActionId === v.id}
+                              onClick={() => void handleCheckout(v.id, v.visit_number)}
+                            >
+                              {submittingActionId === v.id ? 'Checking out...' : 'Checkout'}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              icon={<XCircle className="w-3 h-3" />}
+                              disabled={submitting || submittingActionId === v.id}
+                              onClick={() => {
+                                setCancelVisit(v);
+                                setCancelVisitReason('');
+                              }}
+                            >
+                              Cancel
+                            </Button>
+                          </div>
                         )}
                       </td>
                     </tr>

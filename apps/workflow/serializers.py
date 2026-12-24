@@ -93,6 +93,7 @@ class WorkflowInstanceDetailSerializer(serializers.ModelSerializer):
             "status",
             "started_at",
             "completed_at",
+            "cancelled_at",
             "created_at",
             "updated_at",
             "tasks",

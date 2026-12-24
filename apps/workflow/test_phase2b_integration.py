@@ -449,15 +449,15 @@ class Phase2BDepartmentIntegrationTests(TestCase):
         visit.refresh_from_db()
         self.assertEqual(visit.status, PatientVisit.Status.IN_PROGRESS)
 
-        # Cancel TestOrder via API -> Diagnostic task cancelled (optional) -> PatientVisit COMPLETED
+        # Cancel TestOrder via dedicated API -> Diagnostic task cancelled (optional) with reason
         self.client.force_authenticate(user=self.tech_user)
-        canc = self.client.patch(
-            f"/api/diagnostic/test-orders/{order_id}/",
-            {"status": TestOrder.Status.CANCELLED},
+        canc = self.client.post(
+            f"/api/diagnostic/test-orders/{order_id}/cancel/",
+            {"reason": "Patient declined diagnostic test."},
             format="json",
             HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
         )
-        self.assertEqual(canc.status_code, status.HTTP_200_OK)
+        self.assertEqual(canc.status_code, status.HTTP_200_OK, canc.data)
 
         diag_task = WorkflowTask.objects.get(
             patient_visit=visit,
@@ -514,6 +514,88 @@ class Phase2BDepartmentIntegrationTests(TestCase):
                     hospital_id=self.hospital_a.id,
                     reason="Unauthorized override attempt",
                 )
+
+    def test_l2_cancel_visit_preserves_completed_tasks_and_rejects_duplicate(self):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from apps.workflow.models import WorkflowTransition
+
+        visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient,
+            visit_number="VIS-L2-WF-01",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        wf = WorkflowOrchestrator.ensure_workflow_for_visit(visit)
+        completed_task, _ = WorkflowOrchestrator.create_task(
+            workflow=wf,
+            department_type=DepartmentType.DIAGNOSTIC,
+            task_type=WorkflowTask.TaskType.DIAGNOSTIC_ORDER,
+            idempotency_key=f"l2-done:{visit.id}",
+            is_required=False,
+            initial_status=WorkflowTask.Status.READY,
+        )
+        WorkflowOrchestrator.complete_task(
+            completed_task.id,
+            actor_user=self.tech_user,
+            actor_employee=self.tech_emp,
+            reason="Completed before visit cancellation",
+            check_completion=False,
+        )
+        open_task, _ = WorkflowOrchestrator.create_task(
+            workflow=wf,
+            department_type=DepartmentType.CLINICAL,
+            task_type=WorkflowTask.TaskType.CONSULTATION,
+            idempotency_key=f"l2-open:{visit.id}",
+            is_required=True,
+            initial_status=WorkflowTask.Status.READY,
+        )
+
+        # Cancel visit: completed task preserved, open task cancelled, workflow cancelled
+        WorkflowOrchestrator.cancel_visit(
+            visit.id,
+            actor_user=self.rec_user,
+            actor_employee=self.rec_emp,
+            reason="Patient withdrew before consultation",
+        )
+        visit.refresh_from_db()
+        wf.refresh_from_db()
+        completed_task.refresh_from_db()
+        open_task.refresh_from_db()
+        self.assertEqual(visit.status, PatientVisit.Status.CANCELLED)
+        self.assertEqual(visit.cancellation_reason, "Patient withdrew before consultation")
+        self.assertIsNotNone(visit.cancelled_at)
+        self.assertEqual(wf.status, WorkflowInstance.Status.CANCELLED)
+        self.assertEqual(completed_task.status, WorkflowTask.Status.COMPLETED)
+        self.assertEqual(open_task.status, WorkflowTask.Status.CANCELLED)
+        self.assertTrue(
+            WorkflowTransition.objects.filter(
+                workflow=wf,
+                task=open_task,
+                to_status=WorkflowTask.Status.CANCELLED,
+                reason="Patient withdrew before consultation",
+            ).exists()
+        )
+        self.assertTrue(
+            WorkflowTransition.objects.filter(
+                workflow=wf,
+                task__isnull=True,
+                to_status=WorkflowInstance.Status.CANCELLED,
+                reason="Patient withdrew before consultation",
+            ).exists()
+        )
+
+        # Duplicate cancellation is rejected without creating extra transitions
+        before_count = WorkflowTransition.objects.filter(workflow=wf).count()
+        with self.assertRaises(DjangoValidationError):
+            WorkflowOrchestrator.cancel_visit(
+                visit.id,
+                actor_user=self.rec_user,
+                actor_employee=self.rec_emp,
+                reason="Duplicate cancellation",
+            )
+        self.assertEqual(WorkflowTransition.objects.filter(workflow=wf).count(), before_count)
 
 
 class Phase2BConcurrencyIntegrationTests(TransactionTestCase):

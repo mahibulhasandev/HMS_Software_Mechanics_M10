@@ -1,5 +1,6 @@
 import uuid
 from rest_framework import permissions
+from rest_framework.exceptions import ValidationError
 from django.apps import apps
 
 
@@ -24,6 +25,11 @@ def get_active_employee_for_hospital(user, hospital_id):
     Must be active and approved. Returns None if invalid, unauthorized, or core is not installed.
     """
     if not user or not user.is_authenticated or not hospital_id:
+        return None
+
+    try:
+        hospital_id = str(uuid.UUID(str(hospital_id).strip()))
+    except (ValueError, TypeError, AttributeError):
         return None
 
     Employee, EmployeeRole, ApprovalStatus, EmploymentStatus = get_employee_model_and_enums()
@@ -77,6 +83,7 @@ class IsHospitalStaffForPatient(permissions.BasePermission):
             EmployeeRole.NURSE,
             EmployeeRole.RECEPTIONIST,
         }
+        patient_visit_read_roles = patient_read_roles | {EmployeeRole.ACCOUNTANT}
         patient_create_roles = {
             EmployeeRole.HOSPITAL_ADMIN,
             EmployeeRole.DOCTOR,
@@ -92,16 +99,33 @@ class IsHospitalStaffForPatient(permissions.BasePermission):
             EmployeeRole.HOSPITAL_ADMIN,
         }
 
-        # Extract hospital ID from header, query param, or request data
-        hospital_id = (
-            request.headers.get("X-Hospital-ID")
-            or request.query_params.get("hospital")
-            or (request.data.get("hospital") if isinstance(request.data, dict) else None)
-        )
+        is_visit = "visit" in getattr(view, "basename", "") or "PatientVisit" in view.__class__.__name__
+
+        # Extract hospital ID from header, query param, and request data; reject conflicts
+        header_hid = request.headers.get("X-Hospital-ID")
+        query_hid = request.query_params.get("hospital")
+        body_hid = request.data.get("hospital") if isinstance(request.data, dict) else None
+        provided = [
+            str(v).strip()
+            for v in (header_hid, query_hid, body_hid)
+            if v not in (None, "") and str(v).strip()
+        ]
+        if len(set(provided)) > 1:
+            raise ValidationError({
+                "hospital": "Conflicting hospital identifiers provided across header, query, or payload."
+            })
+        hospital_id = provided[0] if provided else None
+
+        if hospital_id:
+            try:
+                hospital_id = str(uuid.UUID(str(hospital_id).strip()))
+            except (ValueError, TypeError, AttributeError):
+                raise ValidationError({"hospital": "Invalid hospital UUID."})
 
         if not hospital_id:
             # If no hospital context provided, check if user has at least one active approved employment
-            allowed_roles = patient_read_roles if request.method in permissions.SAFE_METHODS else patient_create_roles
+            read_roles = patient_visit_read_roles if is_visit else patient_read_roles
+            allowed_roles = read_roles if request.method in permissions.SAFE_METHODS else patient_create_roles
             return Employee.objects.filter(
                 user=request.user,
                 role__in=allowed_roles,
@@ -117,10 +141,8 @@ class IsHospitalStaffForPatient(permissions.BasePermission):
         # Attach active employee to request for view usage
         request.active_employee = employee
 
-        is_visit = "visit" in getattr(view, "basename", "") or "PatientVisit" in view.__class__.__name__
-
         if request.method in permissions.SAFE_METHODS:
-            return employee.role in patient_read_roles
+            return employee.role in (patient_visit_read_roles if is_visit else patient_read_roles)
         elif request.method == "POST":
             return employee.role in patient_create_roles
         elif request.method in ("PUT", "PATCH"):
@@ -157,6 +179,7 @@ class IsHospitalStaffForPatient(permissions.BasePermission):
             EmployeeRole.NURSE,
             EmployeeRole.RECEPTIONIST,
         }
+        patient_visit_read_roles = patient_read_roles | {EmployeeRole.ACCOUNTANT}
         patient_update_roles = {
             EmployeeRole.HOSPITAL_ADMIN,
             EmployeeRole.DOCTOR,
@@ -175,7 +198,7 @@ class IsHospitalStaffForPatient(permissions.BasePermission):
         is_visit = "visit" in getattr(view, "basename", "") or "PatientVisit" in view.__class__.__name__
 
         if request.method in permissions.SAFE_METHODS:
-            return employee.role in patient_read_roles
+            return employee.role in (patient_visit_read_roles if is_visit else patient_read_roles)
         elif request.method in ("PUT", "PATCH"):
             if is_visit:
                 return employee.role in patient_visit_update_roles

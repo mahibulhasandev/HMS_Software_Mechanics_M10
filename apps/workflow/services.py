@@ -2,6 +2,7 @@ from collections import deque
 
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from apps.core.models import DepartmentType
@@ -742,6 +743,217 @@ class WorkflowOrchestrator:
 
     @staticmethod
     @transaction.atomic
+    def cancel_visit(
+        patient_visit_id,
+        *,
+        actor_user=None,
+        actor_employee=None,
+        reason: str,
+    ) -> PatientVisit:
+        """
+        Atomically cancels a PatientVisit, its active WorkflowInstance, all open
+        WorkflowTasks, and any linked non-terminal Appointments.
+        Canonical lock ordering: WorkflowInstance -> PatientVisit -> TestOrder -> TestOrderItem -> WorkflowTask -> Appointment.
+        Blocks cancellation if protected clinical or financial activity exists.
+        """
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValidationError({"reason": "Cancellation reason must be a non-empty string."})
+        clean_reason = reason.strip()
+
+        from apps.accounting.models import Invoice, InvoiceStatus
+        from apps.accounting.rls import accounting_rls_context
+        from apps.clinic.models import Appointment, Consultation
+        from apps.diagnostic.models import DiagnosticReport, TestOrder, TestOrderItem, TestResult
+        from apps.pharmacy.models import MedicineSale
+
+        workflow = (
+            WorkflowInstance.objects.select_for_update()
+            .filter(patient_visit_id=patient_visit_id)
+            .first()
+        )
+        visit = PatientVisit.objects.select_for_update().get(pk=patient_visit_id)
+
+        if visit.status == PatientVisit.Status.COMPLETED:
+            raise ValidationError({"status": "Cannot cancel a completed patient visit."})
+        if visit.status == PatientVisit.Status.CANCELLED:
+            raise ValidationError({"status": "Patient visit is already cancelled."})
+
+        if workflow is not None:
+            if workflow.status == WorkflowInstance.Status.COMPLETED:
+                raise ValidationError({"workflow": "Cannot cancel a completed workflow."})
+            if workflow.status == WorkflowInstance.Status.CANCELLED:
+                raise ValidationError({"workflow": "Workflow is already cancelled."})
+
+        # Protected clinical & financial activity guards
+        if Consultation.objects.filter(
+            hospital_id=visit.hospital_id,
+            patient_visit_id=visit.id,
+            status__in=[Consultation.Status.IN_PROGRESS, Consultation.Status.COMPLETED],
+        ).exists():
+            raise ValidationError({
+                "status": "Cannot cancel a patient visit that has an active or completed consultation."
+            })
+
+        if MedicineSale.objects.filter(
+            hospital_id=visit.hospital_id,
+            prescription__consultation__patient_visit_id=visit.id,
+            status=MedicineSale.Status.COMPLETED,
+        ).exists():
+            raise ValidationError({
+                "status": "Cannot cancel a patient visit with completed pharmacy sales."
+            })
+
+        with accounting_rls_context(visit.hospital_id):
+            if (
+                Invoice.objects.filter(
+                    hospital_id=visit.hospital_id,
+                    patient_visit_id=visit.id,
+                )
+                .exclude(status=InvoiceStatus.VOIDED)
+                .exists()
+            ):
+                raise ValidationError({
+                    "billing": (
+                        "Cannot cancel a patient visit while non-voided invoices exist. "
+                        "Void unpaid invoices or settle financial records first."
+                    )
+                })
+
+        if (
+            DiagnosticReport.objects.filter(
+                hospital_id=visit.hospital_id,
+                test_order__patient_visit_id=visit.id,
+            )
+            .filter(
+                Q(status=DiagnosticReport.Status.VERIFIED)
+                | Q(released_at__isnull=False)
+            )
+            .exists()
+        ):
+            raise ValidationError({
+                "diagnostic": "Cannot cancel a patient visit with a verified or released diagnostic report."
+            })
+
+        if TestOrder.objects.filter(
+            hospital_id=visit.hospital_id,
+            patient_visit_id=visit.id,
+            status=TestOrder.Status.COMPLETED,
+        ).exists():
+            raise ValidationError({
+                "diagnostic": "Cannot cancel a patient visit with a completed diagnostic test order."
+            })
+
+        if TestResult.objects.filter(
+            hospital_id=visit.hospital_id,
+            test_order_item__test_order__patient_visit_id=visit.id,
+        ).exists():
+            raise ValidationError({
+                "diagnostic": "Cannot cancel a patient visit after diagnostic test results have been entered."
+            })
+
+        open_orders = list(
+            TestOrder.objects.select_for_update()
+            .filter(
+                hospital_id=visit.hospital_id,
+                patient_visit_id=visit.id,
+            )
+            .exclude(status__in=[TestOrder.Status.COMPLETED, TestOrder.Status.CANCELLED])
+            .order_by("id")
+        )
+        if open_orders:
+            open_order_ids = [o.id for o in open_orders]
+            open_items = list(
+                TestOrderItem.objects.select_for_update()
+                .filter(
+                    hospital_id=visit.hospital_id,
+                    test_order_id__in=open_order_ids,
+                )
+                .exclude(status=TestOrderItem.Status.CANCELLED)
+                .order_by("id")
+            )
+            for item in open_items:
+                item.status = TestOrderItem.Status.CANCELLED
+                item.save(update_fields=["status"])
+            for order in open_orders:
+                order.status = TestOrder.Status.CANCELLED
+                order.save(update_fields=["status"])
+
+        tasks = []
+        if workflow is not None:
+            tasks = list(
+                WorkflowTask.objects.select_for_update()
+                .filter(workflow=workflow)
+                .order_by("id")
+            )
+
+        now = timezone.now()
+
+        for task in tasks:
+            if task.status in (WorkflowTask.Status.COMPLETED, WorkflowTask.Status.CANCELLED):
+                continue
+            old_task_status = task.status
+            task.status = WorkflowTask.Status.CANCELLED
+            task.cancelled_at = now
+            task.override_approved = False
+            task.save(update_fields=["status", "cancelled_at", "override_approved", "updated_at"])
+            WorkflowTransition.objects.create(
+                hospital=workflow.hospital,
+                workflow=workflow,
+                task=task,
+                actor_user=actor_user,
+                actor_employee=actor_employee,
+                from_status=old_task_status,
+                to_status=WorkflowTask.Status.CANCELLED,
+                is_override=False,
+                reason=clean_reason,
+            )
+
+        if workflow is not None:
+            old_wf_status = workflow.status
+            workflow.status = WorkflowInstance.Status.CANCELLED
+            workflow.cancelled_at = now
+            workflow.save(update_fields=["status", "cancelled_at", "updated_at"])
+            WorkflowTransition.objects.create(
+                hospital=workflow.hospital,
+                workflow=workflow,
+                actor_user=actor_user,
+                actor_employee=actor_employee,
+                from_status=old_wf_status,
+                to_status=WorkflowInstance.Status.CANCELLED,
+                is_override=False,
+                reason=clean_reason,
+            )
+
+        visit.status = PatientVisit.Status.CANCELLED
+        visit.cancellation_reason = clean_reason
+        visit.cancelled_at = now
+        visit.save(update_fields=["status", "cancellation_reason", "cancelled_at", "updated_at"])
+
+        linked_appointments = list(
+            Appointment.objects.select_for_update()
+            .filter(
+                hospital_id=visit.hospital_id,
+                patient_visit_id=visit.id,
+            )
+            .exclude(
+                status__in=[
+                    Appointment.Status.COMPLETED,
+                    Appointment.Status.CANCELLED,
+                    Appointment.Status.NO_SHOW,
+                ]
+            )
+            .order_by("id")
+        )
+        for appt in linked_appointments:
+            appt.status = Appointment.Status.CANCELLED
+            if not appt.cancellation_reason:
+                appt.cancellation_reason = clean_reason
+            appt.save(update_fields=["status", "cancellation_reason", "updated_at"])
+
+        return visit
+
+    @staticmethod
+    @transaction.atomic
     def handle_event(
         *,
         hospital_id,
@@ -803,14 +1015,20 @@ class WorkflowOrchestrator:
         Retries a failed or pending WorkflowEvent in its own atomic transaction
         with row-level locking to prevent concurrent duplicate retries.
         """
+        # Canonical lock order: WorkflowInstance -> PatientVisit -> WorkflowEvent
+        wf_id = (
+            WorkflowEvent.objects.filter(pk=event_id, hospital_id=hospital_id)
+            .values_list("workflow_id", flat=True)
+            .first()
+        )
+        workflow = None
+        if wf_id:
+            workflow = WorkflowInstance.objects.select_for_update().get(pk=wf_id)
+            PatientVisit.objects.select_for_update().get(pk=workflow.patient_visit_id)
+
         event = WorkflowEvent.objects.select_for_update().get(pk=event_id, hospital_id=hospital_id)
         if event.status == WorkflowEvent.Status.PROCESSED:
             return event
-
-        workflow = None
-        if event.workflow_id:
-            workflow = WorkflowInstance.objects.select_for_update().get(pk=event.workflow_id)
-            PatientVisit.objects.select_for_update().get(pk=workflow.patient_visit_id)
 
         return WorkflowOrchestrator._dispatch_event(event, workflow, handler=handler)
 

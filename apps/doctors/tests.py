@@ -1183,3 +1183,38 @@ class HospitalAdminDoctorDepartmentAPITests(TestCase):
             ).status_code,
             drf_status.HTTP_403_FORBIDDEN,
         )
+
+    def test_l1_doctor_delete_with_schedule_returns_400(self):
+        import datetime
+        from django.utils import timezone
+        from apps.clinic.models import DoctorSchedule
+
+        dd = DoctorDepartment.objects.create(
+            hospital=self.hospital_a, name="L1 Schedule Dept"
+        )
+        doc = Doctor.objects.create(
+            hospital=self.hospital_a,
+            department=dd,
+            doctor_code="DOC-L1-PROT",
+            first_name="Protected",
+            last_name="Doctor",
+            phone="+8801755000099",
+        )
+        DoctorSchedule.objects.create(
+            hospital=self.hospital_a,
+            doctor=doc,
+            weekday=0,
+            start_time=datetime.time(9, 0),
+            end_time=datetime.time(12, 0),
+            slot_minutes=15,
+            max_patients=12,
+            valid_from=timezone.localdate(),
+        )
+
+        self.client.force_login(self.admin_a)
+        res = self.client.delete(
+            f"/api/doctors/{doc.id}/",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(res.status_code, drf_status.HTTP_400_BAD_REQUEST)
+        self.assertTrue(Doctor.objects.filter(id=doc.id).exists())

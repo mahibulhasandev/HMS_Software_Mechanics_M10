@@ -562,3 +562,175 @@ class WorkflowEventConcurrencyAndTransactionTests(TransactionTestCase):
 
         self.assertEqual(retry_calls, 1)
         self.assertTrue(all(r.status == WorkflowEvent.Status.PROCESSED for r in retried))
+
+
+class WorkflowL33HardeningTests(TestCase):
+    def setUp(self):
+        self.hospital = Hospital.objects.create(
+            registration_number="HOSP-WF-L33",
+            name="Workflow L33 Hospital",
+            address="Dhaka",
+            phone="01700000333",
+        )
+        self.patient = Patient.objects.create(
+            hospital=self.hospital,
+            patient_number="PAT-WF-L33",
+            first_name="L33",
+            gender="male",
+            phone="01700000334",
+        )
+        self.visit = PatientVisit.objects.create(
+            hospital=self.hospital,
+            patient=self.patient,
+            visit_number="VIS-WF-L33-01",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        self.workflow = WorkflowOrchestrator.ensure_workflow_for_visit(self.visit)
+
+    def test_l3_3_registry_invoice_rls_and_cancel_visit_consistency(self):
+        from decimal import Decimal
+        import uuid
+        from apps.accounting.models import Invoice, InvoiceStatus
+        from apps.accounting.rls import accounting_rls_context
+        from apps.diagnostic.models import DiagnosticTest, TestCategory, TestOrder, TestOrderItem, TestResult
+        from apps.hospitals.models import Hospital
+        from apps.patients.models import Patient, PatientVisit
+        from apps.workflow.registry import validate_department_reference
+
+        # 1. validate_department_reference queries accounting.Invoice under RLS
+        with transaction.atomic():
+            with accounting_rls_context(self.hospital.id):
+                inv_a = Invoice.objects.create(
+                    hospital_id=self.hospital.id,
+                    patient_id=self.patient.id,
+                    patient_visit_id=self.visit.id,
+                    created_by_hospital_user_id=uuid.uuid4(),
+                    invoice_number=f"INV-L33-WF-{uuid.uuid4().hex[:6]}",
+                    subtotal=Decimal("100.00"),
+                    discount=Decimal("0.00"),
+                    total=Decimal("100.00"),
+                    amount_paid=Decimal("0.00"),
+                    status=InvoiceStatus.DRAFT,
+                    issued_at=timezone.now(),
+                )
+
+        resolved = validate_department_reference(
+            reference_model="accounting.Invoice",
+            reference_id=inv_a.id,
+            hospital_id=self.hospital.id,
+            patient_visit_id=self.visit.id,
+            department_type=DepartmentType.ACCOUNTING,
+        )
+        self.assertEqual(resolved.id, inv_a.id)
+
+        other_hospital = Hospital.objects.create(
+            registration_number=f"REG-L33-{uuid.uuid4().hex[:6]}",
+            name="Other Hospital L33",
+            address="Elsewhere",
+            phone="01999999999",
+            email="other@l33.org",
+        )
+        with self.assertRaises(ValidationError):
+            validate_department_reference(
+                reference_model="accounting.Invoice",
+                reference_id=inv_a.id,
+                hospital_id=other_hospital.id,
+                patient_visit_id=self.visit.id,
+                department_type=DepartmentType.ACCOUNTING,
+            )
+
+        # 2. cancel_visit blocks unpaid non-voided DRAFT invoice (never silently voids)
+        with self.assertRaises(ValidationError):
+            WorkflowOrchestrator.cancel_visit(
+                self.visit.id,
+                reason="Should fail while DRAFT invoice exists",
+            )
+        self.visit.refresh_from_db()
+        self.assertNotEqual(self.visit.status, PatientVisit.Status.CANCELLED)
+
+        # 3. cancel_visit blocks visit with recorded TestResult, and cancels open orders atomically when eligible
+        visit_diag = PatientVisit.objects.create(
+            hospital=self.hospital,
+            patient=self.patient,
+            visit_number=f"VIS-L33-DIAG-{uuid.uuid4().hex[:4]}",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        wf_diag = WorkflowOrchestrator.ensure_workflow_for_visit(visit_diag)
+        cat = TestCategory.objects.create(hospital_id=self.hospital.id, name="L33 Cat")
+        diag_test = DiagnosticTest.objects.create(
+            hospital_id=self.hospital.id,
+            category=cat,
+            test_code=f"L33-{uuid.uuid4().hex[:4]}",
+            name="L33 Test",
+            price=Decimal("250.00"),
+            turnaround_hours=6,
+        )
+        order_open = TestOrder.objects.create(
+            hospital_id=self.hospital.id,
+            patient=self.patient,
+            patient_visit=visit_diag,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        item_open = TestOrderItem.objects.create(
+            hospital_id=self.hospital.id,
+            test_order=order_open,
+            diagnostic_test=diag_test,
+            price_at_order=Decimal("250.00"),
+        )
+        res_obj = TestResult.objects.create(
+            hospital_id=self.hospital.id,
+            test_order_item=item_open,
+            parameter_name="Hb",
+            result_value="13.0",
+            unit="g/dL",
+            flag="normal",
+        )
+        with self.assertRaises(ValidationError):
+            WorkflowOrchestrator.cancel_visit(
+                visit_diag.id,
+                reason="Blocked by result",
+            )
+        # Remove synthetic result to verify eligible open order + item are cancelled atomically
+        res_obj.delete()
+        WorkflowOrchestrator.cancel_visit(
+            visit_diag.id,
+            reason="Eligible visit cancel with open order",
+        )
+        visit_diag.refresh_from_db()
+        wf_diag.refresh_from_db()
+        order_open.refresh_from_db()
+        item_open.refresh_from_db()
+        self.assertEqual(visit_diag.status, PatientVisit.Status.CANCELLED)
+        self.assertEqual(wf_diag.status, WorkflowInstance.Status.CANCELLED)
+        self.assertEqual(order_open.status, TestOrder.Status.CANCELLED)
+        self.assertEqual(item_open.status, TestOrderItem.Status.CANCELLED)
+
+    def test_l3_7_retry_event_canonical_lock_order_succeeds(self):
+        import uuid
+        from apps.workflow.models import WorkflowEvent
+
+        wf = WorkflowOrchestrator.ensure_workflow_for_visit(self.visit)
+        event = WorkflowEvent.objects.create(
+            hospital_id=self.hospital.id,
+            workflow=wf,
+            event_type="test.l37_retry",
+            idempotency_key=f"test.l37_retry:{uuid.uuid4().hex}",
+            source_department=DepartmentType.CLINICAL,
+            source_object_id=self.visit.id,
+            payload={"attempt": 1},
+            status=WorkflowEvent.Status.FAILED,
+            attempts=1,
+            last_error="Transient failure",
+        )
+        retried = WorkflowOrchestrator.retry_event(
+            event.id,
+            hospital_id=self.hospital.id,
+            handler=lambda ev, w: None,
+        )
+        self.assertEqual(retried.status, WorkflowEvent.Status.PROCESSED)
+        self.assertEqual(retried.attempts, 2)
+        self.assertEqual(retried.last_error, "")

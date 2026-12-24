@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -97,8 +97,29 @@ export const HospitalEmployeesPage: React.FC = () => {
   const [profileError, setProfileError] = useState<string | null>(null);
   const [creatingProfile, setCreatingProfile] = useState(false);
 
+  const activeHospitalIdRef = useRef<string | null>(activeHospitalId);
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    activeHospitalIdRef.current = activeHospitalId;
+    loadSeqRef.current += 1;
+    setEmployees([]);
+    setDepartments([]);
+    setDoctorDepartments([]);
+    setDoctorProfiles([]);
+    setSearchTerm('');
+    setShowCreateForm(false);
+    setProfileEmployee(null);
+    setProfileError(null);
+    setFormError(null);
+    setFieldErrors({});
+    setLoadError(null);
+  }, [activeHospitalId]);
+
   const fetchStaffData = useCallback(async () => {
-    if (!activeHospitalId) {
+    const reqSeq = ++loadSeqRef.current;
+    const reqHospitalId = activeHospitalId;
+    if (!reqHospitalId) {
       setEmployees([]);
       setDepartments([]);
       setDoctorDepartments([]);
@@ -111,19 +132,27 @@ export const HospitalEmployeesPage: React.FC = () => {
     setLoadError(null);
     try {
       const [empList, deptList, doctorDeptList, doctorProfileList] = await Promise.all([
-        staffService.listEmployees(activeHospitalId),
-        staffService.listDepartments(activeHospitalId),
-        staffService.listDoctorDepartments(activeHospitalId),
-        staffService.listDoctorProfiles(activeHospitalId),
+        staffService.listEmployees(reqHospitalId),
+        staffService.listDepartments(reqHospitalId),
+        staffService.listDoctorDepartments(reqHospitalId),
+        staffService.listDoctorProfiles(reqHospitalId),
       ]);
+      if (reqSeq !== loadSeqRef.current || activeHospitalIdRef.current !== reqHospitalId) {
+        return;
+      }
       setEmployees(empList);
       setDepartments(deptList.filter((d) => d.is_active));
       setDoctorDepartments(doctorDeptList.filter((d) => d.is_active));
       setDoctorProfiles(doctorProfileList);
     } catch (err) {
+      if (reqSeq !== loadSeqRef.current || activeHospitalIdRef.current !== reqHospitalId) {
+        return;
+      }
       setLoadError(err instanceof Error ? err.message : 'Failed to load hospital staff.');
     } finally {
-      setLoading(false);
+      if (reqSeq === loadSeqRef.current && activeHospitalIdRef.current === reqHospitalId) {
+        setLoading(false);
+      }
     }
   }, [activeHospitalId]);
 

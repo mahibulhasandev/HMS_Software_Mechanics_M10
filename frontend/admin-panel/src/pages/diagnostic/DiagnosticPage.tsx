@@ -40,6 +40,9 @@ interface DiagnosticReport {
   verified_by_hospital_user_id: string | null;
   verified_at: string | null;
   released_at: string | null;
+  rejection_reason?: string;
+  rejected_by_hospital_user_id?: string | null;
+  rejected_at?: string | null;
   file_url: string;
 }
 
@@ -173,6 +176,12 @@ export const DiagnosticPage: React.FC = () => {
   const [submittingReportActionId, setSubmittingReportActionId] = useState<string | null>(null);
   const [submittingItemId, setSubmittingItemId] = useState<string | null>(null);
   const [submittingResult, setSubmittingResult] = useState(false);
+  const [cancelOrder, setCancelOrder] = useState<TestOrder | null>(null);
+  const [cancelOrderReason, setCancelOrderReason] = useState('');
+  const [submittingOrderCancel, setSubmittingOrderCancel] = useState(false);
+  const [rejectReportTarget, setRejectReportTarget] = useState<DiagnosticReport | null>(null);
+  const [rejectReportReason, setRejectReportReason] = useState('');
+  const [submittingReportReject, setSubmittingReportReject] = useState(false);
   const [issuedTokenInfo, setIssuedTokenInfo] = useState<{
     reportId: string;
     reportNumber: string;
@@ -210,14 +219,11 @@ export const DiagnosticPage: React.FC = () => {
     role === 'receptionist';
   const canCollectSamples = role === 'platform_admin' || role === 'hospital_admin' || role === 'lab_technician' || role === 'nurse';
   const canProcessItems = role === 'platform_admin' || role === 'hospital_admin' || role === 'lab_technician';
+  const canCancelOrders = canProcessItems;
   const canManageReports = role === 'platform_admin' || role === 'hospital_admin' || role === 'lab_technician';
-  const canSubmitReport =
-    role === 'platform_admin' ||
-    role === 'hospital_admin' ||
-    role === 'lab_technician' ||
-    role === 'doctor' ||
-    role === 'receptionist';
+  const canSubmitReport = canManageReports;
   const canVerifyReports = role === 'platform_admin' || role === 'hospital_admin' || role === 'doctor';
+  const canRejectReports = canVerifyReports;
   const canManageTokens = role === 'platform_admin' || role === 'hospital_admin' || role === 'doctor';
   const canRecordDelivery =
     role === 'platform_admin' ||
@@ -285,6 +291,12 @@ export const DiagnosticPage: React.FC = () => {
     setReportStatusFilter('all');
     setReportReleaseFilter('all');
     setSubmittingReportActionId(null);
+    setCancelOrder(null);
+    setCancelOrderReason('');
+    setSubmittingOrderCancel(false);
+    setRejectReportTarget(null);
+    setRejectReportReason('');
+    setSubmittingReportReject(false);
     setIssuedTokenInfo(null);
     setCopiedToken(false);
     setDeliveryReport(null);
@@ -799,6 +811,66 @@ export const DiagnosticPage: React.FC = () => {
     }
   };
 
+  const handleCancelOrderSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeHospitalId || !cancelOrder || submittingOrderCancel) return;
+    if (!cancelOrderReason.trim()) {
+      setError('Cancellation reason is required.');
+      return;
+    }
+    setSubmittingOrderCancel(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      await apiFetch<TestOrder>(
+        `/api/diagnostic/test-orders/${cancelOrder.id}/cancel/`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason: cancelOrderReason.trim() }),
+        },
+        { hospitalId: activeHospitalId }
+      );
+      setSuccess('Diagnostic test order cancelled.');
+      setCancelOrder(null);
+      setCancelOrderReason('');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to cancel test order.');
+    } finally {
+      setSubmittingOrderCancel(false);
+    }
+  };
+
+  const handleRejectReportSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeHospitalId || !rejectReportTarget || submittingReportReject) return;
+    if (!rejectReportReason.trim()) {
+      setError('Rejection reason is required.');
+      return;
+    }
+    setSubmittingReportReject(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      await apiFetch<DiagnosticReport>(
+        `/api/diagnostic/diagnostic-reports/${rejectReportTarget.id}/reject/`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason: rejectReportReason.trim() }),
+        },
+        { hospitalId: activeHospitalId }
+      );
+      setSuccess(`Report ${rejectReportTarget.report_number} rejected.`);
+      setRejectReportTarget(null);
+      setRejectReportReason('');
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to reject diagnostic report.');
+    } finally {
+      setSubmittingReportReject(false);
+    }
+  };
+
   const handleIssueAccessToken = async (report: DiagnosticReport) => {
     if (!activeHospitalId || submittingReportActionId) return;
     setSubmittingReportActionId(report.id);
@@ -1201,9 +1273,23 @@ export const DiagnosticPage: React.FC = () => {
                       <span className="text-[#77778b] ml-2 font-mono text-[10px]">{order.id}</span>
                     </div>
                     <div className="flex items-center gap-2">
-                      <Badge variant={order.status === 'completed' ? 'active' : 'neutral'}>{order.status}</Badge>
+                      <Badge variant={order.status === 'completed' ? 'active' : order.status === 'cancelled' ? 'suspended' : 'neutral'}>{order.status}</Badge>
                       <Button size="sm" variant="outline" icon={<Eye className="w-3 h-3" />} onClick={() => void handleOpenResultsViewer(order)}>View Results</Button>
                       {canManageReports && order.status === 'completed' && <Button size="sm" variant="outline" onClick={() => setReportOrderId(order.id)}>Draft Report</Button>}
+                      {canCancelOrders && order.status !== 'completed' && order.status !== 'cancelled' && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          icon={<XCircle className="w-3 h-3" />}
+                          disabled={submittingOrderCancel}
+                          onClick={() => {
+                            setCancelOrder(order);
+                            setCancelOrderReason('');
+                          }}
+                        >
+                          Cancel Order
+                        </Button>
+                      )}
                     </div>
                   </div>
                   <div className="grid grid-cols-1 gap-2">
@@ -1249,6 +1335,48 @@ export const DiagnosticPage: React.FC = () => {
             </div>
           )}
         </div>
+
+        {cancelOrder && (
+          <form onSubmit={handleCancelOrderSubmit} className="bg-white border border-[#f8d7da] rounded-[12px] p-4 space-y-3">
+            <h3 className="text-[13px] font-bold text-[#d95766]">
+              Cancel Diagnostic Order ({cancelOrder.patient_name || cancelOrder.id})
+            </h3>
+            <input
+              required
+              value={cancelOrderReason}
+              onChange={(e) => setCancelOrderReason(e.target.value)}
+              placeholder="Cancellation reason *"
+              className="w-full h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]"
+            />
+            <div className="flex gap-2">
+              <Button type="submit" size="sm" variant="secondary" disabled={submittingOrderCancel || !cancelOrderReason.trim()}>
+                {submittingOrderCancel ? 'Cancelling...' : 'Confirm Cancel Order'}
+              </Button>
+              <Button type="button" size="sm" variant="outline" onClick={() => setCancelOrder(null)}>Close</Button>
+            </div>
+          </form>
+        )}
+
+        {rejectReportTarget && (
+          <form onSubmit={handleRejectReportSubmit} className="bg-white border border-[#f8d7da] rounded-[12px] p-4 space-y-3">
+            <h3 className="text-[13px] font-bold text-[#d95766]">
+              Reject Report {rejectReportTarget.report_number}
+            </h3>
+            <input
+              required
+              value={rejectReportReason}
+              onChange={(e) => setRejectReportReason(e.target.value)}
+              placeholder="Rejection reason *"
+              className="w-full h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]"
+            />
+            <div className="flex gap-2">
+              <Button type="submit" size="sm" variant="secondary" disabled={submittingReportReject || !rejectReportReason.trim()}>
+                {submittingReportReject ? 'Rejecting...' : 'Confirm Reject Report'}
+              </Button>
+              <Button type="button" size="sm" variant="outline" onClick={() => setRejectReportTarget(null)}>Close</Button>
+            </div>
+          </form>
+        )}
 
         {resultItemId && (
           <form onSubmit={handleRecordResult} className="bg-white border border-[#eae8f1] rounded-[12px] p-4 space-y-3">
@@ -1552,7 +1680,17 @@ export const DiagnosticPage: React.FC = () => {
                           </Badge>
                           {r.verified_at && (
                             <div className="text-[10px] text-[#77778b] mt-1">
-                              {new Date(r.verified_at).toLocaleString()}
+                              Verified: {new Date(r.verified_at).toLocaleString()}
+                            </div>
+                          )}
+                          {r.rejection_reason && (
+                            <div className="text-[11px] text-[#d95766] mt-1">
+                              Rejected: {r.rejection_reason}
+                            </div>
+                          )}
+                          {r.rejected_at && (
+                            <div className="text-[10px] text-[#77778b] mt-0.5">
+                              {new Date(r.rejected_at).toLocaleString()}
                             </div>
                           )}
                         </td>
@@ -1594,14 +1732,18 @@ export const DiagnosticPage: React.FC = () => {
                         </td>
                         <td className="py-2.5 px-4 align-top text-right">
                           <div className="flex flex-wrap justify-end gap-1.5">
-                            {canSubmitReport && r.status === 'draft' && (
+                            {canSubmitReport && (r.status === 'draft' || r.status === 'rejected') && (
                               <Button
                                 size="sm"
                                 variant="outline"
                                 disabled={isBusy}
                                 onClick={() => void handleReportAction(r.id, 'submit-for-verification')}
                               >
-                                {isBusy ? 'Submitting...' : 'Submit for Verification'}
+                                {isBusy
+                                  ? 'Submitting...'
+                                  : r.status === 'rejected'
+                                    ? 'Resubmit for Verification'
+                                    : 'Submit for Verification'}
                               </Button>
                             )}
                             {canVerifyReports && r.status === 'ready_for_verification' && (
@@ -1613,6 +1755,20 @@ export const DiagnosticPage: React.FC = () => {
                                 onClick={() => void handleReportAction(r.id, 'verify')}
                               >
                                 {isBusy ? 'Verifying...' : 'Verify Report'}
+                              </Button>
+                            )}
+                            {canRejectReports && r.status === 'ready_for_verification' && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                icon={<XCircle className="w-3 h-3" />}
+                                disabled={isBusy || submittingReportReject}
+                                onClick={() => {
+                                  setRejectReportTarget(r);
+                                  setRejectReportReason('');
+                                }}
+                              >
+                                Reject Report
                               </Button>
                             )}
                             {canManageTokens && r.status === 'verified' && isReleased && (

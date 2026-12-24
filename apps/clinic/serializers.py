@@ -227,24 +227,32 @@ class AppointmentSerializer(serializers.ModelSerializer):
                 "doctor": f"Doctor status is '{doctor.status}'. Appointments can only be booked for active doctors."
             })
 
-        # State transition validation on update
+        # State transition validation on create and update
+        if not self.instance and new_status == Appointment.Status.CANCELLED:
+            raise serializers.ValidationError({
+                "status": "New appointments cannot be created with cancelled status."
+            })
+
         if self.instance and new_status and new_status != self.instance.status:
+            if new_status == Appointment.Status.CANCELLED:
+                raise serializers.ValidationError({
+                    "status": "Use POST /api/clinic/appointments/{id}/cancel/ to cancel an appointment."
+                })
+            if new_status == Appointment.Status.CHECKED_IN:
+                raise serializers.ValidationError({
+                    "status": "Use POST /api/clinic/appointments/{id}/check-in/ to check in an appointment."
+                })
+            if new_status == Appointment.Status.COMPLETED:
+                raise serializers.ValidationError({
+                    "status": "Appointments are completed automatically when the consultation is completed."
+                })
+
             current_status = self.instance.status
             allowed = self.ALLOWED_TRANSITIONS.get(current_status, set())
             if new_status not in allowed:
                 raise serializers.ValidationError({
                     "status": f"Invalid status transition from '{current_status}' to '{new_status}'."
                 })
-
-            if new_status == Appointment.Status.CANCELLED:
-                cancellation_reason = attrs.get(
-                    "cancellation_reason",
-                    getattr(self.instance, "cancellation_reason", ""),
-                )
-                if not cancellation_reason or not cancellation_reason.strip():
-                    raise serializers.ValidationError({
-                        "cancellation_reason": "Cancellation reason is required when cancelling an appointment."
-                    })
 
         return attrs
 

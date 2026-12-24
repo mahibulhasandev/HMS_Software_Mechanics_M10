@@ -149,6 +149,10 @@ class ManagementRetryEventView(BaseWorkflowAPIView):
         handler = _resolve_retry_handler(
             event_ref, actor_user=request.user, actor_employee=actor_employee
         )
+        if handler is None:
+            raise ValidationError({
+                "event_type": f"Retry replay is not supported for event type '{event_ref.event_type}'."
+            })
         event = WorkflowOrchestrator.retry_event(
             event_id,
             hospital_id=hospital_id,

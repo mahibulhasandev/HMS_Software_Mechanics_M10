@@ -122,8 +122,53 @@ class MedicineSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["id", "created_at", "updated_at"]
 
+    def validate(self, attrs):
+        if self.instance is not None:
+            if (
+                "hospital" in attrs
+                and attrs["hospital"] is not None
+                and attrs["hospital"].id != self.instance.hospital_id
+            ):
+                raise serializers.ValidationError({
+                    "hospital": "Hospital cannot be changed for an existing medicine."
+                })
+            target_hospital_id = self.instance.hospital_id
+        else:
+            target_hospital_id = attrs["hospital"].id if attrs.get("hospital") else None
+
+        if target_hospital_id:
+            for relation in ("category", "manufacturer"):
+                related = attrs.get(relation)
+                if related is not None and related.hospital_id != target_hospital_id:
+                    raise serializers.ValidationError({
+                        relation: "Selected record must belong to the active hospital."
+                    })
+
+        return attrs
+
     def get_total_stock(self, obj):
         return sum(b.quantity_available for b in obj.batches.all()) if hasattr(obj, "batches") else 0
+
+
+class PrescribingMedicineSerializer(serializers.ModelSerializer):
+    """
+    Minimal read-only medicine catalog for prescribing workflows.
+    Excludes pricing, suppliers, batches, and inventory quantities.
+    """
+
+    class Meta:
+        model = Medicine
+        fields = [
+            "id",
+            "medicine_code",
+            "name",
+            "generic_name",
+            "medicine_type",
+            "strength",
+            "unit",
+            "is_active",
+        ]
+        read_only_fields = fields
 
 
 class MedicineSaleItemSerializer(serializers.ModelSerializer):

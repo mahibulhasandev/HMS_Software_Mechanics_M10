@@ -1,6 +1,9 @@
+import uuid
 from django.contrib.auth import login, logout, get_user_model, update_session_auth_hash
 from django.contrib.auth.tokens import default_token_generator
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
+from django.db.models import ProtectedError
 from django.utils import timezone
 from django.utils.decorators import method_decorator
 from django.utils.http import urlsafe_base64_encode, urlsafe_base64_decode
@@ -216,7 +219,7 @@ class PasswordResetConfirmView(APIView):
         try:
             uid = force_str(urlsafe_base64_decode(uidb64))
             user = User.objects.get(pk=uid)
-        except (TypeError, ValueError, OverflowError, User.DoesNotExist):
+        except (TypeError, ValueError, OverflowError, DjangoValidationError, User.DoesNotExist):
             return Response(
                 {"detail": "Invalid reset link or user ID."},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -263,6 +266,10 @@ class DepartmentViewSet(viewsets.ModelViewSet):
             or self.request.query_params.get("hospital")
         )
         if hospital_id:
+            try:
+                hospital_id = str(uuid.UUID(str(hospital_id).strip()))
+            except (ValueError, TypeError, AttributeError):
+                raise ValidationError({"hospital": "Invalid hospital UUID."})
             qs = qs.filter(hospital_id=hospital_id)
         elif not self.request.user.is_superuser:
             # Filter to hospitals where user has active approved employment
@@ -308,6 +315,9 @@ class DepartmentViewSet(viewsets.ModelViewSet):
             if not is_admin:
                 raise PermissionDenied("You are not an authorized administrator for this hospital.")
 
+        if "hospital" in serializer.validated_data and serializer.validated_data["hospital"] != instance.hospital:
+            raise ValidationError({"hospital": "Hospital cannot be changed for an existing department."})
+
         serializer.save()
 
     def perform_destroy(self, instance):
@@ -323,7 +333,12 @@ class DepartmentViewSet(viewsets.ModelViewSet):
             if not is_admin:
                 raise PermissionDenied("You are not an authorized administrator for this hospital.")
 
-        instance.delete()
+        try:
+            instance.delete()
+        except ProtectedError:
+            raise ValidationError(
+                {"detail": "Cannot delete this department because related records exist."}
+            )
 
 
 class EmployeeViewSet(viewsets.ModelViewSet):
@@ -337,6 +352,7 @@ class EmployeeViewSet(viewsets.ModelViewSet):
     """
     serializer_class = EmployeeSerializer
     permission_classes = [IsAuthenticated]
+    http_method_names = ["get", "post", "put", "patch", "head", "options"]
 
     def get_queryset(self):
         user = self.request.user
@@ -346,6 +362,12 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             self.request.headers.get("X-Hospital-ID")
             or self.request.query_params.get("hospital")
         )
+
+        if hospital_id:
+            try:
+                hospital_id = str(uuid.UUID(str(hospital_id).strip()))
+            except (ValueError, TypeError, AttributeError):
+                raise ValidationError({"hospital": "Invalid hospital UUID."})
 
         if user.is_superuser:
             if hospital_id:
@@ -399,6 +421,10 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         target_hospital_id = request.data.get("hospital")
         if not target_hospital_id:
             raise ValidationError({"hospital": "Hospital is required."})
+        try:
+            target_hospital_id = str(uuid.UUID(str(target_hospital_id).strip()))
+        except (ValueError, TypeError, AttributeError):
+            raise ValidationError({"hospital": "Invalid hospital UUID."})
 
         if not request.user.is_superuser:
             is_admin = Employee.objects.filter(
@@ -414,7 +440,43 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                     "Standard applicants must use /api/employees/register/."
                 )
 
-        return super().create(request, *args, **kwargs)
+            if request.data.get("role") == EmployeeRole.HOSPITAL_ADMIN:
+                raise PermissionDenied("Hospital Administrators cannot create hospital_admin accounts.")
+
+        with transaction.atomic():
+            return super().create(request, *args, **kwargs)
+
+    def perform_update(self, serializer):
+        user = self.request.user
+        instance = serializer.instance
+        if not user.is_superuser:
+            is_admin = Employee.objects.filter(
+                user=user,
+                hospital=instance.hospital,
+                role=EmployeeRole.HOSPITAL_ADMIN,
+                approval_status=ApprovalStatus.APPROVED,
+                employment_status=EmploymentStatus.ACTIVE,
+            ).exists()
+            if not is_admin:
+                raise PermissionDenied("Only an authorized Hospital Administrator can update employee records.")
+
+        data = serializer.validated_data
+        if "hospital" in data and data["hospital"] != instance.hospital:
+            raise ValidationError({"hospital": "Hospital cannot be changed for an existing employee record."})
+        if "user" in data and data["user"] != instance.user:
+            raise ValidationError({"user": "User account cannot be changed for an existing employee record."})
+
+        if not user.is_superuser:
+            if data.get("role") == EmployeeRole.HOSPITAL_ADMIN and instance.role != EmployeeRole.HOSPITAL_ADMIN:
+                raise ValidationError({"role": "Assigning hospital_admin privileges is not permitted."})
+            if instance.user_id == user.id:
+                if "role" in data and data["role"] != instance.role:
+                    raise ValidationError({"role": "You cannot change your own role."})
+                if "employment_status" in data and data["employment_status"] != instance.employment_status:
+                    raise ValidationError({"employment_status": "You cannot change your own employment status."})
+
+        with transaction.atomic():
+            serializer.save()
 
     @action(detail=False, methods=["post"], url_path="onboard", permission_classes=[IsAuthenticated, IsHospitalAdmin])
     def onboard(self, request):
@@ -429,6 +491,10 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         )
         if not hospital_id:
             raise ValidationError({"hospital": "Hospital context (X-Hospital-ID header) is required."})
+        try:
+            hospital_id = str(uuid.UUID(str(hospital_id).strip()))
+        except (ValueError, TypeError, AttributeError):
+            raise ValidationError({"hospital": "Invalid hospital UUID."})
 
         hospital = Hospital.objects.filter(id=hospital_id).first()
         if not hospital:
@@ -533,6 +599,12 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        if employee.role == EmployeeRole.HOSPITAL_ADMIN and not request.user.is_superuser:
+            return Response(
+                {"detail": "Only a Platform Super Admin can approve a Hospital Administrator account."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         if employee.approval_status == ApprovalStatus.APPROVED:
             return Response(
                 {"detail": "This employee is already approved."},
@@ -622,9 +694,11 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             employee,
             data=request.data,
             partial=True,
+            context={"request": request},
         )
         serializer.is_valid(raise_exception=True)
-        serializer.save()
+        with transaction.atomic():
+            serializer.save()
 
         return Response(
             {

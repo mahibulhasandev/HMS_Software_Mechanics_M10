@@ -1209,3 +1209,451 @@ class PharmacyCatalogAndStockReceivingTests(TestCase):
                 self.client.post("/api/pharmacy/batches/", base_payload, format="json", **self.headers_a)
         self.assertEqual(MedicineBatch.objects.count(), before_batches)
         self.assertEqual(StockTransaction.objects.count(), before_txs)
+
+    def test_l1_batch_delete_disabled_and_medicine_protected_error_handled(self):
+        self.client.force_login(self.pharm_user)
+        batch = MedicineBatch.objects.create(
+            hospital=self.hosp_a,
+            medicine=self.med_a,
+            supplier=self.sup_a,
+            batch_number="L1-NODEL-BATCH",
+            expiry_date="2028-01-01",
+            quantity_received=10,
+            quantity_available=10,
+            purchase_price="5.00",
+            selling_price="8.00",
+        )
+        StockTransaction.objects.create(
+            hospital=self.hosp_a,
+            batch=batch,
+            transaction_type=StockTransaction.TransactionType.PURCHASE,
+            quantity_change=10,
+            reference_number="L1-CHECK",
+            notes="L1 ledger check",
+        )
+
+        # Hard DELETE on MedicineBatch returns 405 and keeps batch + ledger intact
+        res_batch_del = self.client.delete(f"/api/pharmacy/batches/{batch.id}/", **self.headers_a)
+        self.assertEqual(res_batch_del.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        self.assertTrue(MedicineBatch.objects.filter(id=batch.id).exists())
+        self.assertTrue(StockTransaction.objects.filter(batch=batch).exists())
+
+        # DELETE on Medicine referenced by MedicineBatch returns 400 (ProtectedError handled)
+        res_med_del = self.client.delete(f"/api/pharmacy/medicines/{self.med_a.id}/", **self.headers_a)
+        self.assertEqual(res_med_del.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertTrue(Medicine.objects.filter(id=self.med_a.id).exists())
+
+    def test_l3_3_dispense_aggregates_duplicate_batch_and_rolls_back(self):
+        from apps.clinic.models import Consultation, Prescription, PrescriptionItem
+        from apps.doctors.models import Doctor, DoctorDepartment
+        from apps.patients.models import Patient, PatientVisit
+        from apps.pharmacy.services import dispense_prescription
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+
+        patient = Patient.objects.create(
+            hospital=self.hosp_a,
+            patient_number="PAT-L33-PHARM",
+            first_name="Pharm",
+            last_name="Patient",
+            phone="+8801700999888",
+            gender=Patient.Gender.MALE,
+        )
+        visit = PatientVisit.objects.create(
+            hospital=self.hosp_a,
+            patient=patient,
+            visit_number="VIS-L33-PHARM",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        ddept = DoctorDepartment.objects.create(hospital=self.hosp_a, name="L33 Med Dept")
+        doc = Doctor.objects.create(
+            hospital=self.hosp_a,
+            department=ddept,
+            first_name="Dr",
+            last_name="Pharm",
+            registration_number="BMDC-L33-PH",
+            status=Doctor.Status.ACTIVE,
+        )
+        cons = Consultation.objects.create(
+            hospital=self.hosp_a,
+            doctor=doc,
+            patient_visit=visit,
+            status=Consultation.Status.COMPLETED,
+            completed_at=timezone.now(),
+        )
+        rx = Prescription.objects.create(hospital=self.hosp_a, consultation=cons)
+        p_item_1 = PrescriptionItem.objects.create(
+            hospital=self.hosp_a,
+            prescription=rx,
+            medicine_id=self.med_a.id,
+            dosage="500mg",
+            frequency="1-0-1",
+            duration_days=3,
+            quantity=6,
+        )
+        p_item_2 = PrescriptionItem.objects.create(
+            hospital=self.hosp_a,
+            prescription=rx,
+            medicine_id=self.med_a.id,
+            dosage="500mg",
+            frequency="1-0-1",
+            duration_days=3,
+            quantity=6,
+        )
+        batch = MedicineBatch.objects.create(
+            hospital=self.hosp_a,
+            medicine=self.med_a,
+            supplier=self.sup_a,
+            batch_number="L33-AGG-BATCH",
+            expiry_date="2028-06-01",
+            quantity_received=10,
+            quantity_available=10,
+            purchase_price="5.00",
+            selling_price="8.00",
+        )
+
+        # 1. Duplicate batch_id summing to 12 > available 10 raises ValidationError (never IntegrityError)
+        with self.assertRaises(DRFValidationError):
+            dispense_prescription(
+                hospital_id=self.hosp_a.id,
+                prescription_id=rx.id,
+                items_data=[
+                    {"prescription_item_id": str(p_item_1.id), "batch_id": str(batch.id), "quantity": 6},
+                    {"prescription_item_id": str(p_item_2.id), "batch_id": str(batch.id), "quantity": 6},
+                ],
+            )
+        batch.refresh_from_db()
+        self.assertEqual(batch.quantity_available, 10)
+        self.assertEqual(MedicineSale.objects.filter(prescription=rx).count(), 0)
+
+        # 2. Simulated StockTransaction.objects.create failure rolls back MedicineSale + batch deduction
+        with patch("apps.pharmacy.services.StockTransaction.objects.create", side_effect=RuntimeError("Stock ledger error")):
+            with self.assertRaises(RuntimeError):
+                dispense_prescription(
+                    hospital_id=self.hosp_a.id,
+                    prescription_id=rx.id,
+                    items_data=[
+                        {"prescription_item_id": str(p_item_1.id), "batch_id": str(batch.id), "quantity": 4},
+                    ],
+                )
+        batch.refresh_from_db()
+        self.assertEqual(batch.quantity_available, 10)
+        self.assertEqual(MedicineSale.objects.filter(prescription=rx).count(), 0)
+        self.assertEqual(StockTransaction.objects.filter(batch=batch).count(), 0)
+
+    def test_l3_5_medicine_cross_hospital_update_blocked(self):
+        from apps.pharmacy.models import Manufacturer
+
+        mfr_a = Manufacturer.objects.create(hospital=self.hosp_a, name="Mfr A")
+        mfr_b = Manufacturer.objects.create(hospital=self.hosp_b, name="Mfr B")
+        self.med_a.manufacturer = mfr_a
+        self.med_a.save(update_fields=["manufacturer"])
+
+        self.client.force_authenticate(user=self.pharm_user)
+
+        # 1. Attempt to move medicine to Hospital B via PATCH
+        res_hosp = self.client.patch(
+            f"/api/pharmacy/medicines/{self.med_a.id}/",
+            {"hospital": str(self.hosp_b.id)},
+            format="json",
+            **self.headers_a,
+        )
+        self.assertEqual(res_hosp.status_code, status.HTTP_400_BAD_REQUEST, res_hosp.data)
+        self.med_a.refresh_from_db()
+        self.assertEqual(self.med_a.hospital_id, self.hosp_a.id)
+
+        # 2. Attempt to assign Hospital B category via PATCH
+        res_cat = self.client.patch(
+            f"/api/pharmacy/medicines/{self.med_a.id}/",
+            {"category": str(self.cat_b.id)},
+            format="json",
+            **self.headers_a,
+        )
+        self.assertEqual(res_cat.status_code, status.HTTP_400_BAD_REQUEST, res_cat.data)
+        self.med_a.refresh_from_db()
+        self.assertEqual(self.med_a.category_id, self.cat_a.id)
+
+        # 3. Attempt to assign Hospital B manufacturer via PATCH
+        res_mfr = self.client.patch(
+            f"/api/pharmacy/medicines/{self.med_a.id}/",
+            {"manufacturer": str(mfr_b.id)},
+            format="json",
+            **self.headers_a,
+        )
+        self.assertEqual(res_mfr.status_code, status.HTTP_400_BAD_REQUEST, res_mfr.data)
+        self.med_a.refresh_from_db()
+        self.assertEqual(self.med_a.manufacturer_id, mfr_a.id)
+
+        # 4. Same-hospital legitimate PATCH still succeeds
+        res_ok = self.client.patch(
+            f"/api/pharmacy/medicines/{self.med_a.id}/",
+            {"selling_price": "15.00"},
+            format="json",
+            **self.headers_a,
+        )
+        self.assertEqual(res_ok.status_code, status.HTTP_200_OK, res_ok.data)
+        self.med_a.refresh_from_db()
+        self.assertEqual(str(self.med_a.selling_price), "15.00")
+
+    def test_l3_7_dispense_validates_optional_invoice_ownership_and_status(self):
+        import uuid
+        from decimal import Decimal
+        from django.db import transaction
+        from django.utils import timezone
+        from apps.accounting.models import Invoice, InvoiceStatus
+        from apps.accounting.rls import accounting_rls_context
+        from apps.clinic.models import Consultation, Prescription, PrescriptionItem
+        from apps.doctors.models import Doctor, DoctorDepartment
+        from apps.patients.models import Patient, PatientVisit
+
+        pat_a = Patient.objects.create(
+            hospital=self.hosp_a,
+            patient_number="L37-PAT-A",
+            first_name="Inv",
+            last_name="Check",
+            gender="male",
+            phone="+8801700007701",
+        )
+        other_pat_a = Patient.objects.create(
+            hospital=self.hosp_a,
+            patient_number="L37-PAT-A2",
+            first_name="Other",
+            last_name="Patient",
+            gender="female",
+            phone="+8801700007702",
+        )
+        dept_a = DoctorDepartment.objects.create(hospital=self.hosp_a, name="L37 Pharm Dept")
+        doc_a = Doctor.objects.create(
+            hospital=self.hosp_a,
+            department=dept_a,
+            doctor_code="DOC-L37-PH",
+            first_name="Pharm",
+            last_name="Doc",
+            phone="+8801700007703",
+            consultation_fee=Decimal("400.00"),
+        )
+        visit_a = PatientVisit.objects.create(
+            hospital=self.hosp_a,
+            patient=pat_a,
+            visit_number="VIS-L37-PH-1",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        other_visit_a = PatientVisit.objects.create(
+            hospital=self.hosp_a,
+            patient=pat_a,
+            visit_number="VIS-L37-PH-2",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        cons = Consultation.objects.create(
+            hospital=self.hosp_a,
+            patient_visit=visit_a,
+            doctor=doc_a,
+            status=Consultation.Status.COMPLETED,
+        )
+        rx = Prescription.objects.create(hospital=self.hosp_a, consultation=cons)
+        p_item = PrescriptionItem.objects.create(
+            hospital=self.hosp_a,
+            prescription=rx,
+            medicine_id=self.med_a.id,
+            dosage="500mg",
+            frequency="1-0-1",
+            duration_days=2,
+            quantity=4,
+        )
+        batch = MedicineBatch.objects.create(
+            hospital=self.hosp_a,
+            medicine=self.med_a,
+            supplier=self.sup_a,
+            batch_number="L37-INV-BATCH",
+            expiry_date="2028-12-01",
+            quantity_received=10,
+            quantity_available=10,
+            purchase_price="5.00",
+            selling_price="12.00",
+        )
+
+        with transaction.atomic():
+            with accounting_rls_context(self.hosp_b.id):
+                inv_b = Invoice.objects.create(
+                    hospital_id=self.hosp_b.id,
+                    invoice_number=f"INV-L37-B-{uuid.uuid4().hex[:5]}",
+                    subtotal=Decimal("0.00"),
+                    discount=Decimal("0.00"),
+                    total=Decimal("0.00"),
+                    amount_paid=Decimal("0.00"),
+                    status=InvoiceStatus.DRAFT,
+                    issued_at=timezone.now(),
+                    created_by_hospital_user_id=uuid.uuid4(),
+                )
+        with transaction.atomic():
+            with accounting_rls_context(self.hosp_a.id):
+                inv_void = Invoice.objects.create(
+                    hospital_id=self.hosp_a.id,
+                    patient_id=pat_a.id,
+                    patient_visit_id=visit_a.id,
+                    invoice_number=f"INV-L37-VOID-{uuid.uuid4().hex[:5]}",
+                    subtotal=Decimal("0.00"),
+                    discount=Decimal("0.00"),
+                    total=Decimal("0.00"),
+                    amount_paid=Decimal("0.00"),
+                    status=InvoiceStatus.VOIDED,
+                    issued_at=timezone.now(),
+                    created_by_hospital_user_id=uuid.uuid4(),
+                )
+                inv_wrong_pat = Invoice.objects.create(
+                    hospital_id=self.hosp_a.id,
+                    patient_id=other_pat_a.id,
+                    invoice_number=f"INV-L37-WP-{uuid.uuid4().hex[:5]}",
+                    subtotal=Decimal("0.00"),
+                    discount=Decimal("0.00"),
+                    total=Decimal("0.00"),
+                    amount_paid=Decimal("0.00"),
+                    status=InvoiceStatus.DRAFT,
+                    issued_at=timezone.now(),
+                    created_by_hospital_user_id=uuid.uuid4(),
+                )
+                inv_wrong_visit = Invoice.objects.create(
+                    hospital_id=self.hosp_a.id,
+                    patient_id=pat_a.id,
+                    patient_visit_id=other_visit_a.id,
+                    invoice_number=f"INV-L37-WV-{uuid.uuid4().hex[:5]}",
+                    subtotal=Decimal("0.00"),
+                    discount=Decimal("0.00"),
+                    total=Decimal("0.00"),
+                    amount_paid=Decimal("0.00"),
+                    status=InvoiceStatus.DRAFT,
+                    issued_at=timezone.now(),
+                    created_by_hospital_user_id=uuid.uuid4(),
+                )
+                inv_valid = Invoice.objects.create(
+                    hospital_id=self.hosp_a.id,
+                    patient_id=pat_a.id,
+                    patient_visit_id=visit_a.id,
+                    invoice_number=f"INV-L37-OK-{uuid.uuid4().hex[:5]}",
+                    subtotal=Decimal("0.00"),
+                    discount=Decimal("0.00"),
+                    total=Decimal("0.00"),
+                    amount_paid=Decimal("0.00"),
+                    status=InvoiceStatus.DRAFT,
+                    issued_at=timezone.now(),
+                    created_by_hospital_user_id=uuid.uuid4(),
+                )
+
+        self.client.force_authenticate(user=self.pharm_user)
+        base_payload = {
+            "prescription_id": str(rx.id),
+            "items": [{"prescription_item_id": str(p_item.id), "batch_id": str(batch.id), "quantity": 2}],
+        }
+        for bad_inv_id in (inv_b.id, uuid.uuid4(), inv_void.id, inv_wrong_pat.id, inv_wrong_visit.id):
+            res = self.client.post(
+                "/api/pharmacy/prescriptions/dispense/",
+                {**base_payload, "invoice_id": str(bad_inv_id)},
+                format="json",
+                **self.headers_a,
+            )
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST, (bad_inv_id, res.data))
+            self.assertIn("invoice_id", res.data)
+
+        batch.refresh_from_db()
+        self.assertEqual(batch.quantity_available, 10)
+        self.assertEqual(StockTransaction.objects.filter(batch=batch).count(), 0)
+
+        # Valid same-hospital/patient/visit invoice succeeds and deducts stock atomically
+        ok_res = self.client.post(
+            "/api/pharmacy/prescriptions/dispense/",
+            {**base_payload, "invoice_id": str(inv_valid.id)},
+            format="json",
+            **self.headers_a,
+        )
+        self.assertEqual(ok_res.status_code, status.HTTP_201_CREATED, ok_res.data)
+        self.assertEqual(ok_res.data["invoice_id"], str(inv_valid.id))
+        batch.refresh_from_db()
+        self.assertEqual(batch.quantity_available, 8)
+        self.assertEqual(StockTransaction.objects.filter(batch=batch).count(), 1)
+
+    def test_l3_9_doctor_prescribing_catalog_read_only_and_isolated(self):
+        inactive_med = Medicine.objects.create(
+            hospital=self.hosp_a,
+            category=self.cat_a,
+            medicine_code="MED-A-INACTIVE",
+            name="Hidden Inactive Med",
+            selling_price="5.00",
+            is_active=False,
+        )
+        acct_user = User.objects.create_user(email="acct.rx.cat@a.org", password="Password123!")
+        Employee.objects.create(
+            user=acct_user,
+            hospital=self.hosp_a,
+            employee_id="ACCT-RX-CAT-1",
+            designation="Accountant",
+            role=EmployeeRole.ACCOUNTANT,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        )
+        rec_user = User.objects.create_user(email="rec.rx.cat@a.org", password="Password123!")
+        Employee.objects.create(
+            user=rec_user,
+            hospital=self.hosp_a,
+            employee_id="REC-RX-CAT-1",
+            designation="Receptionist",
+            role=EmployeeRole.RECEPTIONIST,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        )
+
+        # 1. Unauthenticated rejected (403)
+        self.client.force_authenticate(user=None)
+        self.assertEqual(
+            self.client.get("/api/pharmacy/prescribing-catalog/", **self.headers_a).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # 2. Doctor reads same-hospital active medicines ONLY with minimal prescribing fields
+        self.client.force_authenticate(user=self.doc_user)
+        doc_res = self.client.get("/api/pharmacy/prescribing-catalog/", **self.headers_a)
+        self.assertEqual(doc_res.status_code, status.HTTP_200_OK, doc_res.data)
+        rows = doc_res.data.get("results") if isinstance(doc_res.data, dict) else doc_res.data
+        returned_ids = [r["id"] for r in rows]
+        self.assertIn(str(self.med_a.id), returned_ids)
+        self.assertNotIn(str(self.med_b.id), returned_ids)
+        self.assertNotIn(str(inactive_med.id), returned_ids)
+        sample = next(r for r in rows if r["id"] == str(self.med_a.id))
+        for hidden_field in ("purchase_price", "selling_price", "batches", "total_stock", "reorder_level"):
+            self.assertNotIn(hidden_field, sample)
+
+        # 3. Doctor cannot read Hospital B catalog
+        cross_res = self.client.get("/api/pharmacy/prescribing-catalog/", **self.headers_b)
+        self.assertEqual(cross_res.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 4. Doctor cannot mutate prescribing-catalog or access full /medicines/ endpoint
+        for method_call in (
+            lambda: self.client.post("/api/pharmacy/prescribing-catalog/", {"name": "X"}, format="json", **self.headers_a),
+            lambda: self.client.patch(f"/api/pharmacy/prescribing-catalog/{self.med_a.id}/", {"name": "X"}, format="json", **self.headers_a),
+            lambda: self.client.delete(f"/api/pharmacy/prescribing-catalog/{self.med_a.id}/", **self.headers_a),
+            lambda: self.client.get("/api/pharmacy/medicines/", **self.headers_a),
+        ):
+            self.assertEqual(method_call().status_code, status.HTTP_403_FORBIDDEN)
+
+        # 5. Pharmacist keeps full access to both prescribing-catalog and /medicines/
+        self.client.force_authenticate(user=self.pharm_user)
+        self.assertEqual(
+            self.client.get("/api/pharmacy/prescribing-catalog/", **self.headers_a).status_code,
+            status.HTTP_200_OK,
+        )
+        self.assertEqual(
+            self.client.get("/api/pharmacy/medicines/", **self.headers_a).status_code,
+            status.HTTP_200_OK,
+        )
+
+        # 6. Accountant & Receptionist are denied prescribing-catalog (403)
+        for denied_user in (acct_user, rec_user):
+            self.client.force_authenticate(user=denied_user)
+            self.assertEqual(
+                self.client.get("/api/pharmacy/prescribing-catalog/", **self.headers_a).status_code,
+                status.HTTP_403_FORBIDDEN,
+            )

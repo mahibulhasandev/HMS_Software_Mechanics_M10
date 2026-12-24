@@ -4,6 +4,7 @@ from decimal import Decimal
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
@@ -20,6 +21,7 @@ from .models import (
     ReportDelivery,
     TestOrder,
     TestOrderItem,
+    TestResult,
 )
 
 def _invoice_is_fully_paid(invoice):
@@ -39,6 +41,23 @@ def sync_report_release_for_order(test_order_id, hospital_id):
     InvoiceItem.test_order_item_id is intentionally treated as a UUID reference,
     matching the existing Accounting schema; no Accounting FK is introduced.
     """
+    # Canonical lock order: WorkflowInstance -> PatientVisit -> TestOrder -> DiagnosticReport
+    visit_id = (
+        TestOrder.objects.filter(id=test_order_id, hospital_id=hospital_id)
+        .values_list("patient_visit_id", flat=True)
+        .first()
+    )
+    if visit_id:
+        from apps.patients.models import PatientVisit
+        from apps.workflow.models import WorkflowInstance
+
+        WorkflowInstance.objects.select_for_update().filter(patient_visit_id=visit_id).first()
+        PatientVisit.objects.select_for_update().get(pk=visit_id)
+
+    TestOrder.objects.select_for_update().filter(
+        id=test_order_id, hospital_id=hospital_id
+    ).first()
+
     try:
         report = (
             DiagnosticReport.objects.select_for_update()
@@ -66,7 +85,9 @@ def sync_report_release_for_order(test_order_id, hospital_id):
                 hospital_id=hospital_id,
                 test_order_item_id__in=item_ids,
                 status=InvoiceItemStatus.ACTIVE,
-            ).select_related("invoice")
+            )
+            .exclude(invoice__status=InvoiceStatus.VOIDED)
+            .select_related("invoice")
         )
 
         invoice_item_by_test_item = {
@@ -92,15 +113,11 @@ def sync_report_release_for_order(test_order_id, hospital_id):
             status=TestOrderItem.Status.COMPLETED
         )
         sync_test_order_status(test_order_id, hospital_id)
-    elif not fully_paid and report.released_at is not None:
-        report.released_at = None
-        report.save(update_fields=["released_at"])
-        ReportAccessToken.objects.filter(
-            report=report,
-            hospital_id=hospital_id,
-            revoked_at__isnull=True,
-        ).update(revoked_at=timezone.now())
 
+    # Business rule (aligned with Accounting refund policy): once a verified
+    # report has been released (released_at is set), it is an immutable clinical
+    # record and is NEVER auto-revoked on subsequent invoice refund/status change.
+    # Access tokens remain explicitly revocable via revoke-access-tokens.
     return report
 
 @transaction.atomic
@@ -142,32 +159,231 @@ def sync_reports_for_invoice(invoice_id, hospital_id):
 
 @transaction.atomic
 def submit_report_for_verification(report):
-    if report.status != DiagnosticReport.Status.DRAFT:
-        raise ValidationError("Only draft reports can be submitted for verification.")
-    if not report.file_url and not report.summary:
+    # Canonical lock order: WorkflowInstance -> PatientVisit -> TestOrder -> DiagnosticReport
+    visit_id = (
+        TestOrder.objects.filter(id=report.test_order_id, hospital_id=report.hospital_id)
+        .values_list("patient_visit_id", flat=True)
+        .first()
+    )
+    if visit_id:
+        from apps.patients.models import PatientVisit
+        from apps.workflow.models import WorkflowInstance
+
+        WorkflowInstance.objects.select_for_update().filter(patient_visit_id=visit_id).first()
+        PatientVisit.objects.select_for_update().get(pk=visit_id)
+
+    order = TestOrder.objects.select_for_update().filter(
+        id=report.test_order_id, hospital_id=report.hospital_id
+    ).first()
+    locked_report = DiagnosticReport.objects.select_for_update().get(
+        pk=report.pk,
+        hospital_id=report.hospital_id,
+    )
+    if order is not None and order.status == TestOrder.Status.CANCELLED:
+        raise ValidationError({"status": "Cannot submit a report for a cancelled test order."})
+    if locked_report.released_at is not None:
+        raise ValidationError({"status": "Released diagnostic reports cannot be resubmitted."})
+    if locked_report.status not in (
+        DiagnosticReport.Status.DRAFT,
+        DiagnosticReport.Status.REJECTED,
+    ):
+        raise ValidationError("Only draft or rejected reports can be submitted for verification.")
+    if not locked_report.file_url and not locked_report.summary:
         raise ValidationError("Add a report file or summary before submission.")
-    report.status = DiagnosticReport.Status.READY_FOR_VERIFICATION
-    report.save(update_fields=["status"])
-    return report
+    # Audit-preserving policy: retain prior rejection_reason,
+    # rejected_by_hospital_user_id, and rejected_at across resubmission.
+    locked_report.status = DiagnosticReport.Status.READY_FOR_VERIFICATION
+    locked_report.save(update_fields=["status"])
+    return locked_report
+
+
+@transaction.atomic
+def reject_report(report, verifier_hospital_user_id, *, reason: str):
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValidationError({"reason": "Rejection reason must be a non-empty string."})
+    clean_reason = reason.strip()
+
+    # Canonical lock order: WorkflowInstance -> PatientVisit -> TestOrder -> DiagnosticReport
+    visit_id = (
+        TestOrder.objects.filter(id=report.test_order_id, hospital_id=report.hospital_id)
+        .values_list("patient_visit_id", flat=True)
+        .first()
+    )
+    if visit_id:
+        from apps.patients.models import PatientVisit
+        from apps.workflow.models import WorkflowInstance
+
+        WorkflowInstance.objects.select_for_update().filter(patient_visit_id=visit_id).first()
+        PatientVisit.objects.select_for_update().get(pk=visit_id)
+
+    order = TestOrder.objects.select_for_update().filter(
+        id=report.test_order_id, hospital_id=report.hospital_id
+    ).first()
+    locked_report = DiagnosticReport.objects.select_for_update().get(
+        pk=report.pk,
+        hospital_id=report.hospital_id,
+    )
+    if order is not None and order.status == TestOrder.Status.CANCELLED:
+        raise ValidationError({"status": "Cannot reject a report for a cancelled test order."})
+    if locked_report.released_at is not None:
+        raise ValidationError({"status": "Released diagnostic reports cannot be rejected."})
+    if locked_report.status != DiagnosticReport.Status.READY_FOR_VERIFICATION:
+        raise ValidationError({"status": "Only reports awaiting verification can be rejected."})
+
+    locked_report.status = DiagnosticReport.Status.REJECTED
+    locked_report.rejection_reason = clean_reason
+    locked_report.rejected_by_hospital_user_id = verifier_hospital_user_id
+    locked_report.rejected_at = timezone.now()
+    locked_report.save(update_fields=[
+        "status",
+        "rejection_reason",
+        "rejected_by_hospital_user_id",
+        "rejected_at",
+    ])
+    return locked_report
+
+
+def _ensure_items_cancellable(order, items):
+    if not items:
+        return
+
+    item_ids = [item.id for item in items]
+    if TestResult.objects.filter(
+        hospital_id=order.hospital_id,
+        test_order_item_id__in=item_ids,
+    ).exists():
+        raise ValidationError({
+            "results": "Cannot cancel diagnostic test items after results have been entered."
+        })
+
+    if (
+        DiagnosticReport.objects.filter(
+            hospital_id=order.hospital_id,
+            test_order_id=order.id,
+        )
+        .filter(
+            Q(status=DiagnosticReport.Status.VERIFIED)
+            | Q(released_at__isnull=False)
+        )
+        .exists()
+    ):
+        raise ValidationError({
+            "report": "Cannot cancel diagnostic test items after a report has been verified or released."
+        })
+
+    with accounting_rls_context(order.hospital_id):
+        if (
+            InvoiceItem.objects.filter(
+                hospital_id=order.hospital_id,
+                test_order_item_id__in=item_ids,
+                status=InvoiceItemStatus.ACTIVE,
+            )
+            .exclude(invoice__status=InvoiceStatus.VOIDED)
+            .exists()
+        ):
+            raise ValidationError({
+                "billing": "Cannot cancel diagnostic test items that are attached to an active invoice."
+            })
+
+
+@transaction.atomic
+def cancel_test_order(
+    test_order_id,
+    hospital_id,
+    *,
+    reason: str,
+    actor_user=None,
+    actor_employee=None,
+    processed_by_hospital_user_id=None,
+):
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValidationError({"reason": "Cancellation reason must be a non-empty string."})
+    clean_reason = reason.strip()
+
+    visit_id = (
+        TestOrder.objects.filter(pk=test_order_id, hospital_id=hospital_id)
+        .values_list("patient_visit_id", flat=True)
+        .first()
+    )
+    if visit_id:
+        from apps.patients.models import PatientVisit
+        from apps.workflow.models import WorkflowInstance
+
+        WorkflowInstance.objects.select_for_update().filter(patient_visit_id=visit_id).first()
+        PatientVisit.objects.select_for_update().get(pk=visit_id)
+
+    order = TestOrder.objects.select_for_update().get(pk=test_order_id, hospital_id=hospital_id)
+    if order.status == TestOrder.Status.COMPLETED:
+        raise ValidationError({"status": "Cannot cancel a completed diagnostic test order."})
+    if order.status == TestOrder.Status.CANCELLED:
+        raise ValidationError({"status": "Diagnostic test order is already cancelled."})
+
+    items = list(
+        TestOrderItem.objects.select_for_update()
+        .filter(test_order_id=order.id, hospital_id=hospital_id)
+        .order_by("id")
+    )
+    eligible_items = [item for item in items if item.status != TestOrderItem.Status.CANCELLED]
+    _ensure_items_cancellable(order, eligible_items)
+
+    for item in eligible_items:
+        item.status = TestOrderItem.Status.CANCELLED
+        item.processed_by_hospital_user_id = processed_by_hospital_user_id
+        item.save(update_fields=["status", "processed_by_hospital_user_id"])
+
+    order.status = TestOrder.Status.CANCELLED
+    order.save(update_fields=["status"])
+
+    from apps.workflow.integrations import on_diagnostic_order_status_changed
+
+    on_diagnostic_order_status_changed(
+        order,
+        reason=clean_reason,
+        actor_user=actor_user,
+        actor_employee=actor_employee,
+    )
+    return order
 
 
 @transaction.atomic
 def verify_report(report, verifier_hospital_user_id):
-    if report.status != DiagnosticReport.Status.READY_FOR_VERIFICATION:
+    # Canonical lock order: WorkflowInstance -> PatientVisit -> TestOrder -> DiagnosticReport
+    visit_id = (
+        TestOrder.objects.filter(id=report.test_order_id, hospital_id=report.hospital_id)
+        .values_list("patient_visit_id", flat=True)
+        .first()
+    )
+    if visit_id:
+        from apps.patients.models import PatientVisit
+        from apps.workflow.models import WorkflowInstance
+
+        WorkflowInstance.objects.select_for_update().filter(patient_visit_id=visit_id).first()
+        PatientVisit.objects.select_for_update().get(pk=visit_id)
+
+    order = TestOrder.objects.select_for_update().filter(
+        id=report.test_order_id, hospital_id=report.hospital_id
+    ).first()
+
+    locked_report = DiagnosticReport.objects.select_for_update().get(
+        pk=report.pk, hospital_id=report.hospital_id
+    )
+    if order is not None and order.status == TestOrder.Status.CANCELLED:
+        raise ValidationError("Cannot verify a report for a cancelled test order.")
+    if locked_report.status != DiagnosticReport.Status.READY_FOR_VERIFICATION:
         raise ValidationError("Only reports awaiting verification can be verified.")
-    if not report.file_url and not report.summary:
+    if not locked_report.file_url and not locked_report.summary:
         raise ValidationError("Add a report file or summary before verification.")
 
-    report.status = DiagnosticReport.Status.VERIFIED
-    report.verified_by_hospital_user_id = verifier_hospital_user_id
-    report.verified_at = timezone.now()
-    report.save(update_fields=[
+    locked_report.status = DiagnosticReport.Status.VERIFIED
+    locked_report.verified_by_hospital_user_id = verifier_hospital_user_id
+    locked_report.verified_at = timezone.now()
+    locked_report.save(update_fields=[
         "status",
         "verified_by_hospital_user_id",
         "verified_at",
     ])
 
-    return sync_report_release_for_order(report.test_order_id, report.hospital_id)
+    return sync_report_release_for_order(locked_report.test_order_id, locked_report.hospital_id)
 
 
 @transaction.atomic

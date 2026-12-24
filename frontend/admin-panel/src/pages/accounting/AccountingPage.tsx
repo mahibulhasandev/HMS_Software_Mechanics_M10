@@ -479,7 +479,7 @@ export const AccountingPage: React.FC = () => {
       const queryString = query.toString();
       const invoicePath = `/api/accounting/invoices/${queryString ? `?${queryString}` : ''}`;
 
-      const [aRes, iRes, vRes, dRes, icRes, ecRes, expRes] = await Promise.all([
+      const [aRes, iRes, vRes, dRes, icRes, ecRes, expRes] = await Promise.allSettled([
         apiFetch<AccountRecord[]>('/api/accounting/accounts/?include_inactive=true', { method: 'GET' }, { hospitalId: requestHospitalId }),
         apiFetch<InvoiceRecord[]>(invoicePath, { method: 'GET' }, { hospitalId: requestHospitalId }),
         apiFetch<VisitOption[] | { results: VisitOption[] }>('/api/patient-visits/', { method: 'GET' }, { hospitalId: requestHospitalId }),
@@ -490,28 +490,73 @@ export const AccountingPage: React.FC = () => {
       ]);
       if (activeHospitalIdRef.current !== requestHospitalId || loadSeqRef.current !== seq) return;
 
-      setAccounts(aRes);
-      const activeAccts = aRes.filter((a) => a.is_active);
-      if (activeAccts.length > 0) {
-        setAccountId((prev) => (prev && activeAccts.some((a) => a.id === prev) ? prev : activeAccts[0].id));
-        setExpAccountId((prev) => (prev && activeAccts.some((a) => a.id === prev) ? prev : activeAccts[0].id));
+      const partialErrors: string[] = [];
+      const captureError = (label: string, reason: unknown) => {
+        partialErrors.push(`${label}: ${reason instanceof Error ? reason.message : 'Failed to load.'}`);
+      };
+
+      if (aRes.status === 'fulfilled') {
+        setAccounts(aRes.value);
+        const activeAccts = aRes.value.filter((a) => a.is_active);
+        if (activeAccts.length > 0) {
+          setAccountId((prev) => (prev && activeAccts.some((a) => a.id === prev) ? prev : activeAccts[0].id));
+          setExpAccountId((prev) => (prev && activeAccts.some((a) => a.id === prev) ? prev : activeAccts[0].id));
+        } else {
+          setAccountId('');
+          setExpAccountId('');
+        }
       } else {
-        setAccountId('');
-        setExpAccountId('');
+        captureError('Accounts', aRes.reason);
       }
-      setInvoices(iRes);
-      setVisits(unwrapList(vRes));
-      const depts = unwrapList(dRes);
-      setDepartments(depts);
-      if (depts.length > 0) setDepartmentId((prev) => prev || depts[0].id);
-      setIncomeCategories(icRes);
-      setExpenseCategories(ecRes);
-      if (ecRes.length > 0) {
-        setExpCategoryId((prev) => (prev && ecRes.some((c) => c.id === prev) ? prev : ecRes[0].id));
+
+      if (iRes.status === 'fulfilled') {
+        setInvoices(iRes.value);
       } else {
-        setExpCategoryId('');
+        captureError('Invoices', iRes.reason);
       }
-      setExpenses(expRes);
+
+      if (vRes.status === 'fulfilled') {
+        setVisits(unwrapList(vRes.value));
+      } else {
+        setVisits([]);
+        captureError('Patient visits', vRes.reason);
+      }
+
+      if (dRes.status === 'fulfilled') {
+        const depts = unwrapList(dRes.value);
+        setDepartments(depts);
+        if (depts.length > 0) setDepartmentId((prev) => prev || depts[0].id);
+      } else {
+        setDepartments([]);
+        captureError('Departments', dRes.reason);
+      }
+
+      if (icRes.status === 'fulfilled') {
+        setIncomeCategories(icRes.value);
+      } else {
+        captureError('Income categories', icRes.reason);
+      }
+
+      if (ecRes.status === 'fulfilled') {
+        setExpenseCategories(ecRes.value);
+        if (ecRes.value.length > 0) {
+          setExpCategoryId((prev) => (prev && ecRes.value.some((c) => c.id === prev) ? prev : ecRes.value[0].id));
+        } else {
+          setExpCategoryId('');
+        }
+      } else {
+        captureError('Expense categories', ecRes.reason);
+      }
+
+      if (expRes.status === 'fulfilled') {
+        setExpenses(expRes.value);
+      } else {
+        captureError('Expenses', expRes.reason);
+      }
+
+      if (partialErrors.length > 0) {
+        setError(partialErrors.join(' | '));
+      }
     } catch (err) {
       if (activeHospitalIdRef.current !== requestHospitalId || loadSeqRef.current !== seq) return;
       setError(err instanceof Error ? err.message : 'Failed to load accounting records.');

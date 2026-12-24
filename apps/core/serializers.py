@@ -153,6 +153,13 @@ class DepartmentSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["id", "created_at", "updated_at"]
 
+    def validate(self, attrs):
+        if self.instance and "hospital" in attrs and attrs["hospital"] != self.instance.hospital:
+            raise serializers.ValidationError({
+                "hospital": "Hospital cannot be changed for an existing department."
+            })
+        return attrs
+
 
 class EmployeeSerializer(serializers.ModelSerializer):
     user_details = UserProfileSerializer(source="user", read_only=True)
@@ -193,6 +200,55 @@ class EmployeeSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
 
+    def validate(self, attrs):
+        request = self.context.get("request")
+        actor = getattr(request, "user", None)
+        is_superuser = bool(actor and getattr(actor, "is_superuser", False))
+
+        if self.instance is not None:
+            if "hospital" in attrs and attrs["hospital"] != self.instance.hospital:
+                raise serializers.ValidationError({
+                    "hospital": "Hospital cannot be changed for an existing employee record."
+                })
+            if "user" in attrs and attrs["user"] != self.instance.user:
+                raise serializers.ValidationError({
+                    "user": "User account cannot be changed for an existing employee record."
+                })
+
+        effective_hospital = (
+            self.instance.hospital if self.instance is not None else attrs.get("hospital")
+        )
+        department = attrs.get(
+            "department",
+            self.instance.department if self.instance is not None else None,
+        )
+        if (
+            department is not None
+            and effective_hospital is not None
+            and department.hospital_id != effective_hospital.id
+        ):
+            raise serializers.ValidationError({
+                "department": "Department must belong to the employee's hospital."
+            })
+
+        if attrs.get("role") == EmployeeRole.HOSPITAL_ADMIN and not is_superuser:
+            if self.instance is None or self.instance.role != EmployeeRole.HOSPITAL_ADMIN:
+                raise serializers.ValidationError({
+                    "role": "Assigning hospital_admin privileges is not permitted."
+                })
+
+        if self.instance is not None and actor and not is_superuser and self.instance.user_id == actor.id:
+            if "role" in attrs and attrs["role"] != self.instance.role:
+                raise serializers.ValidationError({
+                    "role": "You cannot change your own role."
+                })
+            if "employment_status" in attrs and attrs["employment_status"] != self.instance.employment_status:
+                raise serializers.ValidationError({
+                    "employment_status": "You cannot change your own employment status."
+                })
+
+        return attrs
+
 
 class EmployeeRegistrationSerializer(serializers.ModelSerializer):
     """
@@ -213,6 +269,15 @@ class EmployeeRegistrationSerializer(serializers.ModelSerializer):
             "joining_date",
         ]
         read_only_fields = ["id"]
+
+    def validate_role(self, value):
+        request = self.context.get("request")
+        is_superuser = bool(request and getattr(request.user, "is_superuser", False))
+        if value == EmployeeRole.HOSPITAL_ADMIN and not is_superuser:
+            raise serializers.ValidationError(
+                "Registering with hospital_admin privileges is not permitted."
+            )
+        return value
 
     def validate(self, attrs):
         hospital = attrs.get("hospital")
@@ -260,6 +325,37 @@ class EmployeeStatusUpdateSerializer(serializers.ModelSerializer):
         if department and department.hospital_id != employee.hospital_id:
             raise serializers.ValidationError("Department must belong to the same hospital.")
         return department
+
+    def validate_role(self, value):
+        request = self.context.get("request")
+        actor = getattr(request, "user", None)
+        is_superuser = bool(actor and getattr(actor, "is_superuser", False))
+        if (
+            value == EmployeeRole.HOSPITAL_ADMIN
+            and not is_superuser
+            and (self.instance is None or self.instance.role != EmployeeRole.HOSPITAL_ADMIN)
+        ):
+            raise serializers.ValidationError(
+                "Assigning hospital_admin privileges is not permitted."
+            )
+        return value
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        actor = getattr(request, "user", None)
+        is_superuser = bool(actor and getattr(actor, "is_superuser", False))
+
+        if self.instance is not None and actor and not is_superuser and self.instance.user_id == actor.id:
+            if "role" in attrs and attrs["role"] != self.instance.role:
+                raise serializers.ValidationError({
+                    "role": "You cannot change your own role."
+                })
+            if "employment_status" in attrs and attrs["employment_status"] != self.instance.employment_status:
+                raise serializers.ValidationError({
+                    "employment_status": "You cannot change your own employment status."
+                })
+
+        return attrs
 
 
 ROLE_DEPARTMENT_COMPATIBILITY = {

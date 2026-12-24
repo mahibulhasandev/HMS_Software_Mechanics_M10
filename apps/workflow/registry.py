@@ -65,7 +65,15 @@ def validate_department_reference(
     if spec["select_related"]:
         qs = qs.select_related(*spec["select_related"])
 
-    obj = qs.filter(pk=reference_id).first()
+    if app_label == "accounting":
+        from django.db import transaction
+        from apps.accounting.rls import accounting_rls_context
+
+        with transaction.atomic():
+            with accounting_rls_context(hospital_id):
+                obj = qs.filter(pk=reference_id).first()
+    else:
+        obj = qs.filter(pk=reference_id).first()
     if obj is None:
         raise ValidationError({"reference_id": f"{reference_model} '{reference_id}' does not exist."})
 

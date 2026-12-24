@@ -55,7 +55,10 @@ export async function apiFetch<T>(
       ...init,
       headers,
     });
-  } catch {
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw err;
+    }
     throw new ApiClientError('Unable to reach the server. Please check your connection.');
   }
 

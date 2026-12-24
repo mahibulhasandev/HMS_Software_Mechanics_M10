@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { FileText, Plus, RefreshCw, X } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { FileText, Plus, RefreshCw, Search, X } from 'lucide-react';
 import { DashboardLayout } from '../../components/layout/DashboardLayout';
 import { Button } from '../../components/common/Button';
 import { Badge } from '../../components/common/Badge';
@@ -56,6 +56,7 @@ export const PatientsPage: React.FC = () => {
   const [success, setSuccess] = useState<string | null>(null);
 
   const [showForm, setShowForm] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
   const [patientNumber, setPatientNumber] = useState('');
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
@@ -67,27 +68,61 @@ export const PatientsPage: React.FC = () => {
   const [history, setHistory] = useState<PatientHistoryResponse | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
 
-  const loadPatients = useCallback(async () => {
-    if (!activeHospitalId) {
+  const activeHospitalIdRef = useRef<string | null>(activeHospitalId);
+  const loadSeqRef = useRef(0);
+  const historySeqRef = useRef(0);
+
+  useEffect(() => {
+    activeHospitalIdRef.current = activeHospitalId;
+    loadSeqRef.current += 1;
+    historySeqRef.current += 1;
+    setPatients([]);
+    setSearchQuery('');
+    setShowForm(false);
+    setPatientNumber('');
+    setFirstName('');
+    setLastName('');
+    setPhone('');
+    setHistory(null);
+    setHistoryLoading(false);
+    setError(null);
+    setSuccess(null);
+  }, [activeHospitalId]);
+
+  const loadPatients = useCallback(async (searchOverride?: string) => {
+    const reqSeq = ++loadSeqRef.current;
+    const reqHospitalId = activeHospitalId;
+    if (!reqHospitalId) {
+      setPatients([]);
       setLoading(false);
       setError('No active hospital selected.');
       return;
     }
+    const q = (searchOverride ?? searchQuery).trim();
+    const qs = q ? `?search=${encodeURIComponent(q)}` : '';
     setLoading(true);
     setError(null);
     try {
       const data = await apiFetch<PatientRecord[] | { results: PatientRecord[] }>(
-        '/api/patients/',
+        `/api/patients/${qs}`,
         { method: 'GET' },
-        { hospitalId: activeHospitalId }
+        { hospitalId: reqHospitalId }
       );
+      if (reqSeq !== loadSeqRef.current || activeHospitalIdRef.current !== reqHospitalId) {
+        return;
+      }
       setPatients(unwrapList(data));
     } catch (err) {
+      if (reqSeq !== loadSeqRef.current || activeHospitalIdRef.current !== reqHospitalId) {
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Failed to load patients.');
     } finally {
-      setLoading(false);
+      if (reqSeq === loadSeqRef.current && activeHospitalIdRef.current === reqHospitalId) {
+        setLoading(false);
+      }
     }
-  }, [activeHospitalId]);
+  }, [activeHospitalId, searchQuery]);
 
   useEffect(() => {
     void loadPatients();
@@ -100,23 +135,26 @@ export const PatientsPage: React.FC = () => {
     setError(null);
     setSuccess(null);
     try {
-      await apiFetch<PatientRecord>(
+      const payload: Record<string, unknown> = {
+        hospital: activeHospitalId,
+        first_name: firstName.trim(),
+        last_name: lastName.trim(),
+        gender,
+        date_of_birth: dob || null,
+        phone: phone.trim(),
+      };
+      if (patientNumber.trim()) {
+        payload.patient_number = patientNumber.trim();
+      }
+      const created = await apiFetch<PatientRecord>(
         '/api/patients/',
         {
           method: 'POST',
-          body: JSON.stringify({
-            hospital: activeHospitalId,
-            patient_number: patientNumber.trim(),
-            first_name: firstName.trim(),
-            last_name: lastName.trim(),
-            gender,
-            date_of_birth: dob || null,
-            phone: phone.trim(),
-          }),
+          body: JSON.stringify(payload),
         },
         { hospitalId: activeHospitalId }
       );
-      setSuccess('Patient registered in PostgreSQL.');
+      setSuccess(`Patient ${created.patient_number} registered successfully.`);
       setPatientNumber('');
       setFirstName('');
       setLastName('');
@@ -131,19 +169,30 @@ export const PatientsPage: React.FC = () => {
   };
 
   const handleViewHistory = async (patientId: string) => {
+    const reqHospitalId = activeHospitalId;
+    if (!reqHospitalId) return;
+    const reqSeq = ++historySeqRef.current;
     setHistoryLoading(true);
     setError(null);
     try {
       const res = await apiFetch<PatientHistoryResponse>(
         `/api/patients/${patientId}/history/`,
         { method: 'GET' },
-        { hospitalId: activeHospitalId }
+        { hospitalId: reqHospitalId }
       );
+      if (reqSeq !== historySeqRef.current || activeHospitalIdRef.current !== reqHospitalId) {
+        return;
+      }
       setHistory(res);
     } catch (err) {
+      if (reqSeq !== historySeqRef.current || activeHospitalIdRef.current !== reqHospitalId) {
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Failed to load patient history.');
     } finally {
-      setHistoryLoading(false);
+      if (reqSeq === historySeqRef.current && activeHospitalIdRef.current === reqHospitalId) {
+        setHistoryLoading(false);
+      }
     }
   };
 
@@ -180,7 +229,7 @@ export const PatientsPage: React.FC = () => {
 
         {showForm && (
           <form onSubmit={handleRegister} className="bg-white border border-[#eae8f1] rounded-[12px] p-4 grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <input required value={patientNumber} onChange={(e) => setPatientNumber(e.target.value)} placeholder="Patient Number (e.g. PAT-101)" className="h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]" />
+            <input value={patientNumber} onChange={(e) => setPatientNumber(e.target.value)} placeholder="Patient Number (optional — auto-generated)" className="h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]" />
             <input required value={firstName} onChange={(e) => setFirstName(e.target.value)} placeholder="First Name" className="h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]" />
             <input required value={lastName} onChange={(e) => setLastName(e.target.value)} placeholder="Last Name" className="h-[38px] px-3 rounded-[8px] border border-[#dad7e8] text-[12px]" />
             <select value={gender} onChange={(e) => setGender(e.target.value)} className="h-[38px] px-3 rounded-[8px] border border-[#dad7e8] bg-white text-[12px]">
@@ -195,6 +244,24 @@ export const PatientsPage: React.FC = () => {
             </div>
           </form>
         )}
+
+        <div className="bg-white border border-[#eae8f1] rounded-[12px] p-3 flex flex-col sm:flex-row gap-2 items-stretch sm:items-center">
+          <div className="relative flex-1">
+            <Search className="w-3.5 h-3.5 text-[#77778b] absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search patients by name, patient #, phone, or email..."
+              className="w-full h-[36px] pl-9 pr-3 rounded-[8px] border border-[#dad7e8] text-[12px]"
+            />
+          </div>
+          {searchQuery && (
+            <Button variant="ghost" size="sm" onClick={() => setSearchQuery('')}>
+              Clear
+            </Button>
+          )}
+        </div>
 
         <div className="bg-white border border-[#eae8f1] rounded-[12px] overflow-hidden shadow-sm">
           {loading ? (

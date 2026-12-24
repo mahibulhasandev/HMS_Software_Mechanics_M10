@@ -23,6 +23,7 @@ from apps.pharmacy.models import (
 from apps.pharmacy.permissions import (
     IsPharmacyStaff,
     IsPharmacistOrAdmin,
+    IsPrescribingCatalogReader,
     get_hospital_id_from_request,
 )
 from apps.pharmacy.serializers import (
@@ -30,6 +31,7 @@ from apps.pharmacy.serializers import (
     ManufacturerSerializer,
     SupplierSerializer,
     MedicineSerializer,
+    PrescribingMedicineSerializer,
     MedicineBatchSerializer,
     MedicineSaleSerializer,
     MedicineSaleItemSerializer,
@@ -131,6 +133,58 @@ class MedicineViewSet(viewsets.ModelViewSet):
                 raise ValidationError({relation: "Selected record must belong to the active hospital."})
         serializer.save(hospital_id=hospital_id)
 
+    def perform_update(self, serializer):
+        instance = serializer.instance
+        hospital_id = get_hospital_id_from_request(self.request, self)
+        if not self.request.user.is_superuser and (
+            not hospital_id or str(instance.hospital_id) != str(hospital_id)
+        ):
+            raise PermissionDenied("You are not authorized to modify medicines for this hospital.")
+        target_hospital = serializer.validated_data.get("hospital")
+        if (
+            "hospital" in serializer.validated_data
+            and target_hospital is not None
+            and target_hospital.id != instance.hospital_id
+        ):
+            raise ValidationError({
+                "hospital": "Hospital cannot be changed for an existing medicine."
+            })
+        for relation in ("category", "manufacturer"):
+            related = serializer.validated_data.get(relation)
+            if related is not None and related.hospital_id != instance.hospital_id:
+                raise ValidationError({
+                    relation: "Selected record must belong to the active hospital."
+                })
+        serializer.save(hospital_id=instance.hospital_id)
+
+    def perform_destroy(self, instance):
+        try:
+            instance.delete()
+        except ProtectedError:
+            raise ValidationError(
+                {"detail": "Cannot delete this medicine because related batches or inventory records exist."}
+            )
+
+
+class PrescribingMedicineCatalogViewSet(viewsets.ReadOnlyModelViewSet):
+    """
+    Hospital-scoped read-only prescribing medicine catalog for Doctors,
+    Pharmacists, and Hospital Admins. Exposes minimal prescribing fields only.
+    """
+    serializer_class = PrescribingMedicineSerializer
+    authentication_classes = [SessionAuthentication]
+    permission_classes = [IsAuthenticated, IsPrescribingCatalogReader]
+
+    def get_queryset(self):
+        user = self.request.user
+        qs = Medicine.objects.filter(is_active=True).order_by("name", "id")
+        hospital_id = get_hospital_id_from_request(self.request, self)
+        if user.is_superuser:
+            return qs.filter(hospital_id=hospital_id) if hospital_id else qs
+        if not hospital_id:
+            return qs.none()
+        return qs.filter(hospital_id=hospital_id)
+
 
 class MedicineBatchViewSet(viewsets.ModelViewSet):
     """
@@ -139,6 +193,7 @@ class MedicineBatchViewSet(viewsets.ModelViewSet):
     serializer_class = MedicineBatchSerializer
     authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsPharmacyStaff]
+    http_method_names = ["get", "post", "put", "patch", "head", "options"]
 
     def get_queryset(self):
         user = self.request.user

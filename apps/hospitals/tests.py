@@ -591,3 +591,9 @@ class InitialHospitalAdminProvisioningTests(TestCase):
         )
         self.assertEqual(res_weak_pw.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("password", res_weak_pw.data)
+
+    def test_l1_platform_hospital_delete_disabled(self):
+        self.client.force_login(self.super_user)
+        res = self.client.delete(f"/api/platform/hospitals/{self.hosp_fresh.id}/")
+        self.assertEqual(res.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        self.assertTrue(Hospital.objects.filter(id=self.hosp_fresh.id).exists())

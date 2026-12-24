@@ -68,6 +68,19 @@ def on_walk_in_visit_created(visit):
     )
 
 
+def on_visit_cancelled(visit, *, actor_user=None, actor_employee=None, reason: str):
+    """
+    Delegates PatientVisit cancellation to WorkflowOrchestrator.cancel_visit()
+    so WorkflowInstance, open WorkflowTasks, and linked Appointments stay consistent.
+    """
+    return WorkflowOrchestrator.cancel_visit(
+        visit.id,
+        actor_user=actor_user,
+        actor_employee=actor_employee,
+        reason=reason,
+    )
+
+
 def _get_or_create_consultation_task(workflow, consultation, doctor_employee):
     """
     Reuses the visit's initial `consultation:{visit_id}` task if it is unassigned to
@@ -346,9 +359,15 @@ def on_diagnostic_order_created(test_order):
     )
 
 
-def on_diagnostic_order_status_changed(test_order):
+def on_diagnostic_order_status_changed(
+    test_order,
+    *,
+    reason=None,
+    actor_user=None,
+    actor_employee=None,
+):
     """
-    Called inside sync_test_order_status (or TestOrderViewSet.perform_update)
+    Called inside sync_test_order_status (or cancel_test_order / TestOrderViewSet.perform_update)
     when TestOrder.status transitions.
     """
     from apps.diagnostic.models import TestOrder
@@ -391,9 +410,12 @@ def on_diagnostic_order_status_changed(test_order):
                 if task.is_required:
                     task.is_required = False
                     task.save(update_fields=["is_required", "updated_at"])
+                cancel_reason = (reason or "").strip() or "Diagnostic test order cancelled."
                 WorkflowOrchestrator.cancel_task(
                     task.id,
-                    reason="Diagnostic test order cancelled.",
+                    actor_user=actor_user,
+                    actor_employee=actor_employee,
+                    reason=cancel_reason,
                 )
 
     return WorkflowOrchestrator.handle_event(
@@ -403,7 +425,11 @@ def on_diagnostic_order_status_changed(test_order):
         source_department=DepartmentType.DIAGNOSTIC,
         source_object_id=test_order.id,
         workflow_id=wf.id,
-        payload={"test_order_id": str(test_order.id), "status": test_order.status},
+        payload={
+            "test_order_id": str(test_order.id),
+            "status": test_order.status,
+            **({"reason": reason.strip()} if isinstance(reason, str) and reason.strip() else {}),
+        },
         handler=_handler,
     )
 
@@ -468,6 +494,135 @@ def on_invoice_payment_recorded(
             "payment_id": str(payment_id),
             "patient_visit_id": str(patient_visit_id),
             "is_visit_settled": bool(is_visit_settled),
+        },
+        handler=_handler,
+    )
+
+
+def on_invoice_voided(
+    *,
+    hospital_id,
+    patient_visit_id,
+    invoice_id,
+    is_visit_settled: bool,
+    reason: str = "",
+    actor_user=None,
+    actor_employee=None,
+):
+    """
+    Processes an Accounting invoice-void event in WorkflowOrchestrator.
+    When voiding an unpaid invoice leaves all remaining non-VOIDED invoices PAID
+    (and at least one non-VOIDED invoice exists), completes the visit's
+    billing_settlement task and re-evaluates visit completion.
+    """
+    wf = WorkflowInstance.objects.filter(
+        hospital_id=hospital_id,
+        patient_visit_id=patient_visit_id,
+    ).first()
+
+    def _handler(event, workflow):
+        if workflow is None or not event.payload.get("is_visit_settled"):
+            return
+
+        billing_task = (
+            WorkflowTask.objects.select_for_update()
+            .filter(
+                workflow=workflow,
+                task_type=WorkflowTask.TaskType.BILLING_SETTLEMENT,
+            )
+            .first()
+        )
+        if billing_task is not None and billing_task.status in (
+            WorkflowTask.Status.READY,
+            WorkflowTask.Status.IN_PROGRESS,
+        ):
+            WorkflowOrchestrator.complete_task(
+                billing_task.id,
+                actor_user=actor_user,
+                actor_employee=actor_employee,
+                reason=reason or "All remaining active visit invoices settled after void.",
+                check_completion=False,
+            )
+
+        WorkflowOrchestrator.try_complete_visit(workflow.id)
+
+    return WorkflowOrchestrator.handle_event(
+        hospital_id=hospital_id,
+        event_type="accounting.invoice_voided",
+        idempotency_key=f"accounting.invoice_voided:{invoice_id}",
+        source_department=DepartmentType.ACCOUNTING,
+        source_object_id=invoice_id,
+        workflow_id=wf.id if wf else None,
+        patient_visit_id=patient_visit_id,
+        payload={
+            "invoice_id": str(invoice_id),
+            "patient_visit_id": str(patient_visit_id),
+            "is_visit_settled": bool(is_visit_settled),
+            **({"reason": reason.strip()} if isinstance(reason, str) and reason.strip() else {}),
+        },
+        handler=_handler,
+    )
+
+
+def on_invoice_settled(
+    *,
+    hospital_id,
+    patient_visit_id,
+    invoice_id,
+    is_visit_settled: bool,
+    reason: str = "",
+    actor_user=None,
+    actor_employee=None,
+):
+    """
+    Processes a zero-total invoice settled directly upon issuance.
+    When all non-VOIDED visit invoices are PAID (and at least one exists),
+    completes the visit's billing_settlement task and re-evaluates visit completion.
+    """
+    wf = WorkflowInstance.objects.filter(
+        hospital_id=hospital_id,
+        patient_visit_id=patient_visit_id,
+    ).first()
+
+    def _handler(event, workflow):
+        if workflow is None or not event.payload.get("is_visit_settled"):
+            return
+
+        billing_task = (
+            WorkflowTask.objects.select_for_update()
+            .filter(
+                workflow=workflow,
+                task_type=WorkflowTask.TaskType.BILLING_SETTLEMENT,
+            )
+            .first()
+        )
+        if billing_task is not None and billing_task.status in (
+            WorkflowTask.Status.READY,
+            WorkflowTask.Status.IN_PROGRESS,
+        ):
+            WorkflowOrchestrator.complete_task(
+                billing_task.id,
+                actor_user=actor_user,
+                actor_employee=actor_employee,
+                reason=reason or "All active visit invoices settled (zero-total invoice).",
+                check_completion=False,
+            )
+
+        WorkflowOrchestrator.try_complete_visit(workflow.id)
+
+    return WorkflowOrchestrator.handle_event(
+        hospital_id=hospital_id,
+        event_type="accounting.invoice_settled",
+        idempotency_key=f"accounting.invoice_settled:{invoice_id}",
+        source_department=DepartmentType.ACCOUNTING,
+        source_object_id=invoice_id,
+        workflow_id=wf.id if wf else None,
+        patient_visit_id=patient_visit_id,
+        payload={
+            "invoice_id": str(invoice_id),
+            "patient_visit_id": str(patient_visit_id),
+            "is_visit_settled": bool(is_visit_settled),
+            **({"reason": reason.strip()} if isinstance(reason, str) and reason.strip() else {}),
         },
         handler=_handler,
     )

@@ -1377,14 +1377,14 @@ class DiagnosticLabResultAndReportWorkflowTests(BaseDiagnosticTestCase):
         )
         self.assertEqual(bad_patch.status_code, status.HTTP_400_BAD_REQUEST)
 
-        # Deleting result keeps DB consistent and triggers order sync
+        # Hard-deleting test results is disabled (HTTP 405) to preserve clinical history
         self.client.force_authenticate(user=self.admin_a)
         del_resp = self.client.delete(
             f"/api/diagnostic/test-results/{result_id}/",
             **headers,
         )
-        self.assertIn(del_resp.status_code, (status.HTTP_200_OK, status.HTTP_204_NO_CONTENT))
-        self.assertFalse(TestResult.objects.filter(id=result_id).exists())
+        self.assertEqual(del_resp.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        self.assertTrue(TestResult.objects.filter(id=result_id).exists())
         self.order_a.refresh_from_db()
         self.assertIn(
             self.order_a.status,
@@ -1554,8 +1554,10 @@ class DiagnosticAdminScopingTests(TestCase):
         revoked_report = sync_report_release_for_order(order.id, hospital_id)
         token.refresh_from_db()
 
-        self.assertIsNone(revoked_report.released_at)
-        self.assertIsNotNone(token.revoked_at)
+        # Unified policy: released reports and tokens are NEVER auto-revoked
+        # when an invoice is subsequently modified or refunded.
+        self.assertIsNotNone(revoked_report.released_at)
+        self.assertIsNone(token.revoked_at)
         from apps.diagnostic.models import ReportAccessToken
 
         token = ReportAccessToken.objects.create(
@@ -1572,8 +1574,8 @@ class DiagnosticAdminScopingTests(TestCase):
         revoked_report = sync_report_release_for_order(order.id, hospital_id)
         token.refresh_from_db()
 
-        self.assertIsNone(revoked_report.released_at)
-        self.assertIsNotNone(token.revoked_at)
+        self.assertIsNotNone(revoked_report.released_at)
+        self.assertIsNone(token.revoked_at)
 
     def test_order_and_item_status_sync_across_result_and_report_release(self):
         ...
@@ -3177,12 +3179,6 @@ class DiagnosticFinalCompletionTests(BaseDiagnosticTestCase):
         )
         self.assertEqual(order_res.status_code, status.HTTP_201_CREATED, order_res.data)
 
-        submit_res = self.client.post(
-            f"/api/diagnostic/diagnostic-reports/{draft_report.id}/submit-for-verification/",
-            **headers,
-        )
-        self.assertEqual(submit_res.status_code, status.HTTP_200_OK, submit_res.data)
-
         delivery_res = self.client.post(
             f"/api/diagnostic/diagnostic-reports/{released_report.id}/record-delivery/",
             {"method": "printed", "delivered_to": "Front Desk"},
@@ -3192,6 +3188,11 @@ class DiagnosticFinalCompletionTests(BaseDiagnosticTestCase):
         self.assertEqual(delivery_res.status_code, status.HTTP_201_CREATED, delivery_res.data)
 
         # Restricted clinical / laboratory / catalog / verification operations must return 403
+        submit_res = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{draft_report.id}/submit-for-verification/",
+            **headers,
+        )
+        self.assertEqual(submit_res.status_code, status.HTTP_403_FORBIDDEN, submit_res.data)
         self.assertEqual(
             self.client.post(
                 "/api/diagnostic/test-categories/",
@@ -3249,4 +3250,1236 @@ class DiagnosticFinalCompletionTests(BaseDiagnosticTestCase):
             status.HTTP_403_FORBIDDEN,
         )
 
+    def test_l1_diagnostic_clinical_endpoints_reject_hard_delete(self):
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        result = TestResult.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order_item=self.order_item_a,
+            parameter_name="Hemoglobin",
+            result_value="13.5",
+            unit="g/dL",
+            flag="normal",
+        )
+        report = DiagnosticReport.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=self.order_a,
+            report_number="DR-L1-NODEL",
+            summary="Immutable report",
+            status=DiagnosticReport.Status.DRAFT,
+        )
 
+        self.client.force_authenticate(user=self.admin_a)
+        for url in (
+            f"/api/diagnostic/test-orders/{self.order_a.id}/",
+            f"/api/diagnostic/test-order-items/{self.order_item_a.id}/",
+            f"/api/diagnostic/test-results/{result.id}/",
+            f"/api/diagnostic/diagnostic-reports/{report.id}/",
+        ):
+            res = self.client.delete(url, **headers)
+            self.assertEqual(res.status_code, status.HTTP_405_METHOD_NOT_ALLOWED, url)
+
+        self.assertTrue(TestOrder.objects.filter(id=self.order_a.id).exists())
+        self.assertTrue(TestOrderItem.objects.filter(id=self.order_item_a.id).exists())
+        self.assertTrue(TestResult.objects.filter(id=result.id).exists())
+        self.assertTrue(DiagnosticReport.objects.filter(id=report.id).exists())
+
+    def test_l2_test_order_cancel_lifecycle_and_guards(self):
+        from decimal import Decimal
+        import uuid
+        from apps.accounting.models import Invoice, InvoiceItem, InvoiceItemStatus, InvoiceStatus
+        from apps.accounting.rls import accounting_rls_context
+        from apps.patients.models import PatientVisit
+        from apps.workflow.models import WorkflowTask, WorkflowTransition
+        from apps.workflow.integrations import on_diagnostic_order_created
+
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        self.client.force_authenticate(user=self.lab_tech_a)
+
+        # 1. Generic PATCH status=cancelled blocked
+        patch_res = self.client.patch(
+            f"/api/diagnostic/test-orders/{self.order_a.id}/",
+            {"status": TestOrder.Status.CANCELLED},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(patch_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.order_a.refresh_from_db()
+        self.assertEqual(self.order_a.status, TestOrder.Status.PENDING)
+
+        # 2. Blank reason rejected
+        blank_res = self.client.post(
+            f"/api/diagnostic/test-orders/{self.order_a.id}/cancel/",
+            {"reason": "   "},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(blank_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("reason", blank_res.data)
+
+        # 3. Valid whole-order cancel cancels order, eligible items, and workflow task with reason
+        visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-DIAG-L2-01",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        order_wf = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            patient_visit=visit,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        item_wf = TestOrderItem.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=order_wf,
+            diagnostic_test=self.test_a,
+            price_at_order=self.test_a.price,
+        )
+        on_diagnostic_order_created(order_wf)
+
+        canc_res = self.client.post(
+            f"/api/diagnostic/test-orders/{order_wf.id}/cancel/",
+            {"reason": "Ordered by mistake"},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(canc_res.status_code, status.HTTP_200_OK, canc_res.data)
+        order_wf.refresh_from_db()
+        item_wf.refresh_from_db()
+        diag_task = WorkflowTask.objects.get(
+            patient_visit=visit,
+            task_type=WorkflowTask.TaskType.DIAGNOSTIC_ORDER,
+        )
+        self.assertEqual(order_wf.status, TestOrder.Status.CANCELLED)
+        self.assertEqual(item_wf.status, TestOrderItem.Status.CANCELLED)
+        self.assertEqual(diag_task.status, WorkflowTask.Status.CANCELLED)
+        self.assertFalse(diag_task.is_required)
+        self.assertTrue(
+            WorkflowTransition.objects.filter(
+                task=diag_task,
+                to_status=WorkflowTask.Status.CANCELLED,
+                reason="Ordered by mistake",
+            ).exists()
+        )
+
+        # Already cancelled rejected
+        dup_res = self.client.post(
+            f"/api/diagnostic/test-orders/{order_wf.id}/cancel/",
+            {"reason": "Repeat"},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(dup_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 4. Existing TestResult blocks whole-order and item cancel
+        TestResult.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order_item=self.order_item_a,
+            parameter_name="WBC",
+            result_value="7.2",
+            unit="x10^9/L",
+            flag="normal",
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/diagnostic/test-orders/{self.order_a.id}/cancel/",
+                {"reason": "Blocked by result"},
+                format="json",
+                **headers,
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.patch(
+                f"/api/diagnostic/test-order-items/{self.order_item_a.id}/",
+                {"status": TestOrderItem.Status.CANCELLED},
+                format="json",
+                **headers,
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # 5. Verified/released DiagnosticReport blocks cancel
+        order_rep = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        TestOrderItem.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=order_rep,
+            diagnostic_test=self.test_a,
+            price_at_order=self.test_a.price,
+        )
+        DiagnosticReport.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=order_rep,
+            report_number="DR-L2-NO-CANCEL",
+            summary="Verified",
+            status=DiagnosticReport.Status.VERIFIED,
+            verified_at=timezone.now(),
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/diagnostic/test-orders/{order_rep.id}/cancel/",
+                {"reason": "Blocked by report"},
+                format="json",
+                **headers,
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # 6. Active non-voided InvoiceItem blocks whole-order and item cancel
+        order_inv = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        item_inv = TestOrderItem.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=order_inv,
+            diagnostic_test=self.test_a,
+            price_at_order=self.test_a.price,
+        )
+        with accounting_rls_context(self.hospital_a.id):
+            inv = Invoice.objects.create(
+                hospital_id=self.hospital_a.id,
+                created_by_hospital_user_id=uuid.uuid4(),
+                invoice_number="INV-DIAG-L2-01",
+                subtotal=Decimal("500.00"),
+                discount=Decimal("0.00"),
+                total=Decimal("500.00"),
+                amount_paid=Decimal("0.00"),
+                status=InvoiceStatus.ISSUED,
+                issued_at=timezone.now(),
+            )
+            InvoiceItem.objects.create(
+                hospital_id=self.hospital_a.id,
+                invoice=inv,
+                department_id=uuid.uuid4(),
+                test_order_item_id=item_inv.id,
+                description="CBC Billed",
+                quantity=1,
+                unit_price=Decimal("500.00"),
+                line_total=Decimal("500.00"),
+                status=InvoiceItemStatus.ACTIVE,
+            )
+        self.assertEqual(
+            self.client.post(
+                f"/api/diagnostic/test-orders/{order_inv.id}/cancel/",
+                {"reason": "Blocked by invoice"},
+                format="json",
+                **headers,
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.patch(
+                f"/api/diagnostic/test-order-items/{item_inv.id}/",
+                {"status": TestOrderItem.Status.CANCELLED},
+                format="json",
+                **headers,
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_l2_diagnostic_report_reject_resubmit_and_immutability(self):
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        report = DiagnosticReport.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=self.order_a,
+            report_number="DR-L2-REJ-01",
+            summary="Initial findings",
+            status=DiagnosticReport.Status.DRAFT,
+        )
+
+        # Cannot reject a DRAFT report
+        self.client.force_authenticate(user=self.doctor_a)
+        draft_rej = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/reject/",
+            {"reason": "Too early"},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(draft_rej.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Submit for verification
+        self.client.force_authenticate(user=self.lab_tech_a)
+        sub_res = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/submit-for-verification/",
+            **headers,
+        )
+        self.assertEqual(sub_res.status_code, status.HTTP_200_OK, sub_res.data)
+
+        # Lab tech / receptionist cannot reject
+        for user in (self.lab_tech_a, self.receptionist_a):
+            self.client.force_authenticate(user=user)
+            unauth = self.client.post(
+                f"/api/diagnostic/diagnostic-reports/{report.id}/reject/",
+                {"reason": "Unauthorized reject"},
+                format="json",
+                **headers,
+            )
+            self.assertEqual(unauth.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Doctor cannot reject with blank reason
+        self.client.force_authenticate(user=self.doctor_a)
+        blank = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/reject/",
+            {"reason": "  "},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(blank.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("reason", blank.data)
+
+        # Valid rejection persists audit metadata
+        rej_res = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/reject/",
+            {"reason": "Hemolyzed sample, re-run required"},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(rej_res.status_code, status.HTTP_200_OK, rej_res.data)
+        report.refresh_from_db()
+        self.assertEqual(report.status, DiagnosticReport.Status.REJECTED)
+        self.assertEqual(report.rejection_reason, "Hemolyzed sample, re-run required")
+        self.assertIsNotNone(report.rejected_by_hospital_user_id)
+        self.assertIsNotNone(report.rejected_at)
+        saved_rejected_by = report.rejected_by_hospital_user_id
+        saved_rejected_at = report.rejected_at
+
+        # Cannot reject again when already REJECTED
+        dup_rej = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/reject/",
+            {"reason": "Already rejected"},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(dup_rej.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Lab tech corrects summary and resubmits; prior rejection metadata is retained
+        self.client.force_authenticate(user=self.lab_tech_a)
+        fix_res = self.client.patch(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/",
+            {"summary": "Corrected findings after re-run"},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(fix_res.status_code, status.HTTP_200_OK, fix_res.data)
+        resub_res = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/submit-for-verification/",
+            **headers,
+        )
+        self.assertEqual(resub_res.status_code, status.HTTP_200_OK, resub_res.data)
+        report.refresh_from_db()
+        self.assertEqual(report.status, DiagnosticReport.Status.READY_FOR_VERIFICATION)
+        self.assertEqual(report.rejection_reason, "Hemolyzed sample, re-run required")
+        self.assertEqual(report.rejected_by_hospital_user_id, saved_rejected_by)
+        self.assertEqual(report.rejected_at, saved_rejected_at)
+
+        # Doctor verifies report; verified report cannot be rejected or edited via PATCH
+        self.client.force_authenticate(user=self.doctor_a)
+        ver_res = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/verify/",
+            **headers,
+        )
+        self.assertEqual(ver_res.status_code, status.HTTP_200_OK, ver_res.data)
+        self.assertEqual(
+            self.client.post(
+                f"/api/diagnostic/diagnostic-reports/{report.id}/reject/",
+                {"reason": "Cannot reject verified"},
+                format="json",
+                **headers,
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        # Doctor is forbidden from PATCHing reports (403); lab tech is blocked by immutability guard (400)
+        self.assertEqual(
+            self.client.patch(
+                f"/api/diagnostic/diagnostic-reports/{report.id}/",
+                {"summary": "Tampered after verify"},
+                format="json",
+                **headers,
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.client.force_authenticate(user=self.lab_tech_a)
+        self.assertEqual(
+            self.client.patch(
+                f"/api/diagnostic/diagnostic-reports/{report.id}/",
+                {"summary": "Tampered after verify"},
+                format="json",
+                **headers,
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        report.refresh_from_db()
+        self.assertEqual(report.summary, "Corrected findings after re-run")
+
+    def test_l2_6_test_order_cancel_rbac_and_reason_validation(self):
+        headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        order_admin = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        TestOrderItem.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=order_admin,
+            diagnostic_test=self.test_a,
+            price_at_order=self.test_a.price,
+        )
+
+        # DOCTOR and RECEPTIONIST are forbidden (403)
+        for user in (self.doctor_a, self.receptionist_a):
+            self.client.force_authenticate(user=user)
+            res = self.client.post(
+                f"/api/diagnostic/test-orders/{order_admin.id}/cancel/",
+                {"reason": "Unauthorized cancel"},
+                format="json",
+                **headers_a,
+            )
+            self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
+            order_admin.refresh_from_db()
+            self.assertEqual(order_admin.status, TestOrder.Status.PENDING)
+
+        # Cross-hospital admin/lab tech blocked
+        lab_tech_b = self._create_employee(
+            email="lab_tech_b_l26@example.com",
+            phone="+8801733333999",
+            hospital=self.hospital_b,
+            role=EmployeeRole.LAB_TECHNICIAN,
+        )
+        for user in (self.admin_b, lab_tech_b):
+            self.client.force_authenticate(user=user)
+            res = self.client.post(
+                f"/api/diagnostic/test-orders/{order_admin.id}/cancel/",
+                {"reason": "Cross hospital cancel"},
+                format="json",
+                HTTP_X_HOSPITAL_ID=str(self.hospital_b.id),
+            )
+            self.assertIn(res.status_code, (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND))
+
+        # Non-string / blank reason values return 400 (never 500)
+        self.client.force_authenticate(user=self.lab_tech_a)
+        for bad_reason in (123, ["x"], {}, None, "   "):
+            res = self.client.post(
+                f"/api/diagnostic/test-orders/{order_admin.id}/cancel/",
+                {"reason": bad_reason},
+                format="json",
+                **headers_a,
+            )
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST, bad_reason)
+            self.assertIn("reason", res.data)
+
+        # HOSPITAL_ADMIN can cancel eligible TestOrder
+        self.client.force_authenticate(user=self.admin_a)
+        admin_res = self.client.post(
+            f"/api/diagnostic/test-orders/{order_admin.id}/cancel/",
+            {"reason": "Admin cancelled order"},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(admin_res.status_code, status.HTTP_200_OK, admin_res.data)
+        order_admin.refresh_from_db()
+        self.assertEqual(order_admin.status, TestOrder.Status.CANCELLED)
+
+        # LAB_TECHNICIAN can cancel eligible TestOrder
+        order_tech = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        self.client.force_authenticate(user=self.lab_tech_a)
+        tech_res = self.client.post(
+            f"/api/diagnostic/test-orders/{order_tech.id}/cancel/",
+            {"reason": "Lab cancelled order"},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(tech_res.status_code, status.HTTP_200_OK, tech_res.data)
+        order_tech.refresh_from_db()
+        self.assertEqual(order_tech.status, TestOrder.Status.CANCELLED)
+
+        # DiagnosticReport.reject rejects non-string / blank reason values with 400
+        report = DiagnosticReport.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=self.order_a,
+            report_number="DR-L26-REASON",
+            summary="Awaiting verification",
+            status=DiagnosticReport.Status.READY_FOR_VERIFICATION,
+        )
+        self.client.force_authenticate(user=self.doctor_a)
+        for bad_reason in (123, ["x"], {}, None, "   "):
+            res = self.client.post(
+                f"/api/diagnostic/diagnostic-reports/{report.id}/reject/",
+                {"reason": bad_reason},
+                format="json",
+                **headers_a,
+            )
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST, bad_reason)
+            self.assertIn("reason", res.data)
+
+    def test_l3_1_diagnostic_release_signal_and_refund_non_revocation(self):
+        """
+        End-to-end signal integration tests:
+        1. Verify before payment -> released_at stays None until full payment commits,
+           then signal automatically releases report, completes item/order, and
+           completes DIAGNOSTIC_ORDER workflow task.
+        2. Payment before verification -> verify_report releases report immediately.
+        3. Refund after release -> signal runs on commit and NEVER auto-revokes
+           released_at or existing ReportAccessToken.
+        """
+        from decimal import Decimal
+        import uuid
+        from apps.accounting.models import (
+            Account,
+            AccountType,
+            Invoice,
+            InvoiceItem,
+            InvoiceItemStatus,
+            InvoiceStatus,
+            PaymentMethod,
+        )
+        from apps.accounting.rls import accounting_rls_context
+        from apps.accounting.services import record_invoice_payment, record_payment_refund
+        from apps.diagnostic.models import ReportAccessToken
+        from apps.diagnostic.services import (
+            issue_report_access_token,
+            submit_report_for_verification,
+            verify_report,
+        )
+        from apps.patients.models import PatientVisit
+        from apps.workflow.integrations import on_diagnostic_order_created
+        from apps.workflow.models import WorkflowTask
+
+        hospital_id = self.hospital_a.id
+        actor_uuid = uuid.uuid4()
+        dept_uuid = uuid.uuid4()
+
+        with accounting_rls_context(hospital_id):
+            cash_account = Account.objects.create(
+                hospital_id=hospital_id,
+                name="Diag Signal Cash",
+                account_type=AccountType.CASH,
+                account_number=f"CASH-L31-{uuid.uuid4().hex[:6]}",
+                opening_balance=Decimal("0.00"),
+                is_active=True,
+            )
+
+        # --- Scenario 1: Verification BEFORE payment ---
+        visit1 = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L31-SIG-1",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        order1 = TestOrder.objects.create(
+            hospital_id=hospital_id,
+            patient=self.patient_a,
+            patient_visit=visit1,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        item1 = TestOrderItem.objects.create(
+            hospital_id=hospital_id,
+            test_order=order1,
+            diagnostic_test=self.test_a,
+            price_at_order=Decimal("500.00"),
+        )
+        on_diagnostic_order_created(order1)
+        report1 = DiagnosticReport.objects.create(
+            hospital_id=hospital_id,
+            test_order=order1,
+            report_number="DR-L31-VBP",
+            summary="Verified before payment",
+            status=DiagnosticReport.Status.DRAFT,
+        )
+        with accounting_rls_context(hospital_id):
+            inv1 = Invoice.objects.create(
+                hospital_id=hospital_id,
+                patient_id=self.patient_a.id,
+                patient_visit_id=visit1.id,
+                created_by_hospital_user_id=actor_uuid,
+                invoice_number=f"INV-L31-1-{uuid.uuid4().hex[:6]}",
+                subtotal=Decimal("500.00"),
+                discount=Decimal("0.00"),
+                total=Decimal("500.00"),
+                amount_paid=Decimal("0.00"),
+                status=InvoiceStatus.ISSUED,
+                issued_at=timezone.now(),
+            )
+            InvoiceItem.objects.create(
+                hospital_id=hospital_id,
+                invoice=inv1,
+                department_id=dept_uuid,
+                test_order_item_id=item1.id,
+                description="CBC",
+                quantity=1,
+                unit_price=Decimal("500.00"),
+                line_total=Decimal("500.00"),
+                status=InvoiceItemStatus.ACTIVE,
+            )
+
+        submit_report_for_verification(report1)
+        verify_report(report1, actor_uuid)
+        report1.refresh_from_db()
+        self.assertEqual(report1.status, DiagnosticReport.Status.VERIFIED)
+        self.assertIsNone(report1.released_at)
+
+        # Full payment triggers signal via on_commit -> auto-releases report1
+        with self.captureOnCommitCallbacks(execute=True):
+            payment1, _ = record_invoice_payment(
+                hospital_id=hospital_id,
+                invoice_id=inv1.id,
+                account_id=cash_account.id,
+                amount=Decimal("500.00"),
+                method=PaymentMethod.CASH,
+                received_by_hospital_user_id=actor_uuid,
+                idempotency_key=f"pay-l31-1-{uuid.uuid4().hex[:6]}",
+            )
+
+        report1.refresh_from_db()
+        item1.refresh_from_db()
+        order1.refresh_from_db()
+        diag_task = WorkflowTask.objects.get(
+            patient_visit=visit1,
+            task_type=WorkflowTask.TaskType.DIAGNOSTIC_ORDER,
+        )
+        self.assertIsNotNone(report1.released_at)
+        self.assertEqual(item1.status, TestOrderItem.Status.COMPLETED)
+        self.assertEqual(order1.status, TestOrder.Status.COMPLETED)
+        self.assertEqual(diag_task.status, WorkflowTask.Status.COMPLETED)
+
+        # --- Scenario 3: Refund AFTER release never auto-revokes report or token ---
+        token1, _ = issue_report_access_token(report1, created_by_hospital_user_id=actor_uuid)
+        saved_released_at = report1.released_at
+        with self.captureOnCommitCallbacks(execute=True):
+            record_payment_refund(
+                hospital_id=hospital_id,
+                payment_id=payment1.id,
+                amount=Decimal("500.00"),
+                received_by_hospital_user_id=actor_uuid,
+                idempotency_key=f"ref-l31-1-{uuid.uuid4().hex[:6]}",
+            )
+        report1.refresh_from_db()
+        token1.refresh_from_db()
+        self.assertEqual(report1.released_at, saved_released_at)
+        self.assertIsNone(token1.revoked_at)
+
+        # --- Scenario 2: Payment BEFORE verification ---
+        visit2 = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L31-SIG-2",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        order2 = TestOrder.objects.create(
+            hospital_id=hospital_id,
+            patient=self.patient_a,
+            patient_visit=visit2,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        item2 = TestOrderItem.objects.create(
+            hospital_id=hospital_id,
+            test_order=order2,
+            diagnostic_test=self.test_a,
+            price_at_order=Decimal("500.00"),
+        )
+        report2 = DiagnosticReport.objects.create(
+            hospital_id=hospital_id,
+            test_order=order2,
+            report_number="DR-L31-PBV",
+            summary="Paid before verification",
+            status=DiagnosticReport.Status.DRAFT,
+        )
+        with accounting_rls_context(hospital_id):
+            inv2 = Invoice.objects.create(
+                hospital_id=hospital_id,
+                patient_id=self.patient_a.id,
+                patient_visit_id=visit2.id,
+                created_by_hospital_user_id=actor_uuid,
+                invoice_number=f"INV-L31-2-{uuid.uuid4().hex[:6]}",
+                subtotal=Decimal("500.00"),
+                discount=Decimal("0.00"),
+                total=Decimal("500.00"),
+                amount_paid=Decimal("0.00"),
+                status=InvoiceStatus.ISSUED,
+                issued_at=timezone.now(),
+            )
+            InvoiceItem.objects.create(
+                hospital_id=hospital_id,
+                invoice=inv2,
+                department_id=dept_uuid,
+                test_order_item_id=item2.id,
+                description="CBC 2",
+                quantity=1,
+                unit_price=Decimal("500.00"),
+                line_total=Decimal("500.00"),
+                status=InvoiceItemStatus.ACTIVE,
+            )
+
+        with self.captureOnCommitCallbacks(execute=True):
+            record_invoice_payment(
+                hospital_id=hospital_id,
+                invoice_id=inv2.id,
+                account_id=cash_account.id,
+                amount=Decimal("500.00"),
+                method=PaymentMethod.CASH,
+                received_by_hospital_user_id=actor_uuid,
+                idempotency_key=f"pay-l31-2-{uuid.uuid4().hex[:6]}",
+            )
+        submit_report_for_verification(report2)
+        verify_report(report2, actor_uuid)
+        report2.refresh_from_db()
+        self.assertIsNotNone(report2.released_at)
+
+    def test_l3_1_patient_history_with_diagnostic_report_and_tenant_isolation(self):
+        TestResult.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order_item=self.order_item_a,
+            parameter_name="Hemoglobin",
+            result_value="14.1",
+            unit="g/dL",
+            flag="normal",
+        )
+        report = DiagnosticReport.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=self.order_a,
+            report_number="DR-L31-HIST",
+            summary="Normal findings",
+            status=DiagnosticReport.Status.VERIFIED,
+            verified_at=timezone.now(),
+        )
+
+        self.client.force_authenticate(user=self.doctor_a)
+        res = self.client.get(
+            f"/api/diagnostic/test-orders/patient-history/?patient={self.patient_a.id}",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK, res.data)
+        self.assertEqual(res.data["patient_id"], str(self.patient_a.id))
+        self.assertEqual(len(res.data["orders"]), 1)
+        self.assertEqual(len(res.data["results"]), 1)
+        self.assertEqual([r["id"] for r in res.data["reports"]], [str(report.id)])
+
+        # Cross-hospital admin cannot see hospital A diagnostic history
+        self.client.force_authenticate(user=self.admin_b)
+        cross = self.client.get(
+            f"/api/diagnostic/test-orders/patient-history/?patient={self.patient_a.id}",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_b.id),
+        )
+        self.assertEqual(cross.status_code, status.HTTP_200_OK, cross.data)
+        self.assertEqual(cross.data["orders"], [])
+        self.assertEqual(cross.data["results"], [])
+        self.assertEqual(cross.data["reports"], [])
+
+    def test_l3_3_diagnostic_collect_and_result_atomic_rollback(self):
+        from unittest.mock import patch
+
+        headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        self.client.force_authenticate(user=self.lab_tech_a)
+
+        # 1. collect-sample rolls back completely if sync_test_order_status fails
+        with patch(
+            "apps.diagnostic.views.sync_test_order_status",
+            side_effect=RuntimeError("Simulated sync failure"),
+        ):
+            with self.assertRaises(RuntimeError):
+                self.client.post(
+                    f"/api/diagnostic/test-order-items/{self.order_item_a.id}/collect-sample/",
+                    **headers_a,
+                )
+        self.order_item_a.refresh_from_db()
+        self.order_a.refresh_from_db()
+        self.assertEqual(self.order_item_a.status, TestOrderItem.Status.ORDERED)
+        self.assertIsNone(self.order_item_a.sample_collected_at)
+        self.assertEqual(self.order_a.status, TestOrder.Status.PENDING)
+
+        # 2. TestResult create rolls back result + item status if sync_test_order_status fails
+        with patch(
+            "apps.diagnostic.views.sync_test_order_status",
+            side_effect=RuntimeError("Simulated sync failure"),
+        ):
+            with self.assertRaises(RuntimeError):
+                self.client.post(
+                    "/api/diagnostic/test-results/",
+                    {
+                        "hospital_id": str(self.hospital_a.id),
+                        "test_order_item": str(self.order_item_a.id),
+                        "parameter_name": "RBC",
+                        "result_value": "4.8",
+                        "unit": "M/uL",
+                        "flag": "normal",
+                    },
+                    format="json",
+                    **headers_a,
+                )
+        self.order_item_a.refresh_from_db()
+        self.assertEqual(self.order_item_a.status, TestOrderItem.Status.ORDERED)
+        self.assertEqual(TestResult.objects.filter(test_order_item=self.order_item_a).count(), 0)
+
+    def test_l3_5_test_result_blocked_on_verified_released_and_cancelled_orders(self):
+        from apps.accounting.models import Invoice, InvoiceItem, InvoiceStatus
+        from apps.accounting.rls import accounting_rls_context
+        from apps.diagnostic.services import issue_report_access_token, sync_report_release_for_order
+
+        headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        self.client.force_authenticate(user=self.lab_tech_a)
+
+        # Enter initial result and create/submit report
+        create_res = self.client.post(
+            "/api/diagnostic/test-results/",
+            {
+                "hospital_id": str(self.hospital_a.id),
+                "test_order_item": str(self.order_item_a.id),
+                "parameter_name": "WBC",
+                "result_value": "7.2",
+                "unit": "K/uL",
+                "flag": "normal",
+            },
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(create_res.status_code, status.HTTP_201_CREATED, create_res.data)
+        result_id = create_res.data["id"]
+
+        report = DiagnosticReport.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=self.order_a,
+            report_number=f"RPT-L35-IMM-{uuid.uuid4().hex[:6]}",
+            summary="Verified normal CBC",
+            status=DiagnosticReport.Status.DRAFT,
+        )
+        submit_res = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/submit-for-verification/",
+            **headers_a,
+        )
+        self.assertEqual(submit_res.status_code, status.HTTP_200_OK, submit_res.data)
+
+        # Doctor verifies report
+        self.client.force_authenticate(user=self.doctor_a)
+        verify_res = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/verify/",
+            **headers_a,
+        )
+        self.assertEqual(verify_res.status_code, status.HTTP_200_OK, verify_res.data)
+
+        # Paid invoice releases report
+        from django.db import transaction
+        from apps.accounting.models import InvoiceItemStatus
+
+        with transaction.atomic():
+            with accounting_rls_context(self.hospital_a.id):
+                inv = Invoice.objects.create(
+                    hospital_id=self.hospital_a.id,
+                    patient_id=self.patient_a.id,
+                    invoice_number=f"INV-L35-IMM-{uuid.uuid4().hex[:6]}",
+                    subtotal=Decimal("500.00"),
+                    discount=Decimal("0.00"),
+                    total=Decimal("500.00"),
+                    amount_paid=Decimal("500.00"),
+                    status=InvoiceStatus.PAID,
+                    issued_at=timezone.now(),
+                    created_by_hospital_user_id=uuid.uuid4(),
+                )
+                InvoiceItem.objects.create(
+                    hospital_id=self.hospital_a.id,
+                    invoice=inv,
+                    department_id=uuid.uuid4(),
+                    test_order_item_id=self.order_item_a.id,
+                    description="CBC",
+                    quantity=1,
+                    unit_price=Decimal("500.00"),
+                    line_total=Decimal("500.00"),
+                    status=InvoiceItemStatus.ACTIVE,
+                )
+        report = sync_report_release_for_order(self.order_a.id, self.hospital_a.id)
+        self.assertIsNotNone(report.released_at)
+        _, raw_token = issue_report_access_token(report)
+
+        # Lab tech cannot POST new result or PATCH existing result after verify/release
+        self.client.force_authenticate(user=self.lab_tech_a)
+        post_blocked = self.client.post(
+            "/api/diagnostic/test-results/",
+            {
+                "hospital_id": str(self.hospital_a.id),
+                "test_order_item": str(self.order_item_a.id),
+                "parameter_name": "Platelets",
+                "result_value": "999",
+                "unit": "K/uL",
+                "flag": "high",
+            },
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(post_blocked.status_code, status.HTTP_400_BAD_REQUEST, post_blocked.data)
+
+        patch_blocked = self.client.patch(
+            f"/api/diagnostic/test-results/{result_id}/",
+            {"result_value": "999.0"},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(patch_blocked.status_code, status.HTTP_400_BAD_REQUEST, patch_blocked.data)
+
+        # Public access endpoint still returns original verified value
+        self.client.force_authenticate(user=None)
+        pub = self.client.get(f"/api/diagnostic/report-access/{raw_token}/")
+        self.assertEqual(pub.status_code, status.HTTP_200_OK, pub.data)
+        self.assertEqual(pub.data["results"][0]["result_value"], "7.2")
+
+    def test_l3_5_cancelled_test_order_blocks_items_and_report_lifecycle(self):
+        headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        order = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+        )
+        TestOrderItem.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=order,
+            diagnostic_test=self.test_a,
+            price_at_order=self.test_a.price,
+        )
+        # Create a draft report before cancelling the order (no results entered)
+        report = DiagnosticReport.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=order,
+            report_number=f"RPT-L35-CXL-{uuid.uuid4().hex[:6]}",
+            summary="Pre-cancellation draft",
+            status=DiagnosticReport.Status.DRAFT,
+        )
+
+        self.client.force_authenticate(user=self.lab_tech_a)
+        cancel_res = self.client.post(
+            f"/api/diagnostic/test-orders/{order.id}/cancel/",
+            {"reason": "Patient withdrew request"},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(cancel_res.status_code, status.HTTP_200_OK, cancel_res.data)
+
+        # Report row is preserved for audit trail
+        self.assertTrue(DiagnosticReport.objects.filter(pk=report.pk).exists())
+
+        # Adding TestOrderItem to cancelled order blocked
+        add_item = self.client.post(
+            "/api/diagnostic/test-order-items/",
+            {
+                "hospital_id": str(self.hospital_a.id),
+                "test_order": str(order.id),
+                "diagnostic_test": str(self.test_a.id),
+            },
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(add_item.status_code, status.HTTP_400_BAD_REQUEST, add_item.data)
+
+        # Updating and submitting existing report blocked
+        patch_rpt = self.client.patch(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/",
+            {"summary": "Tampered after cancel"},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(patch_rpt.status_code, status.HTTP_400_BAD_REQUEST, patch_rpt.data)
+
+        submit_rpt = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/submit-for-verification/",
+            **headers_a,
+        )
+        self.assertEqual(submit_rpt.status_code, status.HTTP_400_BAD_REQUEST, submit_rpt.data)
+
+        # Force report to READY_FOR_VERIFICATION directly to verify verify/reject also block cancelled orders
+        DiagnosticReport.objects.filter(pk=report.pk).update(
+            status=DiagnosticReport.Status.READY_FOR_VERIFICATION
+        )
+        self.client.force_authenticate(user=self.doctor_a)
+        verify_rpt = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/verify/",
+            **headers_a,
+        )
+        self.assertEqual(verify_rpt.status_code, status.HTTP_400_BAD_REQUEST, verify_rpt.data)
+
+        reject_rpt = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/reject/",
+            {"reason": "Should be blocked"},
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(reject_rpt.status_code, status.HTTP_400_BAD_REQUEST, reject_rpt.data)
+
+        # Creating a brand-new report on a cancelled order is also blocked
+        self.client.force_authenticate(user=self.lab_tech_a)
+        order2 = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+            status=TestOrder.Status.CANCELLED,
+        )
+        new_rpt = self.client.post(
+            "/api/diagnostic/diagnostic-reports/",
+            {
+                "hospital_id": str(self.hospital_a.id),
+                "test_order": str(order2.id),
+                "report_number": f"RPT-L35-NEW-{uuid.uuid4().hex[:6]}",
+                "summary": "Illegal post-cancel report",
+            },
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(new_rpt.status_code, status.HTTP_400_BAD_REQUEST, new_rpt.data)
+
+    def test_l3_5_submit_for_verification_restricts_receptionist_and_doctor(self):
+        headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        report = DiagnosticReport.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=self.order_a,
+            report_number=f"RPT-L35-RBAC-{uuid.uuid4().hex[:6]}",
+            summary="Draft awaiting lab submission",
+            status=DiagnosticReport.Status.DRAFT,
+        )
+        for user in (self.receptionist_a, self.doctor_a):
+            self.client.force_authenticate(user=user)
+            res = self.client.post(
+                f"/api/diagnostic/diagnostic-reports/{report.id}/submit-for-verification/",
+                **headers_a,
+            )
+            self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN, res.data)
+
+        self.client.force_authenticate(user=self.lab_tech_a)
+        ok_res = self.client.post(
+            f"/api/diagnostic/diagnostic-reports/{report.id}/submit-for-verification/",
+            **headers_a,
+        )
+        self.assertEqual(ok_res.status_code, status.HTTP_200_OK, ok_res.data)
+
+    def test_l3_5_patient_history_rejects_invalid_uuid(self):
+        self.client.force_authenticate(user=self.lab_tech_a)
+        res = self.client.get(
+            "/api/diagnostic/test-orders/patient-history/?patient=not-a-valid-uuid",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST, res.data)
+        self.assertIn("patient", res.data)
+
+    def test_l3_5_voided_invoice_cannot_release_report(self):
+        from apps.accounting.models import Invoice, InvoiceItem, InvoiceItemStatus, InvoiceStatus
+        from apps.accounting.rls import accounting_rls_context
+        from apps.diagnostic.services import sync_report_release_for_order
+
+        report = DiagnosticReport.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=self.order_a,
+            report_number=f"RPT-L35-VOID-{uuid.uuid4().hex[:6]}",
+            summary="Verified but invoice voided",
+            status=DiagnosticReport.Status.VERIFIED,
+        )
+        from django.db import transaction
+
+        with transaction.atomic():
+            with accounting_rls_context(self.hospital_a.id):
+                inv = Invoice.objects.create(
+                    hospital_id=self.hospital_a.id,
+                    patient_id=self.patient_a.id,
+                    invoice_number=f"INV-L35-VOID-{uuid.uuid4().hex[:6]}",
+                    subtotal=Decimal("500.00"),
+                    discount=Decimal("0.00"),
+                    total=Decimal("500.00"),
+                    amount_paid=Decimal("0.00"),
+                    status=InvoiceStatus.VOIDED,
+                    issued_at=timezone.now(),
+                    created_by_hospital_user_id=uuid.uuid4(),
+                )
+                # Even if an InvoiceItem row remained ACTIVE on a voided invoice, release must stay blocked
+                InvoiceItem.objects.create(
+                    hospital_id=self.hospital_a.id,
+                    invoice=inv,
+                    department_id=uuid.uuid4(),
+                    test_order_item_id=self.order_item_a.id,
+                    description="CBC",
+                    quantity=1,
+                    unit_price=Decimal("500.00"),
+                    line_total=Decimal("500.00"),
+                    status=InvoiceItemStatus.ACTIVE,
+                )
+
+        updated = sync_report_release_for_order(self.order_a.id, self.hospital_a.id)
+        self.assertIsNone(updated.released_at)
+
+    def test_l3_7_order_item_and_order_immutable_after_verify_release_or_cancel(self):
+        from django.db import transaction
+        from apps.accounting.models import Invoice, InvoiceItem, InvoiceItemStatus, InvoiceStatus
+        from apps.accounting.rls import accounting_rls_context
+        from apps.diagnostic.services import sync_report_release_for_order
+
+        headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        # Create second catalog test for FK-swap attempt
+        test_alt = DiagnosticTest.objects.create(
+            hospital_id=self.hospital_a.id,
+            category=self.category_a,
+            test_code=f"ALT-{uuid.uuid4().hex[:5]}",
+            name="Alternate Panel",
+            sample_type="blood",
+            price=Decimal("999.00"),
+            turnaround_hours=12,
+        )
+        # Verify + release report on order_a
+        report = DiagnosticReport.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=self.order_a,
+            report_number=f"RPT-L37-IMM-{uuid.uuid4().hex[:6]}",
+            summary="Verified & released",
+            status=DiagnosticReport.Status.VERIFIED,
+            verified_at=timezone.now(),
+        )
+        with transaction.atomic():
+            with accounting_rls_context(self.hospital_a.id):
+                inv = Invoice.objects.create(
+                    hospital_id=self.hospital_a.id,
+                    patient_id=self.patient_a.id,
+                    invoice_number=f"INV-L37-IMM-{uuid.uuid4().hex[:6]}",
+                    subtotal=Decimal("500.00"),
+                    discount=Decimal("0.00"),
+                    total=Decimal("500.00"),
+                    amount_paid=Decimal("500.00"),
+                    status=InvoiceStatus.PAID,
+                    issued_at=timezone.now(),
+                    created_by_hospital_user_id=uuid.uuid4(),
+                )
+                InvoiceItem.objects.create(
+                    hospital_id=self.hospital_a.id,
+                    invoice=inv,
+                    department_id=uuid.uuid4(),
+                    test_order_item_id=self.order_item_a.id,
+                    description="CBC",
+                    quantity=1,
+                    unit_price=Decimal("500.00"),
+                    line_total=Decimal("500.00"),
+                    status=InvoiceItemStatus.ACTIVE,
+                )
+        report = sync_report_release_for_order(self.order_a.id, self.hospital_a.id)
+        self.assertIsNotNone(report.released_at)
+
+        self.client.force_authenticate(user=self.lab_tech_a)
+        # Non-status PATCHes on TestOrderItem must ALL return 400
+        for payload in (
+            {"diagnostic_test": str(test_alt.id)},
+            {"diagnostic_test": None, "manual_test_name": "Tampered Test", "manual_test_details": "Fake"},
+            {"price_at_order": "0.01"},
+        ):
+            res = self.client.patch(
+                f"/api/diagnostic/test-order-items/{self.order_item_a.id}/",
+                payload,
+                format="json",
+                **headers_a,
+            )
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST, (payload, res.data))
+
+        self.order_item_a.refresh_from_db()
+        self.assertEqual(self.order_item_a.diagnostic_test_id, self.test_a.id)
+        self.assertEqual(self.order_item_a.manual_test_name, "")
+
+        # Adding new item to an order whose report is VERIFIED (even if order status is processing) blocked
+        unpaid_order = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+            status=TestOrder.Status.PROCESSING,
+        )
+        DiagnosticReport.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=unpaid_order,
+            report_number=f"RPT-L37-VER-{uuid.uuid4().hex[:6]}",
+            summary="Verified but unpaid",
+            status=DiagnosticReport.Status.VERIFIED,
+            verified_at=timezone.now(),
+        )
+        add_blocked = self.client.post(
+            "/api/diagnostic/test-order-items/",
+            {
+                "hospital_id": str(self.hospital_a.id),
+                "test_order": str(unpaid_order.id),
+                "diagnostic_test": str(self.test_a.id),
+            },
+            format="json",
+            **headers_a,
+        )
+        self.assertEqual(add_blocked.status_code, status.HTTP_400_BAD_REQUEST, add_blocked.data)
+
+        # Non-status PATCH on cancelled TestOrder and its item blocked
+        cancelled_order = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            source_type=TestOrder.SourceType.SELF_REQUEST,
+            status=TestOrder.Status.CANCELLED,
+        )
+        cancelled_item = TestOrderItem.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=cancelled_order,
+            diagnostic_test=self.test_a,
+            price_at_order=self.test_a.price,
+            status=TestOrderItem.Status.CANCELLED,
+        )
+        self.assertEqual(
+            self.client.patch(
+                f"/api/diagnostic/test-orders/{cancelled_order.id}/",
+                {"external_doctor_name": "Tampered"},
+                format="json",
+                **headers_a,
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.patch(
+                f"/api/diagnostic/test-order-items/{cancelled_item.id}/",
+                {"manual_test_details": "Tampered"},
+                format="json",
+                **headers_a,
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_l3_7_invalid_hospital_uuid_returns_400(self):
+        self.client.force_authenticate(user=self.lab_tech_a)
+        res_hdr = self.client.get(
+            "/api/diagnostic/test-orders/",
+            HTTP_X_HOSPITAL_ID="not-a-uuid",
+        )
+        self.assertEqual(res_hdr.status_code, status.HTTP_400_BAD_REQUEST, res_hdr.data)
+        self.assertIn("hospital_id", res_hdr.data)
+
+        res_q = self.client.get("/api/diagnostic/test-orders/?hospital_id=also-bad")
+        self.assertEqual(res_q.status_code, status.HTTP_400_BAD_REQUEST, res_q.data)
+        self.assertIn("hospital_id", res_q.data)
+
+    def test_l3_7_accountant_blocked_from_clinical_diagnostic_reads(self):
+        accountant_a = self._create_employee(
+            email="acct_diag_l37@example.com",
+            phone="+8801733333399",
+            hospital=self.hospital_a,
+            role=EmployeeRole.ACCOUNTANT,
+        )
+        headers_a = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        self.client.force_authenticate(user=accountant_a)
+
+        # Billing-needed TestOrder list remains allowed
+        self.assertEqual(
+            self.client.get("/api/diagnostic/test-orders/", **headers_a).status_code,
+            status.HTTP_200_OK,
+        )
+        # Clinical results, reports, and patient-history are forbidden
+        for path in (
+            "/api/diagnostic/test-results/",
+            "/api/diagnostic/diagnostic-reports/",
+            f"/api/diagnostic/test-orders/patient-history/?patient={self.patient_a.id}",
+        ):
+            res = self.client.get(path, **headers_a)
+            self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN, (path, res.data))

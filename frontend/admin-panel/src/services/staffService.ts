@@ -67,7 +67,10 @@ async function staffFetch<T>(url: string, init?: RequestInit, hospitalId?: strin
       ...init,
       headers,
     });
-  } catch {
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw err;
+    }
     throw new StaffServiceError('Network error while communicating with the server.');
   }
 

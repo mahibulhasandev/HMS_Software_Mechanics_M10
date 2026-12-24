@@ -43,6 +43,7 @@ class PlatformHospitalViewSet(viewsets.ModelViewSet):
     serializer_class = PlatformHospitalSerializer
     authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsPlatformSuperAdmin]
+    http_method_names = ["get", "post", "put", "patch", "head", "options"]
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
     filterset_fields = ["status", "timezone"]
     search_fields = ["name", "registration_number", "email", "phone"]

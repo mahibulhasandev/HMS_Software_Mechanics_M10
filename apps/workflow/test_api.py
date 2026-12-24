@@ -423,3 +423,78 @@ class ManagementWorkflowHTTPAPITests(APITestCase):
         self.assertEqual(fail_res.status_code, status.HTTP_200_OK)
         self.assertEqual(len(fail_res.data), 1)
         self.assertEqual(fail_res.data[0]["id"], str(evt_a.id))
+
+    def test_l4_1_retry_unsupported_event_returns_400_and_remains_failed(self):
+        visit, wf = self._create_visit_with_workflow("retry-unsup")
+        evt = WorkflowEvent.objects.create(
+            hospital=self.hospital_a,
+            workflow=wf,
+            event_type="consultation.completed",
+            idempotency_key=f"consultation.completed:unsup-{visit.id}",
+            source_department=DepartmentType.CLINICAL,
+            payload={"patient_visit_id": str(visit.id)},
+            status=WorkflowEvent.Status.FAILED,
+            attempts=1,
+            last_error="Upstream error",
+        )
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        self.client.force_authenticate(user=self.admin_user_a)
+        res = self.client.post(f"/api/workflow/events/{evt.id}/retry/", **headers)
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST, res.data)
+        evt.refresh_from_db()
+        self.assertEqual(evt.status, WorkflowEvent.Status.FAILED)
+
+    def test_l4_1_cancel_visit_blocks_in_progress_consultation_and_sets_cancelled_at(self):
+        from decimal import Decimal
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from apps.clinic.models import Consultation
+        from apps.doctors.models import Doctor, DoctorDepartment
+
+        doc_dept = DoctorDepartment.objects.create(hospital=self.hospital_a, name="Canc Dept")
+        doctor = Doctor.objects.create(
+            hospital=self.hospital_a,
+            department=doc_dept,
+            employee=self.doc_emp_a,
+            doctor_code="D-CANC-L41",
+            first_name="Dr",
+            last_name="Canc",
+            consultation_fee=Decimal("300.00"),
+        )
+        visit_ip, wf_ip = self._create_visit_with_workflow("canc-ip")
+        Consultation.objects.create(
+            hospital=self.hospital_a,
+            doctor=doctor,
+            patient_visit=visit_ip,
+            status=Consultation.Status.IN_PROGRESS,
+        )
+        with self.assertRaises(DjangoValidationError):
+            WorkflowOrchestrator.cancel_visit(
+                visit_ip.id,
+                actor_user=self.admin_user_a,
+                actor_employee=self.admin_emp_a,
+                reason="Should fail while in progress",
+            )
+        visit_ip.refresh_from_db()
+        wf_ip.refresh_from_db()
+        self.assertNotEqual(visit_ip.status, PatientVisit.Status.CANCELLED)
+        self.assertIsNone(wf_ip.cancelled_at)
+
+        # Cancellable visit sets workflow.cancelled_at and exposes it in API response
+        visit_ok, wf_ok = self._create_visit_with_workflow("canc-ok")
+        WorkflowOrchestrator.cancel_visit(
+            visit_ok.id,
+            actor_user=self.admin_user_a,
+            actor_employee=self.admin_emp_a,
+            reason="Patient left before consult",
+        )
+        wf_ok.refresh_from_db()
+        self.assertEqual(wf_ok.status, WorkflowInstance.Status.CANCELLED)
+        self.assertIsNotNone(wf_ok.cancelled_at)
+
+        self.client.force_authenticate(user=self.admin_user_a)
+        detail = self.client.get(
+            f"/api/workflow/visits/{visit_ok.id}/",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(detail.status_code, status.HTTP_200_OK, detail.data)
+        self.assertIsNotNone(detail.data["cancelled_at"])

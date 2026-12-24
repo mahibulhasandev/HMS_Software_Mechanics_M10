@@ -220,6 +220,21 @@ class AccountingInvoiceAndChargeServiceTests(TestCase):
         )
         self.assertNotEqual(inv1.id, inv2.id)
 
+        # Attach an active line item so inv1 can be issued (empty 0-item draft invoices are rejected)
+        from apps.accounting.models import InvoiceItemStatus
+        from apps.accounting.rls import accounting_rls_context
+        with accounting_rls_context(self.hospital_a.id):
+            InvoiceItem.objects.create(
+                hospital_id=self.hospital_a.id,
+                invoice=inv1,
+                department_id=self.dept_clinical.id,
+                description="Consultation fee",
+                quantity=1,
+                unit_price=Decimal("100.00"),
+                line_total=Decimal("100.00"),
+                status=InvoiceItemStatus.ACTIVE,
+            )
+
         # Issue invoice makes it immutable to draft editing
         issue_invoice(invoice_id=inv1.id, hospital_id=self.hospital_a.id)
         inv1.refresh_from_db()
@@ -588,13 +603,28 @@ class AccountingInvoiceAndChargeServiceTests(TestCase):
             status=TestOrderItem.Status.ORDERED,
         )
 
-        # Issue invoice -> total stays 0.00, diagnostic posting rejected
+        # Attach an active line item before issuing (empty 0-item draft invoices are rejected)
+        from apps.accounting.models import InvoiceItemStatus
+        from apps.accounting.rls import accounting_rls_context
+        with accounting_rls_context(self.hospital_a.id):
+            InvoiceItem.objects.create(
+                hospital_id=self.hospital_a.id,
+                invoice=inv,
+                department_id=self.dept_clinical.id,
+                description="Initial clinical fee",
+                quantity=1,
+                unit_price=Decimal("100.00"),
+                line_total=Decimal("100.00"),
+                status=InvoiceItemStatus.ACTIVE,
+            )
+
+        # Issue invoice -> total becomes 100.00, diagnostic posting rejected
         issue_invoice(invoice_id=inv.id, hospital_id=self.hospital_a.id)
         with self.assertRaises(ValidationError):
             post_test_order_to_invoice(test_order=order, invoice_id=inv.id, department_id=self.dept_diag.id)
         inv.refresh_from_db()
-        self.assertEqual(inv.total, Decimal("0.00"))
-        self.assertEqual(inv.items.count(), 0)
+        self.assertEqual(inv.total, Decimal("100.00"))
+        self.assertEqual(inv.items.count(), 1)
 
         # Mark PAID -> diagnostic posting also rejected
         inv.status = InvoiceStatus.PAID
@@ -602,8 +632,8 @@ class AccountingInvoiceAndChargeServiceTests(TestCase):
         with self.assertRaises(ValidationError):
             attach_test_order_to_invoice(order, inv.id, self.dept_diag.id)
         inv.refresh_from_db()
-        self.assertEqual(inv.total, Decimal("0.00"))
-        self.assertEqual(inv.items.count(), 0)
+        self.assertEqual(inv.total, Decimal("100.00"))
+        self.assertEqual(inv.items.count(), 1)
 
         # Explicit supplementary DRAFT invoice accepts the diagnostic charge
         supp_inv = create_visit_invoice(
@@ -617,6 +647,163 @@ class AccountingInvoiceAndChargeServiceTests(TestCase):
         )
         self.assertEqual(len(items), 1)
         self.assertEqual(updated_supp.total, Decimal("350.00"))
+
+    def test_l4_1_zero_total_invoice_policy_and_pharmacy_discount_propagation(self):
+        from apps.accounting.models import InvoiceItemStatus
+        from apps.accounting.rls import accounting_rls_context
+        from apps.accounting.services import _is_visit_billing_settled
+        from apps.workflow.models import WorkflowInstance, WorkflowTask
+        from apps.workflow.services import WorkflowOrchestrator
+
+        # 1. Empty 0-item DRAFT invoice cannot be issued
+        empty_visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L41-EMPTY",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        empty_inv = create_visit_invoice(
+            hospital_id=self.hospital_a.id,
+            patient_visit_id=empty_visit.id,
+            created_by_hospital_user_id=self.doc_emp.id,
+        )
+        with self.assertRaises(ValidationError):
+            issue_invoice(invoice_id=empty_inv.id, hospital_id=self.hospital_a.id)
+        empty_inv.refresh_from_db()
+        self.assertEqual(empty_inv.status, InvoiceStatus.DRAFT)
+
+        # 2. 100%-discounted zero-total invoice WITH active item settles directly to PAID
+        #    and completes BILLING_SETTLEMENT task so checkout is not blocked
+        free_visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L41-FREE",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        wf = WorkflowOrchestrator.ensure_workflow_for_visit(free_visit)
+        billing_task, _ = WorkflowOrchestrator.create_task(
+            workflow=wf,
+            department_type=DepartmentType.ACCOUNTING,
+            task_type=WorkflowTask.TaskType.BILLING_SETTLEMENT,
+            idempotency_key=f"billing_settlement:{free_visit.id}",
+            title="Billing Settlement",
+            is_required=True,
+            initial_status=WorkflowTask.Status.READY,
+        )
+        free_inv = create_visit_invoice(
+            hospital_id=self.hospital_a.id,
+            patient_visit_id=free_visit.id,
+            created_by_hospital_user_id=self.doc_emp.id,
+        )
+        with accounting_rls_context(self.hospital_a.id):
+            InvoiceItem.objects.create(
+                hospital_id=self.hospital_a.id,
+                invoice=free_inv,
+                department_id=self.dept_clinical.id,
+                description="Waived consult",
+                quantity=1,
+                unit_price=Decimal("200.00"),
+                line_total=Decimal("200.00"),
+                status=InvoiceItemStatus.ACTIVE,
+            )
+        update_draft_invoice_discount(
+            invoice_id=free_inv.id,
+            hospital_id=self.hospital_a.id,
+            discount=Decimal("200.00"),
+        )
+        issued_free = issue_invoice(invoice_id=free_inv.id, hospital_id=self.hospital_a.id)
+        self.assertEqual(issued_free.status, InvoiceStatus.PAID)
+        self.assertEqual(issued_free.total, Decimal("0.00"))
+        with accounting_rls_context(self.hospital_a.id):
+            self.assertTrue(_is_visit_billing_settled(self.hospital_a.id, free_visit.id))
+        billing_task.refresh_from_db()
+        self.assertEqual(billing_task.status, WorkflowTask.Status.COMPLETED)
+
+        # 3. MedicineSale.discount propagates accurately to Invoice
+        disc_visit = PatientVisit.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient_a,
+            visit_number="VIS-L41-DISC",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        disc_cons = Consultation.objects.create(
+            hospital=self.hospital_a,
+            doctor=self.doctor,
+            patient_visit=disc_visit,
+            status=Consultation.Status.COMPLETED,
+        )
+        disc_rx = Prescription.objects.create(hospital=self.hospital_a, consultation=disc_cons)
+        disc_sale = MedicineSale.objects.create(
+            hospital=self.hospital_a,
+            prescription=disc_rx,
+            patient=self.patient_a,
+            sale_number="SALE-L41-DISC-1",
+            sale_date=timezone.now(),
+            subtotal=Decimal("50.00"),
+            discount=Decimal("10.00"),
+            total_amount=Decimal("40.00"),
+            status=MedicineSale.Status.COMPLETED,
+        )
+        MedicineSaleItem.objects.create(
+            hospital=self.hospital_a,
+            sale=disc_sale,
+            batch=self.batch,
+            quantity=20,
+            unit_price=Decimal("2.50"),
+            total_price=Decimal("50.00"),
+        )
+        disc_inv = create_visit_invoice(
+            hospital_id=self.hospital_a.id,
+            patient_visit_id=disc_visit.id,
+            created_by_hospital_user_id=self.doc_emp.id,
+        )
+        updated_inv, _ = post_medicine_sale_to_invoice(
+            medicine_sale_id=disc_sale.id,
+            invoice_id=disc_inv.id,
+            department_id=self.dept_pharm.id,
+        )
+        self.assertEqual(updated_inv.subtotal, Decimal("50.00"))
+        self.assertEqual(updated_inv.discount, Decimal("10.00"))
+        self.assertEqual(updated_inv.total, Decimal("40.00"))
+
+        # 4. Excessive discount > sale items subtotal is rejected
+        bad_sale = MedicineSale.objects.create(
+            hospital=self.hospital_a,
+            prescription=disc_rx,
+            patient=self.patient_a,
+            sale_number="SALE-L41-DISC-BAD",
+            sale_date=timezone.now(),
+            subtotal=Decimal("25.00"),
+            discount=Decimal("30.00"),
+            total_amount=Decimal("0.00"),
+            status=MedicineSale.Status.COMPLETED,
+        )
+        MedicineSaleItem.objects.create(
+            hospital=self.hospital_a,
+            sale=bad_sale,
+            batch=self.batch,
+            quantity=10,
+            unit_price=Decimal("2.50"),
+            total_price=Decimal("25.00"),
+        )
+        bad_inv = create_visit_invoice(
+            hospital_id=self.hospital_a.id,
+            patient_visit_id=disc_visit.id,
+            created_by_hospital_user_id=self.doc_emp.id,
+            allow_multiple=True,
+        )
+        with self.assertRaises(ValidationError):
+            post_medicine_sale_to_invoice(
+                medicine_sale_id=bad_sale.id,
+                invoice_id=bad_inv.id,
+                department_id=self.dept_pharm.id,
+            )
 
     def test_f2_walkin_consultation_duplicate_rejected_across_same_and_different_invoices(self):
         walkin_cons = Consultation.objects.create(

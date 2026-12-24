@@ -1,5 +1,7 @@
+import uuid
 from datetime import datetime, time, timedelta
 
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.db.models import ProtectedError, Q
 from django.utils import timezone
@@ -41,9 +43,12 @@ from .serializers import (
     TestResultSerializer,
 )
 from .services import (
+    _ensure_items_cancellable,
     attach_test_order_to_invoice,
+    cancel_test_order,
     issue_report_access_token,
     record_report_delivery,
+    reject_report,
     resolve_report_access_token,
     submit_report_for_verification,
     sync_test_order_status,
@@ -159,6 +164,7 @@ class TestOrderViewSet(BaseDiagnosticViewSet):
         "patient", "patient_visit", "internal_prescription"
     ).prefetch_related("items", "items__diagnostic_test").all()
     serializer_class = TestOrderSerializer
+    http_method_names = ["get", "post", "put", "patch", "head", "options"]
     filterset_fields = ["hospital_id", "patient", "patient_visit", "source_type", "status"]
     search_fields = ["id", "patient__patient_number", "patient__phone", "status"]
 
@@ -216,8 +222,9 @@ class TestOrderViewSet(BaseDiagnosticViewSet):
                 invoice_id=invoice_id,
                 department_id=department_id,
             )
-        except Exception as exc:
-            raise ValidationError({"detail": str(exc)})
+        except (DjangoValidationError, ValueError) as exc:
+            detail = exc.message_dict if hasattr(exc, "message_dict") else {"detail": str(exc)}
+            raise ValidationError(detail)
         return Response({
             "invoice_id": str(invoice.id),
             "invoice_number": invoice.invoice_number,
@@ -347,30 +354,84 @@ class TestOrderViewSet(BaseDiagnosticViewSet):
         )
 
     def perform_update(self, serializer):
-        hospital_id = serializer.instance.hospital_id
+        instance = serializer.instance
+        hospital_id = instance.hospital_id
         self._ensure_hospital_access(hospital_id)
+        if (
+            "hospital_id" in serializer.validated_data
+            and str(serializer.validated_data["hospital_id"]) != str(hospital_id)
+        ):
+            raise ValidationError({"hospital_id": "Hospital cannot be changed for an existing test order."})
         with transaction.atomic():
-            if serializer.instance.patient_visit_id:
+            if instance.patient_visit_id:
                 from apps.workflow.models import WorkflowInstance
 
                 WorkflowInstance.objects.select_for_update().filter(
-                    patient_visit_id=serializer.instance.patient_visit_id
+                    patient_visit_id=instance.patient_visit_id
                 ).first()
-                PatientVisit.objects.select_for_update().get(pk=serializer.instance.patient_visit_id)
-            old_status = serializer.instance.status
-            order = serializer.save()
+                PatientVisit.objects.select_for_update().get(pk=instance.patient_visit_id)
+            locked_order = TestOrder.objects.select_for_update().get(
+                pk=instance.pk,
+                hospital_id=hospital_id,
+            )
+            report = (
+                DiagnosticReport.objects.select_for_update()
+                .filter(test_order_id=locked_order.id, hospital_id=hospital_id)
+                .first()
+            )
+            if locked_order.status in (TestOrder.Status.CANCELLED, TestOrder.Status.COMPLETED):
+                raise ValidationError({
+                    "status": f"Cannot modify a {locked_order.status} diagnostic test order."
+                })
+            if report is not None and (
+                report.status == DiagnosticReport.Status.VERIFIED
+                or report.released_at is not None
+            ):
+                raise ValidationError({
+                    "report": "Cannot modify a test order after its diagnostic report has been verified or released."
+                })
+            old_status = locked_order.status
+            serializer.instance = locked_order
+            order = serializer.save(hospital_id=hospital_id)
             if order.status != old_status:
                 from apps.workflow.integrations import on_diagnostic_order_status_changed
 
                 on_diagnostic_order_status_changed(order)
+
+    @action(detail=True, methods=["post"], url_path="cancel")
+    def cancel(self, request, pk=None):
+        order = self.get_object()
+        self._ensure_hospital_access(order.hospital_id)
+        raw_reason = request.data.get("reason")
+        if not isinstance(raw_reason, str) or not raw_reason.strip():
+            raise ValidationError({"reason": "Cancellation reason must be a non-empty string."})
+        reason = raw_reason.strip()
+
+        actor_employee = getattr(request, "active_employee", None) or get_active_employee_for_hospital(
+            request.user, order.hospital_id
+        )
+        updated_order = cancel_test_order(
+            order.id,
+            order.hospital_id,
+            reason=reason,
+            actor_user=request.user,
+            actor_employee=actor_employee,
+            processed_by_hospital_user_id=get_hospital_user_id(request.user, order.hospital_id),
+        )
+        updated_order = self.get_queryset().get(pk=updated_order.pk)
+        return Response(self.get_serializer(updated_order).data, status=status.HTTP_200_OK)
 
     @action(detail=False, methods=["get"], url_path="patient-history")
     def patient_history(self, request):
         patient_id = request.query_params.get("patient") or request.query_params.get("patient_id")
         if not patient_id:
             raise ValidationError({"patient": "Patient ID is required."})
+        try:
+            patient_uuid = uuid.UUID(str(patient_id))
+        except (ValueError, TypeError, AttributeError):
+            raise ValidationError({"patient": "Invalid patient UUID."})
 
-        orders_qs = self.get_queryset().filter(patient_id=patient_id).order_by("-created_at")
+        orders_qs = self.get_queryset().filter(patient_id=patient_uuid).order_by("-created_at")
         order_ids = list(orders_qs.values_list("id", flat=True))
 
         results_qs = (
@@ -382,7 +443,7 @@ class TestOrderViewSet(BaseDiagnosticViewSet):
             allowed_hospitals = set(orders_qs.values_list("hospital_id", flat=True))
             results_qs = results_qs.filter(hospital_id__in=allowed_hospitals)
 
-        reports_qs = DiagnosticReport.objects.filter(test_order_id__in=order_ids).order_by("-created_at")
+        reports_qs = DiagnosticReport.objects.filter(test_order_id__in=order_ids).order_by("-verified_at", "-id")
         if not request.user.is_superuser:
             allowed_hospitals = set(orders_qs.values_list("hospital_id", flat=True))
             reports_qs = reports_qs.filter(hospital_id__in=allowed_hospitals)
@@ -436,13 +497,67 @@ class TestOrderItemViewSet(BaseDiagnosticViewSet):
         "test_order", "diagnostic_test"
     ).all()
     serializer_class = TestOrderItemSerializer
+    http_method_names = ["get", "post", "put", "patch", "head", "options"]
     filterset_fields = ["hospital_id", "test_order", "diagnostic_test", "status"]
     search_fields = ["status", "diagnostic_test__name", "diagnostic_test__test_code"]
+
+    def perform_create(self, serializer):
+        hospital_id = serializer.validated_data.get("hospital_id")
+        if not hospital_id:
+            raise ValidationError({"hospital_id": "Hospital ID is required."})
+        self._ensure_hospital_access(hospital_id)
+        test_order = serializer.validated_data.get("test_order")
+        with transaction.atomic():
+            if test_order is not None:
+                visit_id = (
+                    TestOrder.objects.filter(pk=test_order.pk, hospital_id=hospital_id)
+                    .values_list("patient_visit_id", flat=True)
+                    .first()
+                )
+                if visit_id:
+                    from apps.workflow.models import WorkflowInstance
+
+                    WorkflowInstance.objects.select_for_update().filter(
+                        patient_visit_id=visit_id
+                    ).first()
+                    PatientVisit.objects.select_for_update().get(pk=visit_id)
+
+                order = TestOrder.objects.select_for_update().get(
+                    pk=test_order.pk,
+                    hospital_id=hospital_id,
+                )
+                report = (
+                    DiagnosticReport.objects.select_for_update()
+                    .filter(test_order_id=order.id, hospital_id=hospital_id)
+                    .first()
+                )
+                if order.status in (TestOrder.Status.CANCELLED, TestOrder.Status.COMPLETED):
+                    raise ValidationError({
+                        "test_order": f"Cannot add items to a {order.status} diagnostic test order."
+                    })
+                if report is not None and (
+                    report.status == DiagnosticReport.Status.VERIFIED
+                    or report.released_at is not None
+                ):
+                    raise ValidationError({
+                        "report": "Cannot add items after the diagnostic report has been verified or released."
+                    })
+            serializer.save()
 
     def perform_update(self, serializer):
         instance = serializer.instance
         hospital_id = instance.hospital_id
         self._ensure_hospital_access(hospital_id)
+        if (
+            "hospital_id" in serializer.validated_data
+            and str(serializer.validated_data["hospital_id"]) != str(hospital_id)
+        ):
+            raise ValidationError({"hospital_id": "Hospital cannot be changed for an existing order item."})
+        if (
+            "test_order" in serializer.validated_data
+            and serializer.validated_data["test_order"].pk != instance.test_order_id
+        ):
+            raise ValidationError({"test_order": "Test order cannot be changed for an existing order item."})
 
         with transaction.atomic():
             visit_id = instance.test_order.patient_visit_id
@@ -461,13 +576,29 @@ class TestOrderItemViewSet(BaseDiagnosticViewSet):
             locked_item = TestOrderItem.objects.select_for_update(of=("self",)).select_related(
                 "test_order", "diagnostic_test"
             ).get(pk=instance.pk, hospital_id=hospital_id)
+            report = (
+                DiagnosticReport.objects.select_for_update()
+                .filter(test_order_id=order.id, hospital_id=hospital_id)
+                .first()
+            )
             serializer.instance = locked_item
 
             old_status = locked_item.status
             new_status = serializer.validated_data.get("status", old_status)
-            if order.status == TestOrder.Status.CANCELLED and new_status != old_status:
+            if order.status in (TestOrder.Status.CANCELLED, TestOrder.Status.COMPLETED):
                 raise ValidationError({
-                    "status": "Items in a cancelled test order cannot be processed."
+                    "status": f"Items in a {order.status} test order cannot be modified."
+                })
+            if locked_item.status in (TestOrderItem.Status.CANCELLED, TestOrderItem.Status.COMPLETED):
+                raise ValidationError({
+                    "status": f"Cannot modify a {locked_item.status} diagnostic test order item."
+                })
+            if report is not None and (
+                report.status == DiagnosticReport.Status.VERIFIED
+                or report.released_at is not None
+            ):
+                raise ValidationError({
+                    "report": "Cannot modify test order items after the diagnostic report has been verified or released."
                 })
             transitions = {
                 TestOrderItem.Status.ORDERED: {
@@ -492,6 +623,9 @@ class TestOrderItemViewSet(BaseDiagnosticViewSet):
                     "status": f"Cannot change item status from '{old_status}' to '{new_status}'."
                 })
 
+            if new_status == TestOrderItem.Status.CANCELLED and old_status != TestOrderItem.Status.CANCELLED:
+                _ensure_items_cancellable(order, [locked_item])
+
             update_kwargs = {}
             if new_status != old_status:
                 update_kwargs["processed_by_hospital_user_id"] = get_hospital_user_id(
@@ -503,37 +637,64 @@ class TestOrderItemViewSet(BaseDiagnosticViewSet):
 
     @action(detail=True, methods=["post"], url_path="collect-sample")
     def collect_sample(self, request, pk=None):
-        item = self.get_object()
-        self._ensure_hospital_access(item.hospital_id)
-        if item.test_order.status == TestOrder.Status.CANCELLED:
-            raise ValidationError({
-                "test_order": "Cannot collect sample for an item belonging to a cancelled order."
-            })
-        if item.status in {
-            TestOrderItem.Status.PROCESSING,
-            TestOrderItem.Status.CANCELLED,
-            TestOrderItem.Status.COMPLETED,
-        }:
-            raise ValidationError({
-                "status": f"Cannot collect sample for an item with status '{item.status}'."
-            })
-        item.status = TestOrderItem.Status.SAMPLE_COLLECTED
-        if item.sample_collected_at is None:
-            item.sample_collected_at = timezone.now()
-        item.processed_by_hospital_user_id = get_hospital_user_id(request.user, item.hospital_id)
-        item.full_clean()
-        item.save(update_fields=[
-            "status", "sample_collected_at", "processed_by_hospital_user_id"
-        ])
-        sync_test_order_status(item.test_order_id, item.hospital_id)
-        item.test_order.refresh_from_db(fields=["status"])
-        return Response(self.get_serializer(item).data)
+        item_ref = self.get_object()
+        hospital_id = item_ref.hospital_id
+        self._ensure_hospital_access(hospital_id)
+
+        with transaction.atomic():
+            visit_id = (
+                TestOrder.objects.filter(pk=item_ref.test_order_id, hospital_id=hospital_id)
+                .values_list("patient_visit_id", flat=True)
+                .first()
+            )
+            if visit_id:
+                from apps.workflow.models import WorkflowInstance
+
+                WorkflowInstance.objects.select_for_update().filter(
+                    patient_visit_id=visit_id
+                ).first()
+                PatientVisit.objects.select_for_update().get(pk=visit_id)
+
+            order = TestOrder.objects.select_for_update().get(
+                pk=item_ref.test_order_id,
+                hospital_id=hospital_id,
+            )
+            locked_item = (
+                TestOrderItem.objects.select_for_update(of=("self",))
+                .select_related("test_order", "diagnostic_test")
+                .get(pk=item_ref.pk, hospital_id=hospital_id)
+            )
+            if order.status == TestOrder.Status.CANCELLED:
+                raise ValidationError({
+                    "test_order": "Cannot collect sample for an item belonging to a cancelled order."
+                })
+            if locked_item.status in {
+                TestOrderItem.Status.PROCESSING,
+                TestOrderItem.Status.CANCELLED,
+                TestOrderItem.Status.COMPLETED,
+            }:
+                raise ValidationError({
+                    "status": f"Cannot collect sample for an item with status '{locked_item.status}'."
+                })
+            locked_item.status = TestOrderItem.Status.SAMPLE_COLLECTED
+            if locked_item.sample_collected_at is None:
+                locked_item.sample_collected_at = timezone.now()
+            locked_item.processed_by_hospital_user_id = get_hospital_user_id(request.user, hospital_id)
+            locked_item.full_clean()
+            locked_item.save(update_fields=[
+                "status", "sample_collected_at", "processed_by_hospital_user_id"
+            ])
+            sync_test_order_status(locked_item.test_order_id, hospital_id)
+            locked_item.test_order.refresh_from_db(fields=["status"])
+
+        return Response(self.get_serializer(locked_item).data)
 
 class TestResultViewSet(BaseDiagnosticViewSet):
     queryset = TestResult.objects.select_related(
         "test_order_item", "test_order_item__diagnostic_test"
     ).all()
     serializer_class = TestResultSerializer
+    http_method_names = ["get", "post", "put", "patch", "head", "options"]
     filterset_fields = ["hospital_id", "test_order_item", "flag"]
     search_fields = ["parameter_name", "result_value"]
 
@@ -543,29 +704,134 @@ class TestResultViewSet(BaseDiagnosticViewSet):
             raise ValidationError({"hospital_id": "Hospital ID is required."})
         self._ensure_hospital_access(hospital_id)
         order_item = serializer.validated_data.get("test_order_item")
-        if order_item and order_item.status == TestOrderItem.Status.CANCELLED:
-            raise ValidationError({
-                "test_order_item": "Cannot add test results for a cancelled order item."
-            })
-        result = serializer.save(
-            entered_by_hospital_user_id=get_hospital_user_id(self.request.user, hospital_id)
-        )
-        order_item = result.test_order_item
-        if order_item and order_item.status in {
-            TestOrderItem.Status.ORDERED,
-            TestOrderItem.Status.SAMPLE_COLLECTED,
-        }:
-            order_item.status = TestOrderItem.Status.PROCESSING
-            order_item.save(update_fields=["status"])
-        if order_item:
-            sync_test_order_status(order_item.test_order_id, order_item.hospital_id)
 
-    def perform_destroy(self, instance):
-        order_item = instance.test_order_item
+        with transaction.atomic():
+            locked_item = None
+            if order_item:
+                visit_id = (
+                    TestOrder.objects.filter(pk=order_item.test_order_id, hospital_id=hospital_id)
+                    .values_list("patient_visit_id", flat=True)
+                    .first()
+                )
+                if visit_id:
+                    from apps.workflow.models import WorkflowInstance
+
+                    WorkflowInstance.objects.select_for_update().filter(
+                        patient_visit_id=visit_id
+                    ).first()
+                    PatientVisit.objects.select_for_update().get(pk=visit_id)
+
+                order = TestOrder.objects.select_for_update().get(
+                    pk=order_item.test_order_id,
+                    hospital_id=hospital_id,
+                )
+                locked_item = TestOrderItem.objects.select_for_update(of=("self",)).get(
+                    pk=order_item.pk,
+                    hospital_id=hospital_id,
+                )
+                report = (
+                    DiagnosticReport.objects.select_for_update()
+                    .filter(test_order_id=order.id, hospital_id=hospital_id)
+                    .first()
+                )
+                if order.status == TestOrder.Status.CANCELLED:
+                    raise ValidationError({
+                        "test_order_item": "Cannot add test results for a cancelled test order."
+                    })
+                if locked_item.status == TestOrderItem.Status.CANCELLED:
+                    raise ValidationError({
+                        "test_order_item": "Cannot add test results for a cancelled order item."
+                    })
+                if report is not None and (
+                    report.status == DiagnosticReport.Status.VERIFIED
+                    or report.released_at is not None
+                ):
+                    raise ValidationError({
+                        "report": "Cannot add test results after the diagnostic report has been verified or released."
+                    })
+
+            serializer.save(
+                entered_by_hospital_user_id=get_hospital_user_id(self.request.user, hospital_id)
+            )
+            if locked_item:
+                if locked_item.status in {
+                    TestOrderItem.Status.ORDERED,
+                    TestOrderItem.Status.SAMPLE_COLLECTED,
+                }:
+                    locked_item.status = TestOrderItem.Status.PROCESSING
+                    locked_item.save(update_fields=["status"])
+                sync_test_order_status(locked_item.test_order_id, locked_item.hospital_id)
+
+    def perform_update(self, serializer):
+        instance = serializer.instance
         hospital_id = instance.hospital_id
-        super().perform_destroy(instance)
-        if order_item:
-            sync_test_order_status(order_item.test_order_id, hospital_id)
+        self._ensure_hospital_access(hospital_id)
+
+        if (
+            "hospital_id" in serializer.validated_data
+            and str(serializer.validated_data["hospital_id"]) != str(hospital_id)
+        ):
+            raise ValidationError({"hospital_id": "Hospital cannot be changed for an existing test result."})
+        if (
+            "test_order_item" in serializer.validated_data
+            and serializer.validated_data["test_order_item"].pk != instance.test_order_item_id
+        ):
+            raise ValidationError({"test_order_item": "Order item cannot be changed for an existing test result."})
+
+        with transaction.atomic():
+            order_id = (
+                TestOrderItem.objects.filter(pk=instance.test_order_item_id, hospital_id=hospital_id)
+                .values_list("test_order_id", flat=True)
+                .first()
+            )
+            visit_id = (
+                TestOrder.objects.filter(pk=order_id, hospital_id=hospital_id)
+                .values_list("patient_visit_id", flat=True)
+                .first()
+            )
+            if visit_id:
+                from apps.workflow.models import WorkflowInstance
+
+                WorkflowInstance.objects.select_for_update().filter(
+                    patient_visit_id=visit_id
+                ).first()
+                PatientVisit.objects.select_for_update().get(pk=visit_id)
+
+            order = TestOrder.objects.select_for_update().get(
+                pk=order_id,
+                hospital_id=hospital_id,
+            )
+            locked_item = TestOrderItem.objects.select_for_update(of=("self",)).get(
+                pk=instance.test_order_item_id,
+                hospital_id=hospital_id,
+            )
+            report = (
+                DiagnosticReport.objects.select_for_update()
+                .filter(test_order_id=order.id, hospital_id=hospital_id)
+                .first()
+            )
+            locked_result = TestResult.objects.select_for_update(of=("self",)).get(
+                pk=instance.pk,
+                hospital_id=hospital_id,
+            )
+            if order.status == TestOrder.Status.CANCELLED:
+                raise ValidationError({
+                    "test_order_item": "Cannot modify test results for a cancelled test order."
+                })
+            if locked_item.status == TestOrderItem.Status.CANCELLED:
+                raise ValidationError({
+                    "test_order_item": "Cannot modify test results for a cancelled order item."
+                })
+            if report is not None and (
+                report.status == DiagnosticReport.Status.VERIFIED
+                or report.released_at is not None
+            ):
+                raise ValidationError({
+                    "report": "Cannot modify test results after the diagnostic report has been verified or released."
+                })
+
+            serializer.instance = locked_result
+            serializer.save(hospital_id=hospital_id)
 
 
 class DiagnosticReportViewSet(BaseDiagnosticViewSet):
@@ -573,6 +839,7 @@ class DiagnosticReportViewSet(BaseDiagnosticViewSet):
         "test_order", "test_order__patient"
     ).all()
     serializer_class = DiagnosticReportSerializer
+    http_method_names = ["get", "post", "put", "patch", "head", "options"]
     filterset_fields = ["hospital_id", "test_order", "status", "released_at"]
     search_fields = ["report_number", "status", "test_order__patient__patient_number"]
 
@@ -589,15 +856,98 @@ class DiagnosticReportViewSet(BaseDiagnosticViewSet):
         }:
             raise PermissionDenied("Only a Hospital Admin or Doctor can verify reports.")
 
+    def perform_create(self, serializer):
+        hospital_id = serializer.validated_data.get("hospital_id")
+        if not hospital_id:
+            raise ValidationError({"hospital_id": "Hospital ID is required."})
+        self._ensure_hospital_access(hospital_id)
+        test_order = serializer.validated_data.get("test_order")
+        with transaction.atomic():
+            if test_order is not None:
+                visit_id = (
+                    TestOrder.objects.filter(pk=test_order.pk, hospital_id=hospital_id)
+                    .values_list("patient_visit_id", flat=True)
+                    .first()
+                )
+                if visit_id:
+                    from apps.workflow.models import WorkflowInstance
+
+                    WorkflowInstance.objects.select_for_update().filter(
+                        patient_visit_id=visit_id
+                    ).first()
+                    PatientVisit.objects.select_for_update().get(pk=visit_id)
+
+                order = TestOrder.objects.select_for_update().get(
+                    pk=test_order.pk,
+                    hospital_id=hospital_id,
+                )
+                if order.status == TestOrder.Status.CANCELLED:
+                    raise ValidationError({
+                        "test_order": "Cannot create a diagnostic report for a cancelled test order."
+                    })
+            serializer.save()
+
     @action(detail=True, methods=["post"], url_path="submit-for-verification")
     def submit_for_verification(self, request, pk=None):
         report = self.get_object()
         self._ensure_hospital_access(report.hospital_id)
         try:
             report = submit_report_for_verification(report)
-        except Exception as exc:
-            raise ValidationError({"detail": str(exc)})
+        except (DjangoValidationError, ValueError) as exc:
+            detail = exc.message_dict if hasattr(exc, "message_dict") else {"detail": str(exc)}
+            raise ValidationError(detail)
         return Response(self.get_serializer(report).data)
+
+    def perform_update(self, serializer):
+        instance = serializer.instance
+        hospital_id = instance.hospital_id
+        self._ensure_hospital_access(hospital_id)
+        if (
+            "hospital_id" in serializer.validated_data
+            and str(serializer.validated_data["hospital_id"]) != str(hospital_id)
+        ):
+            raise ValidationError({"hospital_id": "Hospital cannot be changed for an existing report."})
+        if (
+            "test_order" in serializer.validated_data
+            and serializer.validated_data["test_order"].pk != instance.test_order_id
+        ):
+            raise ValidationError({"test_order": "Test order cannot be changed for an existing report."})
+
+        with transaction.atomic():
+            visit_id = (
+                TestOrder.objects.filter(pk=instance.test_order_id, hospital_id=hospital_id)
+                .values_list("patient_visit_id", flat=True)
+                .first()
+            )
+            if visit_id:
+                from apps.workflow.models import WorkflowInstance
+
+                WorkflowInstance.objects.select_for_update().filter(
+                    patient_visit_id=visit_id
+                ).first()
+                PatientVisit.objects.select_for_update().get(pk=visit_id)
+
+            order = TestOrder.objects.select_for_update().get(
+                pk=instance.test_order_id,
+                hospital_id=hospital_id,
+            )
+            locked_report = DiagnosticReport.objects.select_for_update(of=("self",)).get(
+                pk=instance.pk,
+                hospital_id=hospital_id,
+            )
+            if order.status == TestOrder.Status.CANCELLED:
+                raise ValidationError({
+                    "status": "Reports for a cancelled test order cannot be modified."
+                })
+            if (
+                locked_report.status == DiagnosticReport.Status.VERIFIED
+                or locked_report.released_at is not None
+            ):
+                raise ValidationError({
+                    "status": "Verified or released diagnostic reports cannot be modified."
+                })
+            serializer.instance = locked_report
+            super().perform_update(serializer)
 
     @action(detail=True, methods=["post"], url_path="verify")
     def verify(self, request, pk=None):
@@ -607,9 +957,25 @@ class DiagnosticReportViewSet(BaseDiagnosticViewSet):
             report = verify_report(
                 report, get_hospital_user_id(request.user, report.hospital_id)
             )
-        except Exception as exc:
-            raise ValidationError({"detail": str(exc)})
+        except (DjangoValidationError, ValueError) as exc:
+            detail = exc.message_dict if hasattr(exc, "message_dict") else {"detail": str(exc)}
+            raise ValidationError(detail)
         return Response(self.get_serializer(report).data)
+
+    @action(detail=True, methods=["post"], url_path="reject")
+    def reject(self, request, pk=None):
+        report = self.get_object()
+        self._require_verifier_role(report.hospital_id)
+        raw_reason = request.data.get("reason")
+        if not isinstance(raw_reason, str) or not raw_reason.strip():
+            raise ValidationError({"reason": "Rejection reason must be a non-empty string."})
+        reason = raw_reason.strip()
+        report = reject_report(
+            report,
+            get_hospital_user_id(request.user, report.hospital_id),
+            reason=reason,
+        )
+        return Response(self.get_serializer(report).data, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=["post"], url_path="issue-access-token")
     def issue_access_token(self, request, pk=None):
@@ -620,8 +986,9 @@ class DiagnosticReportViewSet(BaseDiagnosticViewSet):
                 report,
                 created_by_hospital_user_id=get_hospital_user_id(request.user, report.hospital_id),
             )
-        except Exception as exc:
-            raise ValidationError({"detail": str(exc)})
+        except (DjangoValidationError, ValueError) as exc:
+            detail = exc.message_dict if hasattr(exc, "message_dict") else {"detail": str(exc)}
+            raise ValidationError(detail)
         return Response({
             "access_token": raw_token,
             "expires_at": token.expires_at,
@@ -654,8 +1021,9 @@ class DiagnosticReportViewSet(BaseDiagnosticViewSet):
                 delivered_to=delivered_to,
                 notes=notes,
             )
-        except Exception as exc:
-            raise ValidationError({"detail": str(exc)})
+        except (DjangoValidationError, ValueError) as exc:
+            detail = exc.message_dict if hasattr(exc, "message_dict") else {"detail": str(exc)}
+            raise ValidationError(detail)
         return Response(
             ReportDeliverySerializer(delivery).data,
             status=status.HTTP_201_CREATED,
@@ -684,8 +1052,9 @@ class PublicReportAccessView(APIView):
     def get(self, request, token):
         try:
             report = resolve_report_access_token(token)
-        except Exception as exc:
-            raise ValidationError({"detail": str(exc)})
+        except (DjangoValidationError, ValueError) as exc:
+            detail = exc.message_dict if hasattr(exc, "message_dict") else {"detail": str(exc)}
+            raise ValidationError(detail)
 
         order_items = TestOrderItem.objects.filter(
             hospital_id=report.hospital_id,

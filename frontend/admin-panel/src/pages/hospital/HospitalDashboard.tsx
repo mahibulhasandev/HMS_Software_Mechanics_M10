@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, RefreshCw, RotateCcw, Search, ShieldAlert } from 'lucide-react';
 import { DashboardLayout } from '../../components/layout/DashboardLayout';
 import { Button } from '../../components/common/Button';
@@ -86,8 +86,28 @@ export const HospitalDashboard: React.FC = () => {
   const [overrideReason, setOverrideReason] = useState('');
   const [actingId, setActingId] = useState<string | null>(null);
 
+  const activeHospitalIdRef = useRef<string | null>(activeHospitalId);
+  const loadSeqRef = useRef(0);
+  const lookupSeqRef = useRef(0);
+
+  useEffect(() => {
+    activeHospitalIdRef.current = activeHospitalId;
+    loadSeqRef.current += 1;
+    lookupSeqRef.current += 1;
+    setSummary(null);
+    setFailedEvents([]);
+    setVisitLookupId('');
+    setVisitWorkflow(null);
+    setOverrideReason('');
+    setActingId(null);
+    setError(null);
+    setActionMessage(null);
+  }, [activeHospitalId]);
+
   const loadDashboard = useCallback(async () => {
-    if (!activeHospitalId) {
+    const reqSeq = ++loadSeqRef.current;
+    const reqHospitalId = activeHospitalId;
+    if (!reqHospitalId) {
       setLoading(false);
       setError('No active hospital selected.');
       return;
@@ -96,15 +116,23 @@ export const HospitalDashboard: React.FC = () => {
     setError(null);
     try {
       const [sumRes, failRes] = await Promise.all([
-        apiFetch<WorkflowReportSummary>('/api/workflow/reports/summary/', { method: 'GET' }, { hospitalId: activeHospitalId }),
-        apiFetch<FailedEventItem[]>('/api/workflow/reports/failed-events/', { method: 'GET' }, { hospitalId: activeHospitalId }),
+        apiFetch<WorkflowReportSummary>('/api/workflow/reports/summary/', { method: 'GET' }, { hospitalId: reqHospitalId }),
+        apiFetch<FailedEventItem[]>('/api/workflow/reports/failed-events/', { method: 'GET' }, { hospitalId: reqHospitalId }),
       ]);
+      if (reqSeq !== loadSeqRef.current || activeHospitalIdRef.current !== reqHospitalId) {
+        return;
+      }
       setSummary(sumRes);
       setFailedEvents(failRes);
     } catch (err) {
+      if (reqSeq !== loadSeqRef.current || activeHospitalIdRef.current !== reqHospitalId) {
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Failed to load hospital dashboard.');
     } finally {
-      setLoading(false);
+      if (reqSeq === loadSeqRef.current && activeHospitalIdRef.current === reqHospitalId) {
+        setLoading(false);
+      }
     }
   }, [activeHospitalId]);
 
@@ -129,17 +157,25 @@ export const HospitalDashboard: React.FC = () => {
 
   const handleInspectVisitWorkflow = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!visitLookupId.trim()) return;
+    const reqHospitalId = activeHospitalId;
+    if (!visitLookupId.trim() || !reqHospitalId) return;
+    const reqSeq = ++lookupSeqRef.current;
     setError(null);
     setActionMessage(null);
     try {
       const wf = await apiFetch<VisitWorkflowDetail>(
         `/api/workflow/visits/${visitLookupId.trim()}/`,
         { method: 'GET' },
-        { hospitalId: activeHospitalId }
+        { hospitalId: reqHospitalId }
       );
+      if (reqSeq !== lookupSeqRef.current || activeHospitalIdRef.current !== reqHospitalId) {
+        return;
+      }
       setVisitWorkflow(wf);
     } catch (err) {
+      if (reqSeq !== lookupSeqRef.current || activeHospitalIdRef.current !== reqHospitalId) {
+        return;
+      }
       setVisitWorkflow(null);
       setError(err instanceof Error ? err.message : 'Workflow not found for visit.');
     }
@@ -210,7 +246,7 @@ export const HospitalDashboard: React.FC = () => {
           <div>
             <h2 className="text-[#202033] text-[20px] font-bold">Hospital Management Overview</h2>
             <p className="text-[#77778b] text-[11px]">
-              Real-time PostgreSQL metrics, department task status, and workflow recovery.
+              Real-time operational metrics, department task status, and workflow recovery.
             </p>
           </div>
           <Button

@@ -58,4 +58,12 @@ test('Appointment dropdown exposes loading, empty and error states', () => {
   assert.equal(doctorDropdownPlaceholder({ loading: true, error: false, doctors: [] }), 'Loading active doctors...');
   assert.equal(doctorDropdownPlaceholder({ loading: false, error: false, doctors: [] }), 'No active doctors available');
   assert.equal(doctorDropdownPlaceholder({ loading: false, error: true, doctors: [] }), 'Unable to load active doctors');
+  assert.equal(
+    doctorDropdownPlaceholder({
+      loading: false,
+      error: false,
+      doctors: [{ id: 'doctor-1', label: 'Dr. Amina Rahman (DR-14)' }],
+    }),
+    'Select Doctor...'
+  );
 });

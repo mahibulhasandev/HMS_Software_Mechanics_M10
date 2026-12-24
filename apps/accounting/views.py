@@ -361,18 +361,20 @@ class ExpenseListCreateView(BaseAccountingAPIView):
                 status_filter = request.query_params.get("status")
                 if status_filter:
                     qs = qs.filter(status=status_filter)
-                cat_filter = request.query_params.get("expense_category_id")
+                cat_filter = (request.query_params.get("expense_category_id") or "").strip()
                 if cat_filter:
+                    cat_filter = _parse_uuid_param(cat_filter, "expense_category_id")
                     qs = qs.filter(expense_category_id=cat_filter)
-                acct_filter = request.query_params.get("account_id")
+                acct_filter = (request.query_params.get("account_id") or "").strip()
                 if acct_filter:
+                    acct_filter = _parse_uuid_param(acct_filter, "account_id")
                     qs = qs.filter(account_id=acct_filter)
-                date_from = request.query_params.get("date_from")
-                if date_from:
-                    qs = qs.filter(expense_date__gte=date_from)
-                date_to = request.query_params.get("date_to")
-                if date_to:
-                    qs = qs.filter(expense_date__lte=date_to)
+                raw_date_from = (request.query_params.get("date_from") or "").strip()
+                if raw_date_from:
+                    qs = qs.filter(expense_date__gte=_parse_date_param(raw_date_from, "date_from"))
+                raw_date_to = (request.query_params.get("date_to") or "").strip()
+                if raw_date_to:
+                    qs = qs.filter(expense_date__lte=_parse_date_param(raw_date_to, "date_to"))
                 data = ExpenseSerializer(list(qs), many=True).data
         return Response(data, status=status.HTTP_200_OK)
 
@@ -458,145 +460,6 @@ class ExpenseDetailView(BaseAccountingAPIView):
         return Response(data, status=status.HTTP_200_OK)
 
 
-def _parse_uuid_param(raw_value: str, param_name: str) -> str:
-    try:
-        return str(uuid.UUID(str(raw_value)))
-    except (ValueError, TypeError, AttributeError):
-        raise ValidationError({param_name: f"Invalid UUID for '{param_name}'."})
-
-
-class TransactionListView(BaseAccountingAPIView):
-    """GET /api/accounting/transactions/ (strictly read-only, hospital-scoped, paginated)."""
-
-    def get(self, request):
-        hospital_id = request.hospital_id
-        tx_type = (request.query_params.get("transaction_type") or "").strip()
-        if tx_type and tx_type not in TransactionType.values:
-            raise ValidationError({"transaction_type": f"Invalid transaction_type '{tx_type}'."})
-
-        account_id = (request.query_params.get("account_id") or "").strip()
-        if account_id:
-            account_id = _parse_uuid_param(account_id, "account_id")
-
-        expense_id = (request.query_params.get("expense_id") or "").strip()
-        if expense_id:
-            expense_id = _parse_uuid_param(expense_id, "expense_id")
-
-        invoice_id = (request.query_params.get("invoice_id") or "").strip()
-        if invoice_id:
-            invoice_id = _parse_uuid_param(invoice_id, "invoice_id")
-
-        raw_date_from = (request.query_params.get("date_from") or "").strip()
-        date_from = None
-        if raw_date_from:
-            date_from = parse_date(raw_date_from)
-            if date_from is None:
-                raise ValidationError({"date_from": "Invalid date format. Use YYYY-MM-DD."})
-
-        raw_date_to = (request.query_params.get("date_to") or "").strip()
-        date_to = None
-        if raw_date_to:
-            date_to = parse_date(raw_date_to)
-            if date_to is None:
-                raise ValidationError({"date_to": "Invalid date format. Use YYYY-MM-DD."})
-
-        if date_from and date_to and date_from > date_to:
-            raise ValidationError({"date_from": "date_from cannot be after date_to."})
-
-        try:
-            page = int(request.query_params.get("page", 1))
-            if page < 1:
-                raise ValueError
-        except (TypeError, ValueError):
-            raise ValidationError({"page": "page must be a positive integer."})
-
-        try:
-            page_size = int(request.query_params.get("page_size", 25))
-            if page_size < 1 or page_size > 100:
-                raise ValueError
-        except (TypeError, ValueError):
-            raise ValidationError({"page_size": "page_size must be between 1 and 100."})
-
-        search = (request.query_params.get("search") or request.query_params.get("q") or "").strip()
-
-        with transaction.atomic():
-            with accounting_rls_context(hospital_id):
-                qs = (
-                    Transaction.objects.filter(hospital_id=hospital_id)
-                    .select_related(
-                        "account",
-                        "income_category",
-                        "expense_category",
-                        "payment",
-                        "payment__invoice",
-                        "expense",
-                        "reversed_transaction",
-                    )
-                    .order_by("-transaction_date", "-id")
-                )
-                if tx_type:
-                    qs = qs.filter(transaction_type=tx_type)
-                if account_id:
-                    qs = qs.filter(account_id=account_id)
-                if expense_id:
-                    qs = qs.filter(expense_id=expense_id)
-                if invoice_id:
-                    qs = qs.filter(payment__invoice_id=invoice_id)
-                if date_from:
-                    qs = qs.filter(transaction_date__gte=date_from)
-                if date_to:
-                    qs = qs.filter(transaction_date__lte=date_to)
-                if search:
-                    qs = qs.filter(
-                        Q(description__icontains=search)
-                        | Q(account__name__icontains=search)
-                        | Q(payment__invoice__invoice_number__icontains=search)
-                        | Q(payment__reference_no__icontains=search)
-                        | Q(expense__description__icontains=search)
-                    )
-
-                total_count = qs.count()
-                offset = (page - 1) * page_size
-                items = list(qs[offset : offset + page_size])
-                serialized = TransactionSerializer(items, many=True).data
-
-        return Response(
-            {
-                "count": total_count,
-                "page": page,
-                "page_size": page_size,
-                "results": serialized,
-            },
-            status=status.HTTP_200_OK,
-        )
-
-
-class TransactionDetailView(BaseAccountingAPIView):
-    """GET /api/accounting/transactions/<uuid:transaction_id>/ (strictly read-only)."""
-
-    def get(self, request, transaction_id):
-        hospital_id = request.hospital_id
-        with transaction.atomic():
-            with accounting_rls_context(hospital_id):
-                tx = (
-                    Transaction.objects.filter(id=transaction_id, hospital_id=hospital_id)
-                    .select_related(
-                        "account",
-                        "income_category",
-                        "expense_category",
-                        "payment",
-                        "payment__invoice",
-                        "expense",
-                        "reversed_transaction",
-                    )
-                    .first()
-                )
-                if not tx:
-                    raise NotFound("Transaction not found in this hospital.")
-                data = TransactionSerializer(tx).data
-        return Response(data, status=status.HTTP_200_OK)
-
-
 class ExpenseTransitionStatusView(BaseAccountingAPIView):
     """POST /api/accounting/expenses/<uuid:expense_id>/transition-status/"""
 
@@ -629,6 +492,16 @@ class ExpenseTransitionStatusView(BaseAccountingAPIView):
         return Response(data, status=status.HTTP_200_OK)
 
 
+def _parse_date_param(raw_value: str, param_name: str):
+    try:
+        parsed = parse_date(raw_value)
+    except ValueError:
+        parsed = None
+    if parsed is None:
+        raise ValidationError({param_name: "Invalid date format. Use YYYY-MM-DD."})
+    return parsed
+
+
 def _parse_uuid_param(raw_value: str, param_name: str) -> str:
     try:
         return str(uuid.UUID(str(raw_value)))
@@ -658,18 +531,10 @@ class TransactionListView(BaseAccountingAPIView):
             invoice_id = _parse_uuid_param(invoice_id, "invoice_id")
 
         raw_date_from = (request.query_params.get("date_from") or "").strip()
-        date_from = None
-        if raw_date_from:
-            date_from = parse_date(raw_date_from)
-            if date_from is None:
-                raise ValidationError({"date_from": "Invalid date format. Use YYYY-MM-DD."})
+        date_from = _parse_date_param(raw_date_from, "date_from") if raw_date_from else None
 
         raw_date_to = (request.query_params.get("date_to") or "").strip()
-        date_to = None
-        if raw_date_to:
-            date_to = parse_date(raw_date_to)
-            if date_to is None:
-                raise ValidationError({"date_to": "Invalid date format. Use YYYY-MM-DD."})
+        date_to = _parse_date_param(raw_date_to, "date_to") if raw_date_to else None
 
         if date_from and date_to and date_from > date_to:
             raise ValidationError({"date_from": "date_from cannot be after date_to."})
@@ -786,8 +651,9 @@ class InvoiceListView(BaseAccountingAPIView):
                 status_filter = request.query_params.get("status")
                 if status_filter:
                     qs = qs.filter(status=status_filter)
-                visit_filter = request.query_params.get("patient_visit_id")
+                visit_filter = (request.query_params.get("patient_visit_id") or "").strip()
                 if visit_filter:
+                    visit_filter = _parse_uuid_param(visit_filter, "patient_visit_id")
                     qs = qs.filter(patient_visit_id=visit_filter)
                 data = InvoiceSerializer(list(qs), many=True).data
         return Response(data, status=status.HTTP_200_OK)

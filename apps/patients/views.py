@@ -1,4 +1,5 @@
-from rest_framework import viewsets
+import uuid
+from rest_framework import status, viewsets
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
@@ -9,7 +10,11 @@ from django.db.models import Prefetch, ProtectedError
 from django.apps import apps
 
 from .models import Patient, PatientVisit
-from .serializers import PatientSerializer, PatientVisitSerializer
+from .serializers import (
+    AccountantPatientVisitSerializer,
+    PatientSerializer,
+    PatientVisitSerializer,
+)
 from .permissions import (
     CanCheckoutPatientVisit,
     IsHospitalStaffForPatient,
@@ -47,12 +52,17 @@ class PatientViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         qs = Patient.objects.select_related("hospital").all()
+        hospital_id = (
+            self.request.headers.get("X-Hospital-ID")
+            or self.request.query_params.get("hospital")
+        )
+        if hospital_id:
+            try:
+                hospital_id = str(uuid.UUID(str(hospital_id).strip()))
+            except (ValueError, TypeError, AttributeError):
+                raise ValidationError({"hospital": "Invalid hospital UUID."})
 
         if user.is_superuser:
-            hospital_id = (
-                self.request.headers.get("X-Hospital-ID")
-                or self.request.query_params.get("hospital")
-            )
             if hospital_id:
                 return qs.filter(hospital_id=hospital_id)
             return qs
@@ -68,11 +78,6 @@ class PatientViewSet(viewsets.ModelViewSet):
             EmployeeRole.NURSE,
             EmployeeRole.RECEPTIONIST,
         }
-
-        hospital_id = (
-            self.request.headers.get("X-Hospital-ID")
-            or self.request.query_params.get("hospital")
-        )
 
         if hospital_id:
             emp = get_active_employee_for_hospital(user, hospital_id)
@@ -96,11 +101,26 @@ class PatientViewSet(viewsets.ModelViewSet):
         if not target_hospital:
             raise ValidationError({"hospital": "Hospital is required."})
 
+        req_hid = (
+            self.request.headers.get("X-Hospital-ID")
+            or self.request.query_params.get("hospital")
+        )
+        if req_hid and str(req_hid).strip() != str(target_hospital.id):
+            raise ValidationError({
+                "hospital": "Hospital in payload does not match active hospital context."
+            })
+
         if not user.is_superuser:
-            Employee, _, _, _ = get_employee_model_and_enums()
+            Employee, EmployeeRole, _, _ = get_employee_model_and_enums()
             if Employee:
+                allowed_create_roles = {
+                    EmployeeRole.HOSPITAL_ADMIN,
+                    EmployeeRole.DOCTOR,
+                    EmployeeRole.NURSE,
+                    EmployeeRole.RECEPTIONIST,
+                }
                 emp = get_active_employee_for_hospital(user, target_hospital.id)
-                if not emp:
+                if not emp or emp.role not in allowed_create_roles:
                     raise PermissionDenied("You are not an authorized staff member for this hospital.")
 
         serializer.save()
@@ -116,7 +136,17 @@ class PatientViewSet(viewsets.ModelViewSet):
                 if not emp:
                     raise PermissionDenied("You are not authorized to modify patient records for this hospital.")
 
-        serializer.save()
+        target_hospital = serializer.validated_data.get("hospital")
+        if (
+            "hospital" in serializer.validated_data
+            and target_hospital is not None
+            and target_hospital.id != instance.hospital_id
+        ):
+            raise ValidationError({
+                "hospital": "Hospital cannot be changed for an existing patient."
+            })
+
+        serializer.save(hospital=instance.hospital)
 
     def perform_destroy(self, instance):
         user = self.request.user
@@ -150,11 +180,12 @@ class PatientViewSet(viewsets.ModelViewSet):
             "items": [
                 {
                     "id": str(item.id),
-                    "diagnostic_test_id": str(item.diagnostic_test_id),
-                    "test_code": item.diagnostic_test.test_code,
-                    "test_name": item.diagnostic_test.name,
+                    "diagnostic_test_id": str(item.diagnostic_test_id) if item.diagnostic_test_id else None,
+                    "test_code": item.diagnostic_test.test_code if item.diagnostic_test else "",
+                    "test_name": item.diagnostic_test.name if item.diagnostic_test else (item.manual_test_name or ""),
+                    "manual_test_name": item.manual_test_name,
                     "status": item.status,
-                    "price_at_order": f"{item.price_at_order:.2f}",
+                    "price_at_order": f"{item.price_at_order:.2f}" if item.price_at_order is not None else None,
                     "results": [
                         {
                             "id": str(res.id),
@@ -268,7 +299,9 @@ class PatientViewSet(viewsets.ModelViewSet):
                             "items": [
                                 {
                                     "id": str(item.id),
-                                    "medicine_id": str(item.medicine_id),
+                                    "medicine_id": str(item.medicine_id) if item.medicine_id else None,
+                                    "manual_medicine_name": item.manual_medicine_name,
+                                    "manual_medicine_details": item.manual_medicine_details,
                                     "dosage": item.dosage,
                                     "frequency": item.frequency,
                                     "duration_days": item.duration_days,
@@ -311,6 +344,7 @@ class PatientVisitViewSet(viewsets.ModelViewSet):
     serializer_class = PatientVisitSerializer
     authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated, IsHospitalStaffForPatient]
+    http_method_names = ["get", "post", "put", "patch", "head", "options"]
 
     filterset_fields = [
         "hospital",
@@ -331,15 +365,77 @@ class PatientVisitViewSet(viewsets.ModelViewSet):
         "created_at",
     ]
 
+    def get_serializer_class(self):
+        user = getattr(self.request, "user", None)
+        if user and user.is_superuser:
+            return PatientVisitSerializer
+
+        Employee, EmployeeRole, ApprovalStatus, EmploymentStatus = get_employee_model_and_enums()
+        if not Employee:
+            return PatientVisitSerializer
+
+        full_roles = {
+            EmployeeRole.HOSPITAL_ADMIN,
+            EmployeeRole.DOCTOR,
+            EmployeeRole.NURSE,
+            EmployeeRole.RECEPTIONIST,
+        }
+
+        if not user or not user.is_authenticated:
+            return AccountantPatientVisitSerializer
+
+        hospital_id = (
+            self.request.headers.get("X-Hospital-ID")
+            or self.request.query_params.get("hospital")
+        )
+        if hospital_id:
+            emp = get_active_employee_for_hospital(user, hospital_id)
+            if emp and emp.role in full_roles:
+                return PatientVisitSerializer
+            return AccountantPatientVisitSerializer
+
+        if Employee.objects.filter(
+            user=user,
+            role=EmployeeRole.ACCOUNTANT,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        ).exists():
+            return AccountantPatientVisitSerializer
+
+        if Employee.objects.filter(
+            user=user,
+            role__in=full_roles,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        ).exists():
+            return PatientVisitSerializer
+
+        return AccountantPatientVisitSerializer
+
+    def filter_queryset(self, queryset):
+        if self.get_serializer_class() is AccountantPatientVisitSerializer:
+            original_search_fields = self.search_fields
+            self.search_fields = ["visit_number"]
+            try:
+                return super().filter_queryset(queryset)
+            finally:
+                self.search_fields = original_search_fields
+        return super().filter_queryset(queryset)
+
     def get_queryset(self):
         user = self.request.user
         qs = PatientVisit.objects.select_related("hospital", "patient").all()
+        hospital_id = (
+            self.request.headers.get("X-Hospital-ID")
+            or self.request.query_params.get("hospital")
+        )
+        if hospital_id:
+            try:
+                hospital_id = str(uuid.UUID(str(hospital_id).strip()))
+            except (ValueError, TypeError, AttributeError):
+                raise ValidationError({"hospital": "Invalid hospital UUID."})
 
         if user.is_superuser:
-            hospital_id = (
-                self.request.headers.get("X-Hospital-ID")
-                or self.request.query_params.get("hospital")
-            )
             if hospital_id:
                 return qs.filter(hospital_id=hospital_id)
             return qs
@@ -353,12 +449,8 @@ class PatientVisitViewSet(viewsets.ModelViewSet):
             EmployeeRole.DOCTOR,
             EmployeeRole.NURSE,
             EmployeeRole.RECEPTIONIST,
+            EmployeeRole.ACCOUNTANT,
         }
-
-        hospital_id = (
-            self.request.headers.get("X-Hospital-ID")
-            or self.request.query_params.get("hospital")
-        )
 
         if hospital_id:
             emp = get_active_employee_for_hospital(user, hospital_id)
@@ -382,11 +474,26 @@ class PatientVisitViewSet(viewsets.ModelViewSet):
         if not target_hospital:
             raise ValidationError({"hospital": "Hospital is required."})
 
+        req_hid = (
+            self.request.headers.get("X-Hospital-ID")
+            or self.request.query_params.get("hospital")
+        )
+        if req_hid and str(req_hid).strip() != str(target_hospital.id):
+            raise ValidationError({
+                "hospital": "Hospital in payload does not match active hospital context."
+            })
+
         if not user.is_superuser:
-            Employee, _, _, _ = get_employee_model_and_enums()
+            Employee, EmployeeRole, _, _ = get_employee_model_and_enums()
             if Employee:
+                allowed_create_roles = {
+                    EmployeeRole.HOSPITAL_ADMIN,
+                    EmployeeRole.DOCTOR,
+                    EmployeeRole.NURSE,
+                    EmployeeRole.RECEPTIONIST,
+                }
                 emp = get_active_employee_for_hospital(user, target_hospital.id)
-                if not emp:
+                if not emp or emp.role not in allowed_create_roles:
                     raise PermissionDenied("You are not an authorized staff member for this hospital.")
 
         with transaction.atomic():
@@ -406,7 +513,23 @@ class PatientVisitViewSet(viewsets.ModelViewSet):
                 if not emp:
                     raise PermissionDenied("You are not authorized to modify patient visit records for this hospital.")
 
-        serializer.save()
+        target_hospital = serializer.validated_data.get("hospital")
+        if (
+            "hospital" in serializer.validated_data
+            and target_hospital is not None
+            and target_hospital.id != instance.hospital_id
+        ):
+            raise ValidationError({
+                "hospital": "Hospital cannot be changed for an existing patient visit."
+            })
+
+        target_patient = serializer.validated_data.get("patient")
+        if target_patient is not None and target_patient.hospital_id != instance.hospital_id:
+            raise ValidationError({
+                "patient": "Patient does not belong to this hospital."
+            })
+
+        serializer.save(hospital=instance.hospital)
 
     def perform_destroy(self, instance):
         user = self.request.user
@@ -444,3 +567,34 @@ class PatientVisitViewSet(viewsets.ModelViewSet):
             detail = exc.message_dict if hasattr(exc, "message_dict") else {"detail": exc.messages}
             raise ValidationError(detail)
         return Response(self.get_serializer(updated_visit).data)
+
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="cancel",
+        permission_classes=[IsAuthenticated, CanCheckoutPatientVisit],
+    )
+    def cancel(self, request, pk=None):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from apps.workflow.integrations import on_visit_cancelled
+
+        visit = self.get_object()
+        raw_reason = request.data.get("reason")
+        if not isinstance(raw_reason, str) or not raw_reason.strip():
+            raise ValidationError({"reason": "Cancellation reason must be a non-empty string."})
+        reason = raw_reason.strip()
+
+        actor_employee = getattr(request, "active_employee", None) or get_active_employee_for_hospital(
+            request.user, visit.hospital_id
+        )
+        try:
+            updated_visit = on_visit_cancelled(
+                visit,
+                actor_user=request.user,
+                actor_employee=actor_employee,
+                reason=reason,
+            )
+        except DjangoValidationError as exc:
+            detail = exc.message_dict if hasattr(exc, "message_dict") else {"detail": exc.messages}
+            raise ValidationError(detail)
+        return Response(self.get_serializer(updated_visit).data, status=status.HTTP_200_OK)

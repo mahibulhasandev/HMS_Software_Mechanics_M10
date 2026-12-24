@@ -55,7 +55,7 @@ export const PlatformDashboard: React.FC = () => {
               Platform Hospital Registry
             </h2>
             <p className="text-[#77778b] text-[11px]">
-              Live PostgreSQL summary of registered hospital tenants.
+              Live summary of registered hospital tenants.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -115,7 +115,7 @@ export const PlatformDashboard: React.FC = () => {
             <div className="p-8 text-center text-[12px] text-[#d95766]">{error}</div>
           ) : hospitals.length === 0 ? (
             <div className="p-8 text-center text-[12px] text-[#77778b]">
-              No hospitals registered in PostgreSQL yet.
+              No hospitals registered yet.
             </div>
           ) : (
             <div className="overflow-x-auto">

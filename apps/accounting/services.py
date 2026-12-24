@@ -228,7 +228,11 @@ def record_invoice_payment(
             )
             return existing, False
 
-    _lock_visit_and_workflow(hospital_id, invoice_ref.patient_visit_id)
+    _, locked_visit = _lock_visit_and_workflow(hospital_id, invoice_ref.patient_visit_id)
+    if locked_visit is not None and locked_visit.status == PatientVisit.Status.CANCELLED:
+        raise ValidationError({
+            "patient_visit_id": "Cannot record payment for a cancelled patient visit."
+        })
 
     effective_paid_at = paid_at or timezone.now()
     is_visit_settled = False
@@ -250,6 +254,8 @@ def record_invoice_payment(
         account = Account.objects.select_for_update().filter(id=account_id, hospital_id=hospital_id).first()
         if not account:
             raise ValidationError({"account_id": "Account was not found in this hospital."})
+        if not account.is_active:
+            raise ValidationError({"account_id": "Cannot record payment using an inactive account."})
 
         income_category = None
         if income_category_id is not None:
@@ -373,6 +379,11 @@ def create_visit_invoice(
     except (PatientVisit.DoesNotExist, DjangoValidationError):
         raise ValidationError({"patient_visit_id": "PatientVisit not found in this hospital."})
 
+    if visit.status == PatientVisit.Status.CANCELLED:
+        raise ValidationError({
+            "patient_visit_id": "Cannot create an invoice for a cancelled patient visit."
+        })
+
     with accounting_rls_context(hospital_id):
         if not allow_multiple:
             existing_open = Invoice.objects.filter(
@@ -417,7 +428,11 @@ def update_draft_invoice_discount(*, invoice_id, hospital_id, discount: Decimal)
         raise ValidationError({"invoice_id": "Invoice was not found in this hospital."})
 
     if invoice_ref.patient_visit_id:
-        _lock_visit_and_workflow(hospital_id, invoice_ref.patient_visit_id)
+        _, visit = _lock_visit_and_workflow(hospital_id, invoice_ref.patient_visit_id)
+        if visit.status == PatientVisit.Status.CANCELLED:
+            raise ValidationError({
+                "patient_visit_id": "Cannot update discount for a cancelled patient visit."
+            })
 
     with accounting_rls_context(hospital_id):
         invoice = Invoice.objects.select_for_update().get(id=invoice_id, hospital_id=hospital_id)
@@ -432,7 +447,8 @@ def update_draft_invoice_discount(*, invoice_id, hospital_id, discount: Decimal)
 @transaction.atomic
 def issue_invoice(*, invoice_id, hospital_id) -> Invoice:
     """
-    Transitions a DRAFT invoice to ISSUED after recalculating totals.
+    Transitions a DRAFT invoice to ISSUED (or directly to PAID if active items exist
+    and the net total is 0.00 after discount). Rejects empty 0-item draft invoices.
     """
     hospital_id = normalize_hospital_uuid(hospital_id)
     with accounting_rls_context(hospital_id):
@@ -440,19 +456,52 @@ def issue_invoice(*, invoice_id, hospital_id) -> Invoice:
     if not invoice_ref:
         raise ValidationError({"invoice_id": "Invoice was not found in this hospital."})
 
-    if invoice_ref.patient_visit_id:
-        _lock_visit_and_workflow(hospital_id, invoice_ref.patient_visit_id)
+    patient_visit_id = invoice_ref.patient_visit_id
+    if patient_visit_id:
+        _, visit = _lock_visit_and_workflow(hospital_id, patient_visit_id)
+        if visit.status == PatientVisit.Status.CANCELLED:
+            raise ValidationError({
+                "patient_visit_id": "Cannot issue an invoice for a cancelled patient visit."
+            })
 
+    is_visit_settled = False
+    settled_zero_total = False
     with accounting_rls_context(hospital_id):
         invoice = Invoice.objects.select_for_update().get(id=invoice_id, hospital_id=hospital_id)
         if invoice.status != InvoiceStatus.DRAFT:
             raise ValidationError({"status": f"Only draft invoices can be issued (current: {invoice.status})."})
 
+        if not InvoiceItem.objects.filter(
+            hospital_id=hospital_id,
+            invoice=invoice,
+            status=InvoiceItemStatus.ACTIVE,
+        ).exists():
+            raise ValidationError({"items": "Cannot issue an invoice with no active line items."})
+
         recalculate_invoice_totals(invoice)
-        invoice.status = InvoiceStatus.ISSUED
         invoice.issued_at = timezone.now()
+        if invoice.total == Decimal("0.00"):
+            invoice.status = InvoiceStatus.PAID
+            settled_zero_total = True
+        else:
+            invoice.status = InvoiceStatus.ISSUED
         invoice.save(update_fields=["status", "issued_at"])
-        return invoice
+
+        if settled_zero_total and patient_visit_id:
+            is_visit_settled = _is_visit_billing_settled(hospital_id, patient_visit_id)
+
+    if settled_zero_total and patient_visit_id and is_visit_settled:
+        from apps.workflow.integrations import on_invoice_settled
+
+        on_invoice_settled(
+            hospital_id=hospital_id,
+            patient_visit_id=patient_visit_id,
+            invoice_id=invoice.id,
+            is_visit_settled=is_visit_settled,
+            reason="Zero-total invoice settled on issuance.",
+        )
+
+    return invoice
 
 
 @transaction.atomic
@@ -474,7 +523,11 @@ def post_consultation_to_invoice(*, consultation_id, invoice_id, department_id) 
     except (Consultation.DoesNotExist, DjangoValidationError):
         raise ValidationError({"consultation_id": "Consultation was not found."})
 
-    _lock_visit_and_workflow(consultation.hospital_id, consultation.patient_visit_id)
+    _, visit = _lock_visit_and_workflow(consultation.hospital_id, consultation.patient_visit_id)
+    if visit.status == PatientVisit.Status.CANCELLED:
+        raise ValidationError({
+            "patient_visit_id": "Cannot post consultation charges for a cancelled patient visit."
+        })
     consultation = Consultation.objects.select_for_update().select_related("doctor", "patient_visit").get(
         id=consultation_id
     )
@@ -560,7 +613,7 @@ def post_test_order_to_invoice(*, test_order, invoice_id, department_id):
     Enforces global lock order: WorkflowInstance -> PatientVisit -> Invoice -> TestOrderItem.
     Preserves compatibility with attach_test_order_to_invoice() callers.
     """
-    from apps.diagnostic.models import TestOrderItem
+    from apps.diagnostic.models import TestOrder, TestOrderItem
 
     if not test_order.patient_id:
         raise ValidationError("The TestOrder must be linked to a patient.")
@@ -568,7 +621,16 @@ def post_test_order_to_invoice(*, test_order, invoice_id, department_id):
         raise ValidationError("Diagnostic department_id is required for the invoice line.")
 
     if test_order.patient_visit_id:
-        _lock_visit_and_workflow(test_order.hospital_id, test_order.patient_visit_id)
+        _, visit = _lock_visit_and_workflow(test_order.hospital_id, test_order.patient_visit_id)
+        if visit.status == PatientVisit.Status.CANCELLED:
+            raise ValidationError({
+                "patient_visit_id": "Cannot post diagnostic charges for a cancelled patient visit."
+            })
+
+    if test_order.status == TestOrder.Status.CANCELLED:
+        raise ValidationError({
+            "test_order": "Cannot post charges for a cancelled diagnostic test order."
+        })
 
     # Accounting rows are always read and written under the hms_app role and
     # tenant context. Keep the invoice lock while leaving that role temporarily
@@ -692,7 +754,11 @@ def post_medicine_sale_to_invoice(*, medicine_sale_id, invoice_id, department_id
     if not visit_id:
         raise ValidationError({"medicine_sale_id": "MedicineSale must be linked to a valid patient visit."})
 
-    _lock_visit_and_workflow(sale_ref.hospital_id, visit_id)
+    _, visit = _lock_visit_and_workflow(sale_ref.hospital_id, visit_id)
+    if visit.status == PatientVisit.Status.CANCELLED:
+        raise ValidationError({
+            "patient_visit_id": "Cannot post pharmacy charges for a cancelled patient visit."
+        })
 
     sale = MedicineSale.objects.select_for_update().get(id=medicine_sale_id, hospital_id=sale_ref.hospital_id)
     sale_items = list(
@@ -714,6 +780,12 @@ def post_medicine_sale_to_invoice(*, medicine_sale_id, invoice_id, department_id
         )
         for si in sale_items
     ]
+    sale_items_subtotal = sum((spec[4] for spec in sale_specs), Decimal("0.00"))
+    sale_discount = Decimal(sale.discount or 0).quantize(Decimal("0.01"))
+    if sale_discount < Decimal("0.00"):
+        raise ValidationError({"discount": "MedicineSale discount cannot be negative."})
+    if sale_discount > sale_items_subtotal:
+        raise ValidationError({"discount": "MedicineSale discount cannot exceed sale subtotal."})
 
     with accounting_rls_context(sale.hospital_id):
         try:
@@ -768,6 +840,10 @@ def post_medicine_sale_to_invoice(*, medicine_sale_id, invoice_id, department_id
                     "medicine_sale_item_id": "A medicine sale item has already been posted to an active invoice."
                 })
             created_items.append(inv_item)
+
+        if sale_discount > Decimal("0.00"):
+            invoice.discount = (Decimal(invoice.discount or 0) + sale_discount).quantize(Decimal("0.01"))
+            invoice.save(update_fields=["discount"])
 
         recalculate_invoice_totals(invoice)
 
@@ -1116,6 +1192,15 @@ def void_invoice(
         raise ValidationError({"voided_by_hospital_user_id": "Invalid actor user UUID."})
 
     with accounting_rls_context(hospital_id):
+        invoice_ref = Invoice.objects.filter(id=invoice_id, hospital_id=hospital_id).first()
+    if not invoice_ref:
+        raise ValidationError({"invoice_id": "Invoice was not found in this hospital."})
+
+    patient_visit_id = invoice_ref.patient_visit_id
+    if patient_visit_id:
+        _lock_visit_and_workflow(hospital_id, patient_visit_id)
+
+    with accounting_rls_context(hospital_id):
         invoice = (
             Invoice.objects.select_for_update()
             .filter(id=invoice_id, hospital_id=hospital_id)
@@ -1153,5 +1238,21 @@ def void_invoice(
         invoice.voided_at = timezone.now()
         invoice.save(update_fields=["status", "void_reason", "voided_by_hospital_user_id", "voided_at"])
 
+        is_visit_settled = (
+            _is_visit_billing_settled(hospital_id, patient_visit_id)
+            if patient_visit_id
+            else False
+        )
+
+    if patient_visit_id and is_visit_settled:
+        from apps.workflow.integrations import on_invoice_voided
+
+        on_invoice_voided(
+            hospital_id=hospital_id,
+            patient_visit_id=patient_visit_id,
+            invoice_id=invoice.id,
+            is_visit_settled=is_visit_settled,
+            reason=cleaned_reason,
+        )
+
     return invoice
-    return invoice, created_items

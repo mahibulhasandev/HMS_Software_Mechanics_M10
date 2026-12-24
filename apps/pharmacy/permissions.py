@@ -125,3 +125,33 @@ class IsPharmacistOrAdmin(BasePharmacyPermission):
             }
         else:
             self.allowed_roles = {"hospital_admin", "pharmacist"}
+
+
+class IsPrescribingCatalogReader(BasePharmacyPermission):
+    """
+    Strictly read-only access to the minimal prescribing medicine catalog.
+    Permits SAFE_METHODS only for Doctors, Pharmacists, and Hospital Admins
+    within the active hospital.
+    """
+
+    def __init__(self):
+        Employee, EmployeeRole, ApprovalStatus, EmploymentStatus = get_employee_model_and_enums()
+        if EmployeeRole:
+            self.allowed_roles = {
+                EmployeeRole.HOSPITAL_ADMIN,
+                EmployeeRole.PHARMACIST,
+                EmployeeRole.DOCTOR,
+            }
+        else:
+            self.allowed_roles = {"hospital_admin", "pharmacist", "doctor"}
+
+    def has_permission(self, request, view):
+        if request.method not in permissions.SAFE_METHODS:
+            self.message = "Prescribing catalog is strictly read-only."
+            return False
+        return super().has_permission(request, view)
+
+    def has_object_permission(self, request, view, obj):
+        if request.method not in permissions.SAFE_METHODS:
+            return False
+        return super().has_object_permission(request, view, obj)

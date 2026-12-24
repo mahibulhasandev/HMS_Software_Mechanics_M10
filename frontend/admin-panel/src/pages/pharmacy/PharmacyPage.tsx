@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PackageCheck, PackagePlus, Pencil, Pill, Plus, RefreshCw, Search } from 'lucide-react';
 import { DashboardLayout } from '../../components/layout/DashboardLayout';
 import { Button } from '../../components/common/Button';
@@ -187,7 +187,68 @@ export const PharmacyPage: React.FC = () => {
     completedOnly: false,
   });
 
+  const loadSeqRef = useRef(0);
+  const activeHospitalIdRef = useRef(activeHospitalId);
+
+  useEffect(() => {
+    activeHospitalIdRef.current = activeHospitalId;
+  }, [activeHospitalId]);
+
+  useEffect(() => {
+    loadSeqRef.current += 1;
+    setPrescriptions([]);
+    setBatches([]);
+    setSales([]);
+    setMedicines([]);
+    setCategories([]);
+    setSuppliers([]);
+    setStockTransactions([]);
+    setNewMedCategory('');
+    setNewMedCode('');
+    setNewMedName('');
+    setNewMedGeneric('');
+    setNewMedType('tablet');
+    setNewMedStrength('');
+    setNewMedUnit('Piece');
+    setNewMedPurchasePrice('0.00');
+    setNewMedSellingPrice('0.00');
+    setNewMedReorderLevel(10);
+    setNewMedDescription('');
+    setNewMedActive(true);
+    setNewCategoryName('');
+    setNewSupplierName('');
+    setNewSupplierPhone('');
+    setBatchMedicineId('');
+    setBatchSupplierId('');
+    setBatchNumber('');
+    setBatchMfgDate('');
+    setBatchExpiryDate('');
+    setBatchQtyReceived(1);
+    setBatchPurchasePrice('0.00');
+    setBatchSellingPrice('0.00');
+    setMedSearch('');
+    setMedFilter('all');
+    setEditingMed(null);
+    setSelectedBatches({});
+    setDispenseQty({});
+    setQueueStatus('');
+    setDateMode('order');
+    setDateFrom('');
+    setDateTo('');
+    setCompletedOnly(false);
+    setAppliedFilters({
+      status: '',
+      dateMode: 'order',
+      dateFrom: '',
+      dateTo: '',
+      completedOnly: false,
+    });
+    setError(null);
+    setSuccess(null);
+  }, [activeHospitalId]);
+
   const loadData = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     if (!activeHospitalId) {
       setLoading(false);
       setError('No active hospital selected.');
@@ -253,6 +314,7 @@ export const PharmacyPage: React.FC = () => {
           { hospitalId: activeHospitalId }
         ),
       ]);
+      if (seq !== loadSeqRef.current) return;
       setPrescriptions(unwrapList(pRes));
       setBatches(unwrapList(bRes));
       setSales(unwrapList(sRes));
@@ -263,12 +325,20 @@ export const PharmacyPage: React.FC = () => {
       setCategories(catList);
       setSuppliers(supList);
       setStockTransactions(unwrapList(txRes));
-      if (catList.length > 0) setNewMedCategory((prev) => prev || catList[0].id);
-      if (medList.length > 0) setBatchMedicineId((prev) => prev || medList[0].id);
+      setNewMedCategory((prev) =>
+        prev && catList.some((c) => c.id === prev) ? prev : (catList[0]?.id ?? '')
+      );
+      setBatchMedicineId((prev) =>
+        prev && medList.some((m) => m.id === prev) ? prev : (medList[0]?.id ?? '')
+      );
+      setBatchSupplierId((prev) =>
+        prev && supList.some((s) => s.id === prev) ? prev : ''
+      );
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setError(describeApiError(err, 'Failed to load pharmacy data.'));
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   }, [activeHospitalId, appliedFilters]);
 
@@ -429,7 +499,8 @@ export const PharmacyPage: React.FC = () => {
 
   const handleQuickCreateCategory = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeHospitalId || !newCategoryName.trim() || creatingCategory) return;
+    const requestHospitalId = activeHospitalId;
+    if (!requestHospitalId || !newCategoryName.trim() || creatingCategory) return;
     setCreatingCategory(true);
     setError(null);
     setSuccess(null);
@@ -439,27 +510,31 @@ export const PharmacyPage: React.FC = () => {
         {
           method: 'POST',
           body: JSON.stringify({
-            hospital: activeHospitalId,
+            hospital: requestHospitalId,
             name: newCategoryName.trim(),
             is_active: true,
           }),
         },
-        { hospitalId: activeHospitalId }
+        { hospitalId: requestHospitalId }
       );
+      if (activeHospitalIdRef.current !== requestHospitalId) return;
       setNewCategoryName('');
       setSuccess(`Category '${created.name}' added.`);
       await loadData();
+      if (activeHospitalIdRef.current !== requestHospitalId) return;
       setNewMedCategory(created.id);
     } catch (err) {
+      if (activeHospitalIdRef.current !== requestHospitalId) return;
       setError(describeApiError(err, 'Failed to create medicine category.'));
     } finally {
-      setCreatingCategory(false);
+      if (activeHospitalIdRef.current === requestHospitalId) setCreatingCategory(false);
     }
   };
 
   const handleQuickCreateSupplier = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeHospitalId || !newSupplierName.trim() || !newSupplierPhone.trim() || creatingSupplier) return;
+    const requestHospitalId = activeHospitalId;
+    if (!requestHospitalId || !newSupplierName.trim() || !newSupplierPhone.trim() || creatingSupplier) return;
     setCreatingSupplier(true);
     setError(null);
     setSuccess(null);
@@ -469,27 +544,33 @@ export const PharmacyPage: React.FC = () => {
         {
           method: 'POST',
           body: JSON.stringify({
-            hospital: activeHospitalId,
+            hospital: requestHospitalId,
             name: newSupplierName.trim(),
             phone: newSupplierPhone.trim(),
             is_active: true,
           }),
         },
-        { hospitalId: activeHospitalId }
+        { hospitalId: requestHospitalId }
       );
+      if (activeHospitalIdRef.current !== requestHospitalId) return;
       setNewSupplierName('');
       setNewSupplierPhone('');
       setSuccess(`Supplier '${created.name}' added.`);
       await loadData();
+      if (activeHospitalIdRef.current !== requestHospitalId) return;
       setBatchSupplierId(created.id);
     } catch (err) {
+      if (activeHospitalIdRef.current !== requestHospitalId) return;
       setError(describeApiError(err, 'Failed to create supplier.'));
+    } finally {
+      if (activeHospitalIdRef.current === requestHospitalId) setCreatingSupplier(false);
     }
   };
 
   const handleCreateMedicine = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeHospitalId || submittingMedicine) return;
+    const requestHospitalId = activeHospitalId;
+    if (!requestHospitalId || submittingMedicine) return;
     if (!newMedCategory || !newMedCode.trim() || !newMedName.trim()) {
       setError('Category, medicine code, and medicine name are required.');
       return;
@@ -509,7 +590,7 @@ export const PharmacyPage: React.FC = () => {
         {
           method: 'POST',
           body: JSON.stringify({
-            hospital: activeHospitalId,
+            hospital: requestHospitalId,
             category: newMedCategory,
             medicine_code: newMedCode.trim(),
             name: newMedName.trim(),
@@ -524,8 +605,9 @@ export const PharmacyPage: React.FC = () => {
             is_active: newMedActive,
           }),
         },
-        { hospitalId: activeHospitalId }
+        { hospitalId: requestHospitalId }
       );
+      if (activeHospitalIdRef.current !== requestHospitalId) return;
       setSuccess(`Medicine '${created.name}' (${created.medicine_code}) created.`);
       setNewMedCode('');
       setNewMedName('');
@@ -533,11 +615,13 @@ export const PharmacyPage: React.FC = () => {
       setNewMedStrength('');
       setNewMedDescription('');
       await loadData();
+      if (activeHospitalIdRef.current !== requestHospitalId) return;
       setBatchMedicineId(created.id);
     } catch (err) {
+      if (activeHospitalIdRef.current !== requestHospitalId) return;
       setError(describeApiError(err, 'Failed to create medicine.'));
     } finally {
-      setSubmittingMedicine(false);
+      if (activeHospitalIdRef.current === requestHospitalId) setSubmittingMedicine(false);
     }
   };
 

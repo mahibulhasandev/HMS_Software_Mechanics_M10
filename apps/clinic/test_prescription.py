@@ -538,12 +538,13 @@ class PrescriptionAndItemAPITests(TestCase):
         # Should be 404 (scoped queryset) or 403 (permission denied)
         self.assertIn(res_update.status_code, [status.HTTP_404_NOT_FOUND, status.HTTP_403_FORBIDDEN])
 
-        # Delete attempt
+        # Delete attempt (hard DELETE disabled -> 405)
         res_delete = self.client.delete(
             f"/api/clinic/prescriptions/{prescription.id}/",
             HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
         )
-        self.assertIn(res_delete.status_code, [status.HTTP_404_NOT_FOUND, status.HTTP_403_FORBIDDEN])
+        self.assertEqual(res_delete.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        self.assertTrue(Prescription.objects.filter(id=prescription.id).exists())
 
     def test_cross_hospital_isolation(self):
         """Doctor from Hospital B cannot view, create, or alter prescriptions in Hospital A."""
@@ -653,12 +654,14 @@ class PrescriptionAndItemAPITests(TestCase):
         )
         self.assertEqual(res_rx_patch.status_code, status.HTTP_400_BAD_REQUEST)
 
-        # 2. Delete prescription -> rejected
+        # 2. Delete prescription -> disabled (405) and preserves items
         res_rx_del = self.client.delete(
             f"/api/clinic/prescriptions/{prescription.id}/",
             HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
         )
-        self.assertEqual(res_rx_del.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(res_rx_del.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        self.assertTrue(Prescription.objects.filter(id=prescription.id).exists())
+        self.assertTrue(PrescriptionItem.objects.filter(id=item.id).exists())
 
         # 3. Add item to prescription -> rejected
         res_add_item = self.client.post(
@@ -834,3 +837,47 @@ class PrescriptionAndItemAPITests(TestCase):
         results_p = res_p.data["results"] if isinstance(res_p.data, dict) and "results" in res_p.data else res_p.data
         self.assertEqual(len(results_p), 1)
         self.assertEqual(results_p[0]["id"], str(rx2.id))
+
+    def test_l1_clinic_hard_delete_disabled_and_schedule_delete_preserved(self):
+        from apps.clinic.models import Appointment, DoctorSchedule
+        import datetime
+
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+        rx = Prescription.objects.create(
+            hospital=self.hospital_a,
+            consultation=self.consultation1,
+        )
+        appt = Appointment.objects.create(
+            hospital=self.hospital_a,
+            patient=self.patient1,
+            doctor=self.consultation1.doctor,
+            appointment_date=timezone.localdate(),
+            appointment_time=datetime.time(10, 0),
+        )
+        schedule = DoctorSchedule.objects.create(
+            hospital=self.hospital_a,
+            doctor=self.consultation1.doctor,
+            weekday=0,
+            start_time=datetime.time(9, 0),
+            end_time=datetime.time(12, 0),
+            slot_minutes=15,
+            max_patients=12,
+            valid_from=timezone.localdate(),
+        )
+
+        self.client.force_login(self.user_admin)
+        for url in (
+            f"/api/clinic/appointments/{appt.id}/",
+            f"/api/clinic/consultations/{self.consultation1.id}/",
+            f"/api/clinic/prescriptions/{rx.id}/",
+        ):
+            res = self.client.delete(url, **headers)
+            self.assertEqual(res.status_code, status.HTTP_405_METHOD_NOT_ALLOWED, url)
+
+        self.assertTrue(Appointment.objects.filter(id=appt.id).exists())
+        self.assertTrue(Consultation.objects.filter(id=self.consultation1.id).exists())
+        self.assertTrue(Prescription.objects.filter(id=rx.id).exists())
+
+        # DoctorSchedule deletion remains allowed for Hospital Admin
+        sched_del = self.client.delete(f"/api/clinic/schedules/{schedule.id}/", **headers)
+        self.assertEqual(sched_del.status_code, status.HTTP_204_NO_CONTENT)
