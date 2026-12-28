@@ -24,6 +24,16 @@ db.sqlite3-journal
 test_db.sqlite3
 media/
 staticfiles/
+backend/media/
+backend/staticfiles/
+
+# ==============================
+# Node / Frontend
+# ==============================
+node_modules/
+frontend/admin-panel/dist/
+frontend/admin-panel/.env
+frontend/admin-panel/.env.*
 
 # ==============================
 # Environment Variables
@@ -31,6 +41,9 @@ staticfiles/
 .env
 .env.*
 !.env.example
+backend/.env
+backend/.env.*
+!backend/.env.example
 
 # ==============================
 # PostgreSQL
