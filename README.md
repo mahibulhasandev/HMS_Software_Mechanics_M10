@@ -10,9 +10,10 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python"/>
-  <img src="https://img.shields.io/badge/Django-5.2%2B-092E20?style=for-the-badge&logo=django&logoColor=white" alt="Django"/>
+  <img src="https://img.shields.io/badge/Django-6.1.2-092E20?style=for-the-badge&logo=django&logoColor=white" alt="Django"/>
   <img src="https://img.shields.io/badge/DRF-REST%20API-red?style=for-the-badge&logo=django" alt="DRF"/>
-  <img src="https://img.shields.io/badge/PostgreSQL-17-4169E1?style=for-the-badge&logo=postgresql&logoColor=white" alt="PostgreSQL"/>
+  <img src="https://img.shields.io/badge/PostgreSQL-16-4169E1?style=for-the-badge&logo=postgresql&logoColor=white" alt="PostgreSQL"/>
+  <img src="https://img.shields.io/badge/React-18%20%2B%20Vite-61DAFB?style=for-the-badge&logo=react&logoColor=black" alt="React"/>
   <img src="https://img.shields.io/badge/Docker-Enabled-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker"/>
 </p>
 
@@ -43,9 +44,10 @@ The project follows a modular architecture where each department manages its own
 | Technology | Purpose |
 |---|---|
 | Python | Backend Programming Language |
-| Django 5.2+ | Web Framework |
-| Django REST Framework | REST API Development |
-| PostgreSQL 17 | Relational Database |
+| Django 6.1.2 | Web Framework |
+| Django REST Framework 3.18.3 | REST API Development |
+| PostgreSQL 16 | Relational Database |
+| React 18 + Vite 6 + TypeScript + Tailwind CSS | Frontend Admin Panel |
 | Docker | Containerization |
 | Docker Compose | Multi-container Management |
 | Git & GitHub | Version Control & Collaboration |
@@ -81,32 +83,49 @@ The application follows a modular departmental architecture.
 
 ## 📂 Project Structure
 
-A suggested Django project structure:
-
 ```text
 HMS_Software_Mechanics_M10/
 │
-├── apps/
-│   ├── clinic/
-│   ├── diagnostic/
-│   ├── accounting/
-│   └── super_admin/
+├── backend/
+│   ├── apps/
+│   │   ├── accounting/
+│   │   ├── clinic/
+│   │   ├── core/
+│   │   ├── diagnostic/
+│   │   ├── doctors/
+│   │   ├── hospitals/
+│   │   ├── patients/
+│   │   ├── pharmacy/
+│   │   └── workflow/
+│   ├── hms/
+│   │   ├── asgi.py
+│   │   ├── settings.py
+│   │   ├── urls.py
+│   │   └── wsgi.py
+│   ├── .env.example
+│   ├── manage.py
+│   └── requirements.txt
 │
-├── config/
-│   ├── settings/
-│   ├── urls.py
-│   └── wsgi.py
+├── frontend/
+│   └── admin-panel/
+│       ├── public/
+│       ├── src/
+│       ├── tests/
+│       ├── package.json
+│       ├── package-lock.json
+│       ├── tailwind.config.js
+│       ├── tsconfig.json
+│       └── vite.config.ts
 │
-├── requirements.txt
-├── manage.py
-├── Dockerfile
+├── docs/
+│   ├── DIAGNOSTIC_API_GUIDE.md
+│   └── reports/
+│
+├── postman/
 ├── docker-compose.yml
-├── .env.example
 ├── .gitignore
 └── README.md
 ```
-
-*The structure above is illustrative. Actual directories may differ as development progresses.*
 
 ---
 
@@ -173,48 +192,84 @@ Upgrade pip:
 python -m pip install --upgrade pip
 ```
 
-Install project requirements:
+Install backend Python requirements:
 
 ```bash
-pip install -r requirements.txt
+pip install -r backend/requirements.txt
+```
+
+Install frontend dependencies:
+
+```bash
+cd frontend/admin-panel
+npm ci
 ```
 
 ---
 
 ## ⚙️ Environment Configuration
 
-Create your environment file:
+Create your backend environment file:
 
 ```bash
-cp .env.example .env
+cp backend/.env.example backend/.env
 ```
 
 On Windows PowerShell:
 
 ```powershell
-Copy-Item .env.example .env
+Copy-Item backend\.env.example backend\.env
 ```
 
-Example configuration:
+> Note: `backend/hms/settings.py` reads variables directly from the process environment (no `python-dotenv` auto-loading). Export or load `backend/.env` into your shell when overriding default development values.
+
+Example configuration (matches `backend/.env.example`):
 
 ```env
-DEBUG=True
+DJANGO_ENV=development
+DJANGO_DEBUG=true
+DJANGO_SECRET_KEY=replace-with-a-strong-random-secret-key-at-least-50-chars-long
 
-SECRET_KEY=your-secret-key
+DJANGO_ALLOWED_HOSTS=localhost,127.0.0.1
+DJANGO_CSRF_TRUSTED_ORIGINS=http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173
 
-POSTGRES_DB=hms_database
+DJANGO_SESSION_COOKIE_SECURE=false
+DJANGO_CSRF_COOKIE_SECURE=false
+DJANGO_SESSION_COOKIE_SAMESITE=Lax
+DJANGO_CSRF_COOKIE_SAMESITE=Lax
+DJANGO_BEHIND_TLS_PROXY=false
+DJANGO_SECURE_SSL_REDIRECT=false
+DJANGO_SECURE_HSTS_SECONDS=0
+
+POSTGRES_DB=mydatabase
 POSTGRES_USER=admin
-POSTGRES_PASSWORD=your_database_password
-POSTGRES_HOST=postgres-db
+POSTGRES_PASSWORD=admin123
+POSTGRES_HOST=localhost
 POSTGRES_PORT=5432
+
+DJANGO_STATIC_URL=static/
+DJANGO_STATIC_ROOT=staticfiles
+DJANGO_LOG_LEVEL=INFO
+```
+
+Optional email/SMTP variables supported in `backend/hms/settings.py`:
+
+```env
+DJANGO_EMAIL_BACKEND=django.core.mail.backends.console.EmailBackend
+EMAIL_HOST=localhost
+EMAIL_PORT=587
+EMAIL_USE_TLS=true
+EMAIL_HOST_USER=
+EMAIL_HOST_PASSWORD=
+DEFAULT_FROM_EMAIL=noreply@hms.local
 ```
 
 **Important:**
 
 - Never commit your actual `.env` file.
-- Keep your `SECRET_KEY` private.
+- Keep your `DJANGO_SECRET_KEY` private (minimum 50 characters in production).
 - Use strong database credentials.
-- Set `DEBUG=False` in production.
+- Set `DJANGO_ENV=production` and `DJANGO_DEBUG=false` in production.
 
 Use the environment variable names expected by the project's settings.
 
@@ -231,10 +286,10 @@ docker --version
 docker compose version
 ```
 
-### 2. Build and Start Containers
+### 2. Start Containers
 
 ```bash
-docker compose up --build -d
+docker compose up -d
 ```
 
 ### 3. Check Running Containers
@@ -267,7 +322,11 @@ docker compose down -v
 
 ## 🗄️ Database Migration
 
-After configuring PostgreSQL and environment variables, execute the following commands.
+After configuring PostgreSQL and environment variables, run Django commands from the `backend/` directory:
+
+```bash
+cd backend
+```
 
 ### Create Migrations
 
@@ -295,15 +354,16 @@ python manage.py createsuperuser
 
 ---
 
-## ▶️ Run Development Server
+## ▶️ Run Development Servers
 
-Start the Django development server:
+### Backend (Django)
 
 ```bash
+cd backend
 python manage.py runserver
 ```
 
-The application will be available at:
+The backend API will be available at:
 
 ```text
 http://127.0.0.1:8000/
@@ -314,6 +374,15 @@ Django Admin:
 ```text
 http://127.0.0.1:8000/admin/
 ```
+
+### Frontend (React + Vite)
+
+```bash
+cd frontend/admin-panel
+npm run dev
+```
+
+The Vite dev server runs at `http://localhost:3000` by default (per `frontend/admin-panel/vite.config.ts`) and proxies `/api` requests to `http://127.0.0.1:8000`.
 
 ---
 
@@ -436,16 +505,29 @@ The `main` branch is protected.
 
 # 🧪 Testing
 
-Run the Django test suite:
+### Backend
+
+Run the full Django test suite:
 
 ```bash
-python manage.py test
+cd backend
+python manage.py test apps
 ```
 
 For a specific application:
 
 ```bash
+cd backend
 python manage.py test apps.clinic
+```
+
+### Frontend
+
+```bash
+cd frontend/admin-panel
+npx tsc --noEmit
+npm test
+npm run build
 ```
 
 ---
@@ -464,6 +546,7 @@ python manage.py test apps.clinic
 Check migration status:
 
 ```bash
+cd backend
 python manage.py showmigrations
 ```
 
@@ -480,6 +563,7 @@ sudo lsof -i :8000
 Run Django on another port:
 
 ```bash
+cd backend
 python manage.py runserver 8001
 ```
 
