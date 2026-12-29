@@ -25,6 +25,7 @@ export interface EmploymentSummary {
   id?: string;
   hospital_id: string;
   hospital__name: string;
+  hospital__status?: string;
   department__name?: string | null;
   employee_id?: string;
   designation: string;

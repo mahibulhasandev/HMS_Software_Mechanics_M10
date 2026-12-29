@@ -16,6 +16,22 @@ def get_employee_model_and_enums():
         return None, None, None, None
 
 
+def has_inactive_hospital_membership(user, hospital_id=None):
+    if not user or not user.is_authenticated:
+        return False
+    Employee, _, ApprovalStatus, EmploymentStatus = get_employee_model_and_enums()
+    if Employee is None:
+        return False
+    qs = Employee.objects.filter(
+        user=user,
+        approval_status=ApprovalStatus.APPROVED,
+        employment_status=EmploymentStatus.ACTIVE,
+    ).exclude(hospital__status="active")
+    if hospital_id is not None:
+        qs = qs.filter(hospital_id=hospital_id)
+    return qs.exists()
+
+
 def get_active_employee_for_hospital(user, hospital_id):
     if not user or not user.is_authenticated or not hospital_id:
         return None
@@ -25,6 +41,7 @@ def get_active_employee_for_hospital(user, hospital_id):
     return Employee.objects.filter(
         user=user,
         hospital_id=hospital_id,
+        hospital__status="active",
         approval_status=ApprovalStatus.APPROVED,
         employment_status=EmploymentStatus.ACTIVE,
     ).first()
@@ -101,8 +118,6 @@ class IsHospitalStaffForDiagnostic(permissions.BasePermission):
         # Result entry and item processing are Diagnostic department actions.
         # Doctors may create orders, but must not enter lab results or complete
         # order items through generic model endpoints.
-        if view_name == "TestResultViewSet" and request.method == "DELETE":
-            return {EmployeeRole.HOSPITAL_ADMIN}
         if view_name == "TestResultViewSet" and request.method not in permissions.SAFE_METHODS:
             return lab_processing_roles
         if view_name == "DiagnosticReportViewSet" and action_name in (
@@ -190,16 +205,22 @@ class IsHospitalStaffForDiagnostic(permissions.BasePermission):
         if hospital_id:
             employee = get_active_employee_for_hospital(request.user, hospital_id)
             if not employee:
+                if has_inactive_hospital_membership(request.user, hospital_id):
+                    self.message = "This hospital is currently suspended or inactive."
                 return False
             request.active_employee = employee
             return employee.role in self.allowed_roles(request, EmployeeRole, view)
 
-        return Employee.objects.filter(
+        has_active = Employee.objects.filter(
             user=request.user,
+            hospital__status="active",
             role__in=self.allowed_roles(request, EmployeeRole, view),
             approval_status=ApprovalStatus.APPROVED,
             employment_status=EmploymentStatus.ACTIVE,
         ).exists()
+        if not has_active and has_inactive_hospital_membership(request.user):
+            self.message = "Your hospital is currently suspended or inactive."
+        return has_active
 
     def has_object_permission(self, request, view, obj):
         if not request.user or not request.user.is_authenticated or not request.user.is_active:

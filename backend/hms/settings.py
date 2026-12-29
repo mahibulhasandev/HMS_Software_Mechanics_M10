@@ -57,19 +57,54 @@ if IS_PRODUCTION and (not ALLOWED_HOSTS or "*" in ALLOWED_HOSTS):
 
 CSRF_TRUSTED_ORIGINS = _env_list(
     "DJANGO_CSRF_TRUSTED_ORIGINS",
-    [
+    []
+    if IS_PRODUCTION
+    else [
         "http://localhost:3000",
         "http://127.0.0.1:3000",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     ],
 )
+if IS_PRODUCTION:
+    if not CSRF_TRUSTED_ORIGINS:
+        raise ImproperlyConfigured(
+            "DJANGO_CSRF_TRUSTED_ORIGINS must explicitly list HTTPS frontend origins in production."
+        )
+    if any("*" in origin or not origin.startswith("https://") for origin in CSRF_TRUSTED_ORIGINS):
+        raise ImproperlyConfigured(
+            "DJANGO_CSRF_TRUSTED_ORIGINS entries must be explicit https:// origins (no wildcards) in production."
+        )
 
 SESSION_COOKIE_SECURE = _env_bool("DJANGO_SESSION_COOKIE_SECURE", IS_PRODUCTION)
 CSRF_COOKIE_SECURE = _env_bool("DJANGO_CSRF_COOKIE_SECURE", IS_PRODUCTION)
 SESSION_COOKIE_HTTPONLY = True
-SESSION_COOKIE_SAMESITE = os.environ.get("DJANGO_SESSION_COOKIE_SAMESITE", "Lax")
-CSRF_COOKIE_SAMESITE = os.environ.get("DJANGO_CSRF_COOKIE_SAMESITE", "Lax")
+# Keep csrftoken readable by same-origin JS (authService.ts sends X-CSRFToken header).
+CSRF_COOKIE_HTTPONLY = False
+SESSION_COOKIE_SAMESITE = os.environ.get("DJANGO_SESSION_COOKIE_SAMESITE", "Lax").strip()
+CSRF_COOKIE_SAMESITE = os.environ.get("DJANGO_CSRF_COOKIE_SAMESITE", "Lax").strip()
+
+_VALID_SAMESITE = {"Lax", "Strict", "None"}
+if SESSION_COOKIE_SAMESITE not in _VALID_SAMESITE:
+    raise ImproperlyConfigured(
+        "DJANGO_SESSION_COOKIE_SAMESITE must be one of: Lax, Strict, None."
+    )
+if CSRF_COOKIE_SAMESITE not in _VALID_SAMESITE:
+    raise ImproperlyConfigured(
+        "DJANGO_CSRF_COOKIE_SAMESITE must be one of: Lax, Strict, None."
+    )
+if IS_PRODUCTION and (not SESSION_COOKIE_SECURE or not CSRF_COOKIE_SECURE):
+    raise ImproperlyConfigured(
+        "DJANGO_SESSION_COOKIE_SECURE and DJANGO_CSRF_COOKIE_SECURE must be True in production."
+    )
+if SESSION_COOKIE_SAMESITE == "None" and not SESSION_COOKIE_SECURE:
+    raise ImproperlyConfigured(
+        "DJANGO_SESSION_COOKIE_SECURE must be True when DJANGO_SESSION_COOKIE_SAMESITE=None."
+    )
+if CSRF_COOKIE_SAMESITE == "None" and not CSRF_COOKIE_SECURE:
+    raise ImproperlyConfigured(
+        "DJANGO_CSRF_COOKIE_SECURE must be True when DJANGO_CSRF_COOKIE_SAMESITE=None."
+    )
 if _env_bool("DJANGO_BEHIND_TLS_PROXY", False):
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 
@@ -77,6 +112,9 @@ SECURE_SSL_REDIRECT = _env_bool("DJANGO_SECURE_SSL_REDIRECT", IS_PRODUCTION)
 SECURE_HSTS_SECONDS = int(os.environ.get("DJANGO_SECURE_HSTS_SECONDS", "31536000" if IS_PRODUCTION else "0"))
 SECURE_HSTS_INCLUDE_SUBDOMAINS = _env_bool("DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAINS", IS_PRODUCTION)
 SECURE_HSTS_PRELOAD = _env_bool("DJANGO_SECURE_HSTS_PRELOAD", False)
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = "DENY"
+SECURE_REFERRER_POLICY = os.environ.get("DJANGO_SECURE_REFERRER_POLICY", "same-origin").strip()
 
 
 
@@ -114,6 +152,7 @@ AUTHENTICATION_BACKENDS = [
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
@@ -155,16 +194,39 @@ if IS_PRODUCTION:
             f"Missing required production database environment variables: {', '.join(missing_db_vars)}"
         )
 
+_pg_host = os.environ.get('POSTGRES_HOST', 'localhost').strip()
+_default_sslmode = (
+    'require'
+    if (IS_PRODUCTION and _pg_host not in ('localhost', '127.0.0.1', ''))
+    else ''
+)
+_pg_sslmode = os.environ.get('POSTGRES_SSLMODE', _default_sslmode).strip()
+_pg_conn_max_age = int(os.environ.get('POSTGRES_CONN_MAX_AGE', '0'))
+_pg_connect_timeout_raw = os.environ.get(
+    'POSTGRES_CONNECT_TIMEOUT',
+    '10' if IS_PRODUCTION else '',
+).strip()
+
+_db_options = {}
+if _pg_sslmode:
+    _db_options['sslmode'] = _pg_sslmode
+if _pg_connect_timeout_raw:
+    _db_options['connect_timeout'] = int(_pg_connect_timeout_raw)
+
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.postgresql',
         'NAME': os.environ.get('POSTGRES_DB', 'mydatabase'),
         'USER': os.environ.get('POSTGRES_USER', 'admin'),
         'PASSWORD': os.environ.get('POSTGRES_PASSWORD', 'admin123'),
-        'HOST': os.environ.get('POSTGRES_HOST', 'localhost'),
+        'HOST': _pg_host,
         'PORT': os.environ.get('POSTGRES_PORT', '5432'),
+        'CONN_MAX_AGE': _pg_conn_max_age,
+        'CONN_HEALTH_CHECKS': True,
     }
 }
+if _db_options:
+    DATABASES['default']['OPTIONS'] = _db_options
 
 
 # Password validation
@@ -201,8 +263,73 @@ USE_TZ = True
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/6.1/howto/static-files/
 
-STATIC_URL = os.environ.get('DJANGO_STATIC_URL', 'static/')
+STATIC_URL = os.environ.get('DJANGO_STATIC_URL', '/static/')
 STATIC_ROOT = Path(os.environ.get('DJANGO_STATIC_ROOT', str(BASE_DIR / 'staticfiles')))
+
+MEDIA_URL = os.environ.get('DJANGO_MEDIA_URL', '/media/')
+MEDIA_ROOT = Path(os.environ.get('DJANGO_MEDIA_ROOT', str(BASE_DIR / 'media')))
+
+DJANGO_MEDIA_STORAGE_BACKEND = os.environ.get('DJANGO_MEDIA_STORAGE_BACKEND', 'local').strip().lower()
+if DJANGO_MEDIA_STORAGE_BACKEND not in {'local', 's3'}:
+    raise ImproperlyConfigured(
+        "DJANGO_MEDIA_STORAGE_BACKEND must be one of: local, s3."
+    )
+
+if DJANGO_MEDIA_STORAGE_BACKEND == 's3':
+    _s3_required = {
+        'DJANGO_S3_BUCKET_NAME': os.environ.get('DJANGO_S3_BUCKET_NAME', '').strip(),
+        'DJANGO_S3_ACCESS_KEY_ID': os.environ.get('DJANGO_S3_ACCESS_KEY_ID', '').strip(),
+        'DJANGO_S3_SECRET_ACCESS_KEY': os.environ.get('DJANGO_S3_SECRET_ACCESS_KEY', '').strip(),
+    }
+    _missing_s3 = [k for k, v in _s3_required.items() if not v]
+    if _missing_s3:
+        raise ImproperlyConfigured(
+            f"Missing required S3 storage environment variables: {', '.join(_missing_s3)}"
+        )
+    _s3_options = {
+        'bucket_name': _s3_required['DJANGO_S3_BUCKET_NAME'],
+        'access_key': _s3_required['DJANGO_S3_ACCESS_KEY_ID'],
+        'secret_key': _s3_required['DJANGO_S3_SECRET_ACCESS_KEY'],
+        'location': os.environ.get('DJANGO_S3_LOCATION', 'media').strip().strip('/') or 'media',
+        'default_acl': None,
+        'file_overwrite': False,
+        'querystring_auth': _env_bool('DJANGO_S3_QUERYSTRING_AUTH', True),
+        'querystring_expire': int(os.environ.get('DJANGO_S3_URL_EXPIRE_SECONDS', '300')),
+    }
+    _s3_region = os.environ.get('DJANGO_S3_REGION_NAME', '').strip()
+    _s3_endpoint = os.environ.get('DJANGO_S3_ENDPOINT_URL', '').strip()
+    _s3_custom_domain = os.environ.get('DJANGO_S3_CUSTOM_DOMAIN', '').strip()
+    if _s3_region:
+        _s3_options['region_name'] = _s3_region
+    if _s3_endpoint:
+        _s3_options['endpoint_url'] = _s3_endpoint
+    if _s3_custom_domain:
+        _s3_options['custom_domain'] = _s3_custom_domain
+    _default_storage = {
+        'BACKEND': 'storages.backends.s3.S3Storage',
+        'OPTIONS': _s3_options,
+    }
+else:
+    if IS_PRODUCTION and not _env_bool('DJANGO_ALLOW_EPHEMERAL_MEDIA', False):
+        raise ImproperlyConfigured(
+            "DJANGO_MEDIA_STORAGE_BACKEND must be 's3' in production so user uploads "
+            "are not lost on ephemeral container storage (or explicitly set "
+            "DJANGO_ALLOW_EPHEMERAL_MEDIA=true to temporarily override)."
+        )
+    _default_storage = {
+        'BACKEND': 'django.core.files.storage.FileSystemStorage',
+    }
+
+STORAGES = {
+    'default': _default_storage,
+    'staticfiles': {
+        'BACKEND': (
+            'whitenoise.storage.CompressedManifestStaticFilesStorage'
+            if (IS_PRODUCTION or not DEBUG)
+            else 'django.contrib.staticfiles.storage.StaticFilesStorage'
+        ),
+    },
+}
 
 DJANGO_LOG_LEVEL = os.environ.get('DJANGO_LOG_LEVEL', 'INFO' if IS_PRODUCTION else 'WARNING').upper()
 
@@ -263,3 +390,7 @@ REST_FRAMEWORK = {
         "rest_framework.filters.OrderingFilter",
     ],
 }
+if IS_PRODUCTION and not DEBUG:
+    REST_FRAMEWORK["DEFAULT_RENDERER_CLASSES"] = [
+        "rest_framework.renderers.JSONRenderer",
+    ]

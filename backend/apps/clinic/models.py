@@ -287,7 +287,7 @@ class Diagnosis(models.Model):
 
     consultation = models.ForeignKey(
         Consultation,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name="diagnoses",
     )
 
@@ -377,7 +377,7 @@ class PrescriptionItem(models.Model):
 
     prescription = models.ForeignKey(
         Prescription,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name="items",
     )
 

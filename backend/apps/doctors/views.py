@@ -142,13 +142,17 @@ class DoctorViewSet(viewsets.ModelViewSet):
         include_inactive = self.request.query_params.get("include_inactive", "").lower() in {
             "1", "true", "yes",
         }
+        employee = getattr(self.request, "active_employee", None)
+        is_admin = self.request.user.is_superuser or (
+            employee is not None and employee.role == EmployeeRole.HOSPITAL_ADMIN
+        )
+        is_admin_detail_action = is_admin and self.action in {
+            "retrieve", "update", "partial_update", "destroy",
+        }
         if include_inactive:
-            employee = getattr(self.request, "active_employee", None)
-            if not self.request.user.is_superuser and (
-                not employee or employee.role != EmployeeRole.HOSPITAL_ADMIN
-            ):
+            if not is_admin:
                 raise PermissionDenied("Only hospital administrators may include inactive doctors.")
-        else:
+        elif not is_admin_detail_action:
             queryset = queryset.filter(status=Doctor.Status.ACTIVE)
 
         return (

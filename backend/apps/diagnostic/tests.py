@@ -4483,3 +4483,57 @@ class DiagnosticFinalCompletionTests(BaseDiagnosticTestCase):
         ):
             res = self.client.get(path, **headers_a)
             self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN, (path, res.data))
+
+    def test_p0_3_diagnostic_children_protected_from_parent_delete(self):
+        """P0.3: Deleting TestOrder, TestOrderItem, or DiagnosticReport with children raises ProtectedError."""
+        from django.db.models import ProtectedError
+        from django.utils import timezone
+        from apps.diagnostic.models import (
+            DiagnosticReport,
+            ReportAccessToken,
+            TestOrder,
+            TestOrderItem,
+            TestResult,
+        )
+
+        order = TestOrder.objects.create(
+            hospital_id=self.hospital_a.id,
+            patient=self.patient_a,
+            status=TestOrder.Status.PENDING,
+        )
+        item = TestOrderItem.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=order,
+            manual_test_name="Protected Diagnostic Test",
+            status=TestOrderItem.Status.ORDERED,
+        )
+        with self.assertRaises(ProtectedError):
+            order.delete()
+
+        TestResult.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order_item=item,
+            parameter_name="Hemoglobin",
+            result_value="13.5",
+        )
+        with self.assertRaises(ProtectedError):
+            item.delete()
+
+        report = DiagnosticReport.objects.create(
+            hospital_id=self.hospital_a.id,
+            test_order=order,
+            report_number=f"DR-P03-{uuid.uuid4().hex[:6]}",
+            summary="Protected report",
+            status=DiagnosticReport.Status.VERIFIED,
+            verified_at=timezone.now(),
+        )
+        ReportAccessToken.objects.create(
+            hospital_id=self.hospital_a.id,
+            report=report,
+            token_hash=ReportAccessToken.hash_token(f"raw-p03-{uuid.uuid4().hex}"),
+            expires_at=timezone.now() + timezone.timedelta(days=1),
+        )
+        with self.assertRaises(ProtectedError):
+            report.delete()
+        with self.assertRaises(ProtectedError):
+            order.delete()

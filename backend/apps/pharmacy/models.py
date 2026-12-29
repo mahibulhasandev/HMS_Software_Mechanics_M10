@@ -394,7 +394,7 @@ class PurchaseItem(models.Model):
 
     purchase = models.ForeignKey(
         Purchase,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name="items",
     )
 
@@ -557,7 +557,7 @@ class MedicineSaleItem(models.Model):
 
     sale = models.ForeignKey(
         MedicineSale,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name="items",
     )
 

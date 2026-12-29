@@ -742,3 +742,212 @@ class CoreSecurityHardeningTests(TestCase):
         )
         self.assertEqual(reset_res.status_code, status.HTTP_400_BAD_REQUEST, reset_res.data)
 
+    def test_p0_1_suspended_hospital_blocks_staff_login_and_api_allows_superuser(self):
+        """
+        P0.1: When a hospital is suspended/inactive:
+        - Normal staff login is rejected with 403 and no session is created.
+        - Existing authenticated sessions are blocked (403) from hospital APIs.
+        - Platform Super Admin retains access to manage and reactivate the hospital.
+        """
+        superuser = User.objects.create_superuser(
+            email="p01.super@hms.org",
+            password="SuperPassword!123",
+        )
+
+        # Log in doctor BEFORE suspension to simulate an existing active session
+        self.client.force_login(self.doctor_a_user)
+        ok_res = self.client.get(
+            "/api/core/departments/",
+            HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
+        )
+        self.assertEqual(ok_res.status_code, status.HTTP_200_OK)
+
+        # Suspend Hospital A
+        self.hospital_a.status = Hospital.Status.SUSPENDED
+        self.hospital_a.save(update_fields=["status"])
+
+        # Existing session is immediately blocked on core, patients, and diagnostic APIs
+        for path in ("/api/core/departments/", "/api/patients/", "/api/diagnostic/test-categories/"):
+            blocked = self.client.get(path, HTTP_X_HOSPITAL_ID=str(self.hospital_a.id))
+            self.assertEqual(blocked.status_code, status.HTTP_403_FORBIDDEN, f"{path}: {blocked.data}")
+
+        # Fresh login attempt by normal staff returns 403 and does NOT establish a session
+        anon_client = APIClient()
+        login_res = anon_client.post(
+            "/api/auth/login/",
+            {"identifier": self.admin_a_user.email, "password": "AdminPassword123!"},
+            format="json",
+        )
+        self.assertEqual(login_res.status_code, status.HTTP_403_FORBIDDEN, login_res.data)
+        self.assertNotIn("_auth_user_id", anon_client.session)
+
+        # Platform Super Admin retains full access to manage and reactivate
+        su_client = APIClient()
+        su_client.force_authenticate(user=superuser)
+        su_res = su_client.patch(
+            f"/api/platform/hospitals/{self.hospital_a.id}/",
+            {"status": Hospital.Status.ACTIVE},
+            format="json",
+        )
+        self.assertEqual(su_res.status_code, status.HTTP_200_OK, su_res.data)
+        self.hospital_a.refresh_from_db()
+        self.assertEqual(self.hospital_a.status, Hospital.Status.ACTIVE)
+
+        # Staff login succeeds again after reactivation
+        login_after = anon_client.post(
+            "/api/auth/login/",
+            {"identifier": self.admin_a_user.email, "password": "AdminPassword123!"},
+            format="json",
+        )
+        self.assertEqual(login_after.status_code, status.HTTP_200_OK, login_after.data)
+        self.assertEqual(login_after.data["employments"][0]["hospital__status"], Hospital.Status.ACTIVE)
+
+    def test_p0_2_department_delete_blocked_by_accounting_refs(self):
+        """
+        P0.2: Deleting a department referenced by accounting.IncomeCategory or
+        accounting.InvoiceItem must return 400 under Accounting RLS; unreferenced
+        departments can still be deleted.
+        """
+        from decimal import Decimal
+        from django.db import transaction
+        from django.utils import timezone
+        from apps.accounting.models import (
+            IncomeCategory,
+            Invoice,
+            InvoiceItem,
+            InvoiceItemStatus,
+            InvoiceStatus,
+        )
+        from apps.accounting.rls import accounting_rls_context
+
+        dept_cat = Department.objects.create(
+            hospital=self.hospital_a,
+            name="RefByIncomeCat",
+            code="RBIC-A",
+            department_type=DepartmentType.CLINICAL,
+        )
+        dept_inv = Department.objects.create(
+            hospital=self.hospital_a,
+            name="RefByInvoiceItem",
+            code="RBII-A",
+            department_type=DepartmentType.CLINICAL,
+        )
+        dept_free = Department.objects.create(
+            hospital=self.hospital_a,
+            name="UnreferencedDept",
+            code="UNREF-A",
+            department_type=DepartmentType.ADMINISTRATIVE,
+        )
+
+        with transaction.atomic():
+            with accounting_rls_context(self.hospital_a.id):
+                IncomeCategory.objects.create(
+                    hospital_id=self.hospital_a.id,
+                    department_id=dept_cat.id,
+                    name="Cardio Fees",
+                )
+                invoice = Invoice.objects.create(
+                    hospital_id=self.hospital_a.id,
+                    created_by_hospital_user_id=self.admin_a_emp.id,
+                    invoice_number="INV-P02-DEPT",
+                    subtotal=Decimal("100.00"),
+                    discount=Decimal("0.00"),
+                    total=Decimal("100.00"),
+                    amount_paid=Decimal("0.00"),
+                    status=InvoiceStatus.ISSUED,
+                    issued_at=timezone.now(),
+                )
+                InvoiceItem.objects.create(
+                    hospital_id=self.hospital_a.id,
+                    invoice=invoice,
+                    department_id=dept_inv.id,
+                    description="Consult fee",
+                    quantity=1,
+                    unit_price=Decimal("100.00"),
+                    line_total=Decimal("100.00"),
+                    status=InvoiceItemStatus.ACTIVE,
+                )
+
+        self.client.force_authenticate(user=self.admin_a_user)
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+
+        for dept in (dept_cat, dept_inv):
+            res = self.client.delete(f"/api/core/departments/{dept.id}/", **headers)
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST, res.data)
+            self.assertIn("Deactivate", str(res.data))
+            self.assertTrue(Department.objects.filter(id=dept.id).exists())
+
+        res_ok = self.client.delete(f"/api/core/departments/{dept_free.id}/", **headers)
+        self.assertEqual(res_ok.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(Department.objects.filter(id=dept_free.id).exists())
+
+    def test_p0_4_employee_status_syncs_linked_doctor_without_deadlock(self):
+        """
+        P0.4: Changing a Doctor Employee's status syncs the linked Doctor profile
+        without triggering Doctor.clean() deadlock; reactivation does not auto-activate
+        the Doctor profile; active Doctor still requires an active approved Employee.
+        """
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from apps.doctors.models import Doctor, DoctorDepartment
+
+        doc_dept = DoctorDepartment.objects.create(hospital=self.hospital_a, name="Cardiology P04")
+        doctor = Doctor.objects.create(
+            hospital=self.hospital_a,
+            department=doc_dept,
+            employee=self.doctor_a_emp,
+            doctor_code="DOC-P04-SYNC",
+            first_name="Sync",
+            last_name="Doctor",
+            gender=Doctor.Gender.MALE,
+            phone="01711223344",
+            status=Doctor.Status.ACTIVE,
+        )
+
+        self.client.force_authenticate(user=self.admin_a_user)
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+
+        for emp_status, expected_doc_status in (
+            (EmploymentStatus.ON_LEAVE, Doctor.Status.ON_LEAVE),
+            (EmploymentStatus.SUSPENDED, Doctor.Status.SUSPENDED),
+            (EmploymentStatus.RESIGNED, Doctor.Status.INACTIVE),
+        ):
+            res = self.client.patch(
+                f"/api/core/employees/{self.doctor_a_emp.id}/status/",
+                {"employment_status": emp_status},
+                format="json",
+                **headers,
+            )
+            self.assertEqual(res.status_code, status.HTTP_200_OK, res.data)
+            doctor.refresh_from_db()
+            self.assertEqual(doctor.status, expected_doc_status)
+
+        # Inactive doctor linked to inactive employee passes full_clean()
+        doctor.full_clean()
+
+        # Reactivating the Doctor while Employee is resigned must fail validation
+        doctor.status = Doctor.Status.ACTIVE
+        with self.assertRaises(DjangoValidationError):
+            doctor.full_clean()
+
+        # Reactivating Employee does NOT auto-reactivate the Doctor profile
+        reactivate_res = self.client.patch(
+            f"/api/core/employees/{self.doctor_a_emp.id}/status/",
+            {"employment_status": EmploymentStatus.ACTIVE},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(reactivate_res.status_code, status.HTTP_200_OK, reactivate_res.data)
+        doctor.refresh_from_db()
+        self.assertEqual(doctor.status, Doctor.Status.INACTIVE)
+
+        # Rejecting Employee marks linked active Doctor inactive
+        doctor.status = Doctor.Status.ACTIVE
+        doctor.save(update_fields=["status"])
+        reject_res = self.client.post(
+            f"/api/core/employees/{self.doctor_a_emp.id}/reject/",
+            **headers,
+        )
+        self.assertEqual(reject_res.status_code, status.HTTP_200_OK, reject_res.data)
+        doctor.refresh_from_db()
+        self.assertEqual(doctor.status, Doctor.Status.INACTIVE)
+

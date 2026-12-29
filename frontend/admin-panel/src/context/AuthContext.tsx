@@ -18,6 +18,7 @@ interface AuthContextValue {
   isAuthenticated: boolean;
   isLoading: boolean;
   isPlatformSuperAdmin: boolean;
+  hospitalAccessMessage: string | null;
   authorizedPortals: PortalKey[];
   defaultRoute: string;
   navItems: { workspaceNav: NavigationItem[]; managementNav: NavigationItem[] };
@@ -35,8 +36,26 @@ function filterActiveEmployments(list: EmploymentSummary[]): EmploymentSummary[]
   return list.filter(
     (emp) =>
       (!emp.approval_status || emp.approval_status === 'approved') &&
-      (!emp.employment_status || emp.employment_status === 'active')
+      (!emp.employment_status || emp.employment_status === 'active') &&
+      (!emp.hospital__status || emp.hospital__status === 'active')
   );
+}
+
+function resolveInactiveHospitalMessage(
+  allEmployments: EmploymentSummary[],
+  activeEmployments: EmploymentSummary[],
+  isSuperUser: boolean
+): string | null {
+  if (isSuperUser || activeEmployments.length > 0) return null;
+  const hasSuspendedMembership = allEmployments.some(
+    (emp) =>
+      (!emp.approval_status || emp.approval_status === 'approved') &&
+      (!emp.employment_status || emp.employment_status === 'active') &&
+      Boolean(emp.hospital__status && emp.hospital__status !== 'active')
+  );
+  return hasSuspendedMembership
+    ? 'Your hospital is currently suspended or inactive. Please contact the platform administrator.'
+    : null;
 }
 
 const PORTAL_NAV_CONFIG: Record<PortalKey, { group: 'workspace' | 'management'; item: NavigationItem }> = {
@@ -81,6 +100,7 @@ const PORTAL_NAV_CONFIG: Record<PortalKey, { group: 'workspace' | 'management'; 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [employments, setEmployments] = useState<EmploymentSummary[]>([]);
+  const [hospitalAccessMessage, setHospitalAccessMessage] = useState<string | null>(null);
   const [activeHospitalId, setActiveHospitalIdState] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
     return window.localStorage.getItem(ACTIVE_HOSPITAL_STORAGE_KEY);
@@ -124,17 +144,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!me) {
         setUser(null);
         setEmployments([]);
+        setHospitalAccessMessage(null);
         syncSelectedHospital([], null, false);
         return;
       }
+      const isSuperUser = Boolean(me.user?.is_superuser);
       const activeList = filterActiveEmployments(me.employments);
       setUser(me.user);
       setEmployments(activeList);
+      setHospitalAccessMessage(resolveInactiveHospitalMessage(me.employments, activeList, isSuperUser));
       const savedId = typeof window !== 'undefined' ? window.localStorage.getItem(ACTIVE_HOSPITAL_STORAGE_KEY) : null;
-      syncSelectedHospital(activeList, savedId, Boolean(me.user?.is_superuser));
+      syncSelectedHospital(activeList, savedId, isSuperUser);
     } catch {
       setUser(null);
       setEmployments([]);
+      setHospitalAccessMessage(null);
     } finally {
       setIsLoading(false);
     }
@@ -176,11 +200,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const login = useCallback(
     async (identifier: string, password: string) => {
       const res = await authService.login(identifier, password);
+      const isSuperUser = Boolean(res.user?.is_superuser);
       const activeList = filterActiveEmployments(res.employments);
       setUser(res.user);
       setEmployments(activeList);
+      setHospitalAccessMessage(resolveInactiveHospitalMessage(res.employments, activeList, isSuperUser));
       const savedId = typeof window !== 'undefined' ? window.localStorage.getItem(ACTIVE_HOSPITAL_STORAGE_KEY) : null;
-      syncSelectedHospital(activeList, savedId, Boolean(res.user?.is_superuser));
+      syncSelectedHospital(activeList, savedId, isSuperUser);
     },
     [syncSelectedHospital]
   );
@@ -191,6 +217,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } finally {
       setUser(null);
       setEmployments([]);
+      setHospitalAccessMessage(null);
       setActiveHospitalIdState(null);
       if (typeof window !== 'undefined') {
         window.localStorage.removeItem(ACTIVE_HOSPITAL_STORAGE_KEY);
@@ -291,6 +318,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     isAuthenticated: Boolean(user),
     isLoading,
     isPlatformSuperAdmin,
+    hospitalAccessMessage,
     authorizedPortals,
     defaultRoute,
     navItems,

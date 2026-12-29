@@ -1,4 +1,5 @@
 import uuid
+from django.apps import apps
 from django.contrib.auth import login, logout, get_user_model, update_session_auth_hash
 from django.contrib.auth.tokens import default_token_generator
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -49,6 +50,36 @@ from apps.hospitals.models import Hospital
 User = get_user_model()
 
 
+def _sync_linked_doctor_status(employee):
+    """
+    Deactivates/updates a linked Doctor profile when its Employee is rejected
+    or transitions to a non-active employment status. Must run inside
+    transaction.atomic(). Does not auto-reactivate doctors on employee reactivation.
+    """
+    if not (apps.is_installed("apps.doctors") or apps.is_installed("doctors")):
+        return
+
+    Doctor = apps.get_model("doctors", "Doctor")
+    if employee.approval_status == ApprovalStatus.REJECTED:
+        target_status = Doctor.Status.INACTIVE
+    elif employee.employment_status == EmploymentStatus.ACTIVE:
+        return
+    elif employee.employment_status == EmploymentStatus.ON_LEAVE:
+        target_status = Doctor.Status.ON_LEAVE
+    elif employee.employment_status == EmploymentStatus.SUSPENDED:
+        target_status = Doctor.Status.SUSPENDED
+    else:
+        target_status = Doctor.Status.INACTIVE
+
+    doctor = Doctor.objects.filter(
+        employee_id=employee.id,
+        hospital_id=employee.hospital_id,
+    ).first()
+    if doctor and doctor.status != target_status:
+        doctor.status = target_status
+        doctor.save(update_fields=["status", "updated_at"])
+
+
 # ==============================================================================
 # AUTHENTICATION VIEWS
 # ==============================================================================
@@ -84,21 +115,44 @@ class LoginView(APIView):
         serializer.is_valid(raise_exception=True)
         user = serializer.validated_data["user"]
 
+        all_approved_active = list(
+            Employee.objects.filter(
+                user=user,
+                approval_status=ApprovalStatus.APPROVED,
+                employment_status=EmploymentStatus.ACTIVE,
+            ).values(
+                "id",
+                "hospital_id",
+                "hospital__name",
+                "hospital__status",
+                "role",
+                "designation",
+            )
+        )
+        active_employments = [
+            emp for emp in all_approved_active
+            if emp["hospital__status"] == Hospital.Status.ACTIVE
+        ]
+
+        if not user.is_superuser and all_approved_active and not active_employments:
+            return Response(
+                {
+                    "detail": (
+                        "Your hospital is currently suspended or inactive. "
+                        "Please contact the platform administrator."
+                    )
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         # Log user into session
         login(request, user)
-
-        # Include summary of active hospital employment profiles
-        employments = Employee.objects.filter(
-            user=user,
-            approval_status=ApprovalStatus.APPROVED,
-            employment_status=EmploymentStatus.ACTIVE,
-        ).values("id", "hospital_id", "hospital__name", "role", "designation")
 
         return Response(
             {
                 "message": "Login successful.",
                 "user": UserProfileSerializer(user).data,
-                "employments": list(employments),
+                "employments": active_employments,
             },
             status=status.HTTP_200_OK,
         )
@@ -133,6 +187,7 @@ class UserProfileView(APIView):
             "id",
             "hospital_id",
             "hospital__name",
+            "hospital__status",
             "department__name",
             "employee_id",
             "designation",
@@ -272,8 +327,9 @@ class DepartmentViewSet(viewsets.ModelViewSet):
                 raise ValidationError({"hospital": "Invalid hospital UUID."})
             qs = qs.filter(hospital_id=hospital_id)
         elif not self.request.user.is_superuser:
-            # Filter to hospitals where user has active approved employment
+            # Filter to active hospitals where user has active approved employment
             user_hospitals = self.request.user.employee_profiles.filter(
+                hospital__status=Hospital.Status.ACTIVE,
                 approval_status=ApprovalStatus.APPROVED,
                 employment_status=EmploymentStatus.ACTIVE,
             ).values_list("hospital_id", flat=True)
@@ -291,6 +347,7 @@ class DepartmentViewSet(viewsets.ModelViewSet):
             is_admin = Employee.objects.filter(
                 user=user,
                 hospital=target_hospital,
+                hospital__status=Hospital.Status.ACTIVE,
                 role=EmployeeRole.HOSPITAL_ADMIN,
                 approval_status=ApprovalStatus.APPROVED,
                 employment_status=EmploymentStatus.ACTIVE,
@@ -308,6 +365,7 @@ class DepartmentViewSet(viewsets.ModelViewSet):
             is_admin = Employee.objects.filter(
                 user=user,
                 hospital=instance.hospital,
+                hospital__status=Hospital.Status.ACTIVE,
                 role=EmployeeRole.HOSPITAL_ADMIN,
                 approval_status=ApprovalStatus.APPROVED,
                 employment_status=EmploymentStatus.ACTIVE,
@@ -326,6 +384,7 @@ class DepartmentViewSet(viewsets.ModelViewSet):
             is_admin = Employee.objects.filter(
                 user=user,
                 hospital=instance.hospital,
+                hospital__status=Hospital.Status.ACTIVE,
                 role=EmployeeRole.HOSPITAL_ADMIN,
                 approval_status=ApprovalStatus.APPROVED,
                 employment_status=EmploymentStatus.ACTIVE,
@@ -333,11 +392,42 @@ class DepartmentViewSet(viewsets.ModelViewSet):
             if not is_admin:
                 raise PermissionDenied("You are not an authorized administrator for this hospital.")
 
+        if apps.is_installed("apps.accounting") or apps.is_installed("accounting"):
+            from apps.accounting.models import IncomeCategory, InvoiceItem
+            from apps.accounting.rls import accounting_rls_context
+
+            with transaction.atomic():
+                with accounting_rls_context(instance.hospital_id):
+                    has_accounting_refs = (
+                        InvoiceItem.objects.filter(
+                            hospital_id=instance.hospital_id,
+                            department_id=instance.id,
+                        ).exists()
+                        or IncomeCategory.objects.filter(
+                            hospital_id=instance.hospital_id,
+                            department_id=instance.id,
+                        ).exists()
+                    )
+            if has_accounting_refs:
+                raise ValidationError(
+                    {
+                        "detail": (
+                            "Cannot delete this department because accounting invoice items or "
+                            "income categories reference it. Deactivate the department instead."
+                        )
+                    }
+                )
+
         try:
             instance.delete()
         except ProtectedError:
             raise ValidationError(
-                {"detail": "Cannot delete this department because related records exist."}
+                {
+                    "detail": (
+                        "Cannot delete this department because related records exist. "
+                        "Deactivate the department instead."
+                    )
+                }
             )
 
 
@@ -375,10 +465,11 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             return qs
 
         if hospital_id:
-            # Verify user has approved employment in this hospital
+            # Verify user has approved employment in this active hospital
             user_emp = Employee.objects.filter(
                 user=user,
                 hospital_id=hospital_id,
+                hospital__status=Hospital.Status.ACTIVE,
                 approval_status=ApprovalStatus.APPROVED,
                 employment_status=EmploymentStatus.ACTIVE,
             ).first()
@@ -399,9 +490,10 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             )
 
         # No hospital header supplied:
-        # If user is Hospital Admin in any hospital, allow access to those hospitals' employees
+        # If user is Hospital Admin in any active hospital, allow access to those hospitals' employees
         admin_hospitals = Employee.objects.filter(
             user=user,
+            hospital__status=Hospital.Status.ACTIVE,
             role=EmployeeRole.HOSPITAL_ADMIN,
             approval_status=ApprovalStatus.APPROVED,
             employment_status=EmploymentStatus.ACTIVE,
@@ -430,6 +522,7 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             is_admin = Employee.objects.filter(
                 user=request.user,
                 hospital_id=target_hospital_id,
+                hospital__status=Hospital.Status.ACTIVE,
                 role=EmployeeRole.HOSPITAL_ADMIN,
                 approval_status=ApprovalStatus.APPROVED,
                 employment_status=EmploymentStatus.ACTIVE,
@@ -453,6 +546,7 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             is_admin = Employee.objects.filter(
                 user=user,
                 hospital=instance.hospital,
+                hospital__status=Hospital.Status.ACTIVE,
                 role=EmployeeRole.HOSPITAL_ADMIN,
                 approval_status=ApprovalStatus.APPROVED,
                 employment_status=EmploymentStatus.ACTIVE,
@@ -476,7 +570,8 @@ class EmployeeViewSet(viewsets.ModelViewSet):
                     raise ValidationError({"employment_status": "You cannot change your own employment status."})
 
         with transaction.atomic():
-            serializer.save()
+            updated_employee = serializer.save()
+            _sync_linked_doctor_status(updated_employee)
 
     @action(detail=False, methods=["post"], url_path="onboard", permission_classes=[IsAuthenticated, IsHospitalAdmin])
     def onboard(self, request):
@@ -577,10 +672,11 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         """
         employee = self.get_object()
 
-        # Find approver's admin profile in this employee's hospital
+        # Find approver's admin profile in this employee's active hospital
         approver = Employee.objects.filter(
             user=request.user,
             hospital_id=employee.hospital_id,
+            hospital__status=Hospital.Status.ACTIVE,
             role=EmployeeRole.HOSPITAL_ADMIN,
             approval_status=ApprovalStatus.APPROVED,
             employment_status=EmploymentStatus.ACTIVE,
@@ -633,11 +729,12 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         """
         employee = self.get_object()
 
-        # Check admin role in same hospital
+        # Check admin role in same active hospital
         if not request.user.is_superuser:
             admin_emp = Employee.objects.filter(
                 user=request.user,
                 hospital_id=employee.hospital_id,
+                hospital__status=Hospital.Status.ACTIVE,
                 role=EmployeeRole.HOSPITAL_ADMIN,
                 approval_status=ApprovalStatus.APPROVED,
                 employment_status=EmploymentStatus.ACTIVE,
@@ -659,6 +756,7 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             employee.approved_by = None
             employee.approved_at = None
             employee.save()
+            _sync_linked_doctor_status(employee)
 
         return Response(
             {
@@ -680,6 +778,7 @@ class EmployeeViewSet(viewsets.ModelViewSet):
             admin_emp = Employee.objects.filter(
                 user=request.user,
                 hospital_id=employee.hospital_id,
+                hospital__status=Hospital.Status.ACTIVE,
                 role=EmployeeRole.HOSPITAL_ADMIN,
                 approval_status=ApprovalStatus.APPROVED,
                 employment_status=EmploymentStatus.ACTIVE,
@@ -698,7 +797,8 @@ class EmployeeViewSet(viewsets.ModelViewSet):
         )
         serializer.is_valid(raise_exception=True)
         with transaction.atomic():
-            serializer.save()
+            updated_employee = serializer.save()
+            _sync_linked_doctor_status(updated_employee)
 
         return Response(
             {

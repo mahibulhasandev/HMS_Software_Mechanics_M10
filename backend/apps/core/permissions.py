@@ -2,6 +2,7 @@ import uuid
 from rest_framework import permissions
 from rest_framework.exceptions import ValidationError
 from apps.core.models import Employee, EmployeeRole, ApprovalStatus, EmploymentStatus
+from apps.hospitals.models import Hospital
 
 
 def _parse_hospital_uuid(value):
@@ -11,10 +12,33 @@ def _parse_hospital_uuid(value):
         return None
 
 
+def has_inactive_hospital_membership(user, hospital_id=None):
+    """
+    Returns True if the user holds an approved, active Employee record whose
+    hospital is currently suspended or inactive.
+    """
+    if not user or not user.is_authenticated:
+        return False
+
+    qs = Employee.objects.filter(
+        user=user,
+        approval_status=ApprovalStatus.APPROVED,
+        employment_status=EmploymentStatus.ACTIVE,
+    ).exclude(hospital__status=Hospital.Status.ACTIVE)
+
+    if hospital_id is not None:
+        parsed_id = _parse_hospital_uuid(hospital_id)
+        if not parsed_id:
+            return False
+        qs = qs.filter(hospital_id=parsed_id)
+
+    return qs.exists()
+
+
 def get_active_employee_for_hospital(user, hospital_id):
     """
     Resolves the authenticated user's Employee profile for the specified hospital.
-    Must be active and approved.
+    Must be active and approved, and belong to an active hospital.
     """
     if not user or not user.is_authenticated or not hospital_id:
         return None
@@ -26,6 +50,7 @@ def get_active_employee_for_hospital(user, hospital_id):
     return Employee.objects.filter(
         user=user,
         hospital_id=parsed_id,
+        hospital__status=Hospital.Status.ACTIVE,
         approval_status=ApprovalStatus.APPROVED,
         employment_status=EmploymentStatus.ACTIVE,
     ).first()
@@ -54,12 +79,16 @@ class IsHospitalStaff(permissions.BasePermission):
         )
 
         if not hospital_id:
-            # Check if user has at least one active employment anywhere
-            return Employee.objects.filter(
+            # Check if user has at least one active employment in an active hospital
+            has_active = Employee.objects.filter(
                 user=request.user,
+                hospital__status=Hospital.Status.ACTIVE,
                 approval_status=ApprovalStatus.APPROVED,
                 employment_status=EmploymentStatus.ACTIVE,
             ).exists()
+            if not has_active and has_inactive_hospital_membership(request.user):
+                self.message = "Your hospital is currently suspended or inactive."
+            return has_active
 
         parsed_hospital_id = _parse_hospital_uuid(hospital_id)
         if not parsed_hospital_id:
@@ -69,6 +98,8 @@ class IsHospitalStaff(permissions.BasePermission):
         if employee:
             request.active_employee = employee
             return True
+        if has_inactive_hospital_membership(request.user, parsed_hospital_id):
+            self.message = "This hospital is currently suspended or inactive."
         return False
 
 
@@ -93,13 +124,17 @@ class IsHospitalAdmin(permissions.BasePermission):
         )
 
         if not hospital_id:
-            # If no hospital specified, check if user is admin in any hospital
-            return Employee.objects.filter(
+            # If no hospital specified, check if user is admin in any active hospital
+            has_admin = Employee.objects.filter(
                 user=request.user,
+                hospital__status=Hospital.Status.ACTIVE,
                 role=EmployeeRole.HOSPITAL_ADMIN,
                 approval_status=ApprovalStatus.APPROVED,
                 employment_status=EmploymentStatus.ACTIVE,
             ).exists()
+            if not has_admin and has_inactive_hospital_membership(request.user):
+                self.message = "Your hospital is currently suspended or inactive."
+            return has_admin
 
         parsed_hospital_id = _parse_hospital_uuid(hospital_id)
         if not parsed_hospital_id:
@@ -108,6 +143,7 @@ class IsHospitalAdmin(permissions.BasePermission):
         admin_emp = Employee.objects.filter(
             user=request.user,
             hospital_id=parsed_hospital_id,
+            hospital__status=Hospital.Status.ACTIVE,
             role=EmployeeRole.HOSPITAL_ADMIN,
             approval_status=ApprovalStatus.APPROVED,
             employment_status=EmploymentStatus.ACTIVE,
@@ -116,6 +152,8 @@ class IsHospitalAdmin(permissions.BasePermission):
         if admin_emp:
             request.active_employee = admin_emp
             return True
+        if has_inactive_hospital_membership(request.user, parsed_hospital_id):
+            self.message = "This hospital is currently suspended or inactive."
         return False
 
     def has_object_permission(self, request, view, obj):
@@ -132,6 +170,7 @@ class IsHospitalAdmin(permissions.BasePermission):
         return Employee.objects.filter(
             user=request.user,
             hospital_id=hospital_id,
+            hospital__status=Hospital.Status.ACTIVE,
             role=EmployeeRole.HOSPITAL_ADMIN,
             approval_status=ApprovalStatus.APPROVED,
             employment_status=EmploymentStatus.ACTIVE,
@@ -173,6 +212,7 @@ class IsHospitalAdminOrReadOnlyStaff(permissions.BasePermission):
             return Employee.objects.filter(
                 user=request.user,
                 hospital_id=hospital_id,
+                hospital__status=Hospital.Status.ACTIVE,
                 approval_status=ApprovalStatus.APPROVED,
                 employment_status=EmploymentStatus.ACTIVE,
             ).exists()
@@ -180,6 +220,7 @@ class IsHospitalAdminOrReadOnlyStaff(permissions.BasePermission):
         return Employee.objects.filter(
             user=request.user,
             hospital_id=hospital_id,
+            hospital__status=Hospital.Status.ACTIVE,
             role=EmployeeRole.HOSPITAL_ADMIN,
             approval_status=ApprovalStatus.APPROVED,
             employment_status=EmploymentStatus.ACTIVE,
@@ -223,6 +264,7 @@ class HasRolePermission(permissions.BasePermission):
         emp = Employee.objects.filter(
             user=request.user,
             hospital_id=parsed_hospital_id,
+            hospital__status=Hospital.Status.ACTIVE,
             role__in=roles,
             approval_status=ApprovalStatus.APPROVED,
             employment_status=EmploymentStatus.ACTIVE,

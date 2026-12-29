@@ -17,8 +17,12 @@ Including another URLconf
 from django.contrib import admin
 from django.urls import path, include
 
+from hms.health import health_live, health_ready
+
 urlpatterns = [
     path('admin/', admin.site.urls),
+    path("api/health/live/", health_live, name="health-live"),
+    path("api/health/ready/", health_ready, name="health-ready"),
     path("api/core/", include("apps.core.urls")),
     path("api/", include("apps.core.urls")),
     path("api/", include("apps.patients.urls")),

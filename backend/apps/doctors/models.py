@@ -312,14 +312,15 @@ class Doctor(models.Model):
                 errors["employee"] = (
                     "Linked employee must have the doctor role."
                 )
-            if self.employee.approval_status != "approved":
-                errors["employee"] = (
-                    "Linked employee must be approved."
-                )
-            if self.employee.employment_status != "active":
-                errors["employee"] = (
-                    "Linked employee must be active."
-                )
+            if self.status == self.Status.ACTIVE:
+                if self.employee.approval_status != "approved":
+                    errors["employee"] = (
+                        "Linked employee must be approved."
+                    )
+                if self.employee.employment_status != "active":
+                    errors["employee"] = (
+                        "Linked employee must be active."
+                    )
 
         if errors:
             raise ValidationError(errors)

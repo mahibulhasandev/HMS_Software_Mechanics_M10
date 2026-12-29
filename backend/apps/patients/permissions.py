@@ -19,10 +19,39 @@ def get_employee_model_and_enums():
     return None, None, None, None
 
 
+def has_inactive_hospital_membership(user, hospital_id=None):
+    """
+    Returns True if the user has an approved, active Employee record whose
+    hospital is currently suspended or inactive.
+    """
+    if not user or not user.is_authenticated:
+        return False
+
+    Employee, _, ApprovalStatus, EmploymentStatus = get_employee_model_and_enums()
+    if not Employee:
+        return False
+
+    qs = Employee.objects.filter(
+        user=user,
+        approval_status=ApprovalStatus.APPROVED,
+        employment_status=EmploymentStatus.ACTIVE,
+    ).exclude(hospital__status="active")
+
+    if hospital_id is not None:
+        try:
+            hospital_id = str(uuid.UUID(str(hospital_id).strip()))
+        except (ValueError, TypeError, AttributeError):
+            return False
+        qs = qs.filter(hospital_id=hospital_id)
+
+    return qs.exists()
+
+
 def get_active_employee_for_hospital(user, hospital_id):
     """
     Resolves the authenticated user's Employee membership for the given hospital.
-    Must be active and approved. Returns None if invalid, unauthorized, or core is not installed.
+    Must be active and approved, and belong to an active hospital.
+    Returns None if invalid, unauthorized, or core is not installed.
     """
     if not user or not user.is_authenticated or not hospital_id:
         return None
@@ -39,6 +68,7 @@ def get_active_employee_for_hospital(user, hospital_id):
     return Employee.objects.filter(
         user=user,
         hospital_id=hospital_id,
+        hospital__status="active",
         approval_status=ApprovalStatus.APPROVED,
         employment_status=EmploymentStatus.ACTIVE,
     ).first()
@@ -123,19 +153,25 @@ class IsHospitalStaffForPatient(permissions.BasePermission):
                 raise ValidationError({"hospital": "Invalid hospital UUID."})
 
         if not hospital_id:
-            # If no hospital context provided, check if user has at least one active approved employment
+            # If no hospital context provided, check if user has at least one active approved employment in an active hospital
             read_roles = patient_visit_read_roles if is_visit else patient_read_roles
             allowed_roles = read_roles if request.method in permissions.SAFE_METHODS else patient_create_roles
-            return Employee.objects.filter(
+            has_active = Employee.objects.filter(
                 user=request.user,
+                hospital__status="active",
                 role__in=allowed_roles,
                 approval_status=ApprovalStatus.APPROVED,
                 employment_status=EmploymentStatus.ACTIVE,
             ).exists()
+            if not has_active and has_inactive_hospital_membership(request.user):
+                self.message = "Your hospital is currently suspended or inactive."
+            return has_active
 
         # Validate employee membership in the specific hospital
         employee = get_active_employee_for_hospital(request.user, hospital_id)
         if not employee:
+            if has_inactive_hospital_membership(request.user, hospital_id):
+                self.message = "This hospital is currently suspended or inactive."
             return False
 
         # Attach active employee to request for view usage

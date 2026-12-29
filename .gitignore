@@ -50,6 +50,7 @@ backend/.env.*
 # ==============================
 *.dump
 *.sql
+!docs/PRODUCTION_DATABASE_PREFLIGHT.sql
 *.sql.gz
 
 # ==============================

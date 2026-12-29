@@ -777,6 +777,51 @@ class DoctorAPISecurityTests(TestCase):
         self.assertEqual(res.status_code, drf_status.HTTP_200_OK)
         self.assertEqual(str(res.data["id"]), str(self.doctor_b.id))
 
+    def test_p0_4_admin_detail_actions_include_inactive_doctor_automatically(self):
+        """
+        P0.4: Hospital Admins can retrieve and PATCH inactive doctors without
+        ?include_inactive=true, while list still excludes inactive doctors by default
+        and non-admin staff cannot access inactive doctor detail.
+        """
+        inactive_doc = Doctor.objects.create(
+            hospital=self.hospital_a,
+            department=self.dept_a,
+            doctor_code="DOC-P04-INACT",
+            first_name="Inactive",
+            last_name="Doctor",
+            gender="male",
+            phone="+8801755000100",
+            status=Doctor.Status.INACTIVE,
+        )
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+
+        self.client.force_login(self.user_admin_a)
+        # Detail retrieve works without ?include_inactive=true
+        get_res = self.client.get(f"{self.BASE_URL}{inactive_doc.id}/", **headers)
+        self.assertEqual(get_res.status_code, drf_status.HTTP_200_OK, get_res.data)
+
+        # Detail PATCH works without ?include_inactive=true
+        patch_res = self.client.patch(
+            f"{self.BASE_URL}{inactive_doc.id}/",
+            {"first_name": "InactiveUpdated"},
+            format="json",
+            **headers,
+        )
+        self.assertEqual(patch_res.status_code, drf_status.HTTP_200_OK, patch_res.data)
+        inactive_doc.refresh_from_db()
+        self.assertEqual(inactive_doc.first_name, "InactiveUpdated")
+
+        # Default list still hides inactive doctors
+        list_res = self.client.get(self.BASE_URL, **headers)
+        self.assertEqual(list_res.status_code, drf_status.HTTP_200_OK)
+        rows = list_res.data.get("results", list_res.data) if isinstance(list_res.data, dict) else list_res.data
+        self.assertNotIn(str(inactive_doc.id), [str(d["id"]) for d in rows])
+
+        # Non-admin staff still cannot retrieve inactive doctor detail
+        self.client.force_login(self.user_staff_a)
+        staff_get = self.client.get(f"{self.BASE_URL}{inactive_doc.id}/", **headers)
+        self.assertEqual(staff_get.status_code, drf_status.HTTP_404_NOT_FOUND)
+
 
 class StaffToDoctorProfileAPITests(TestCase):
     @classmethod

@@ -216,7 +216,7 @@ class TestOrderItem(models.Model):
     hospital_id = models.UUIDField(db_index=True)
     test_order = models.ForeignKey(
         TestOrder,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name="items",
     )
     diagnostic_test = models.ForeignKey(
@@ -275,7 +275,7 @@ class TestResult(models.Model):
     hospital_id = models.UUIDField(db_index=True)
     test_order_item = models.ForeignKey(
         TestOrderItem,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name="results",
     )
     entered_by_hospital_user_id = models.UUIDField(null=True, blank=True, db_index=True)
@@ -312,7 +312,7 @@ class DiagnosticReport(models.Model):
     hospital_id = models.UUIDField(db_index=True)
     test_order = models.OneToOneField(
         TestOrder,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name="diagnostic_report",
     )
     verified_by_hospital_user_id = models.UUIDField(
@@ -365,7 +365,7 @@ class ReportAccessToken(models.Model):
     hospital_id = models.UUIDField(db_index=True)
     report = models.ForeignKey(
         DiagnosticReport,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name="access_tokens",
     )
     token_hash = models.CharField(max_length=64, unique=True)

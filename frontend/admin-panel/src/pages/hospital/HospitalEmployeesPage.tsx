@@ -14,6 +14,7 @@ import {
 import { DashboardLayout } from '../../components/layout/DashboardLayout';
 import { Button } from '../../components/common/Button';
 import { Badge, BadgeVariant } from '../../components/common/Badge';
+import { ConfirmDialog } from '../../components/common/ConfirmDialog';
 import { useAuth } from '../../context/AuthContext';
 import { StaffServiceError, staffService } from '../../services/staffService';
 import { createDoctorProfileAndRefresh, getDoctorProfileRowState } from '../../services/doctorProfileFlow.js';
@@ -73,6 +74,11 @@ export const HospitalEmployeesPage: React.FC = () => {
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [busyEmployeeId, setBusyEmployeeId] = useState<string | null>(null);
+  const [pendingAction, setPendingAction] = useState<
+    | { kind: 'reject'; emp: EmployeeItem }
+    | { kind: 'status'; emp: EmployeeItem; nextStatus: EmploymentStatus }
+    | null
+  >(null);
 
   // Create Staff Form State
   const [showCreateForm, setShowCreateForm] = useState(false);
@@ -114,6 +120,7 @@ export const HospitalEmployeesPage: React.FC = () => {
     setFormError(null);
     setFieldErrors({});
     setLoadError(null);
+    setPendingAction(null);
   }, [activeHospitalId]);
 
   const fetchStaffData = useCallback(async () => {
@@ -721,7 +728,7 @@ export const HospitalEmployeesPage: React.FC = () => {
                                   variant="danger"
                                   icon={<UserX className="w-3 h-3" />}
                                   disabled={isBusy}
-                                  onClick={() => void handleReject(emp)}
+                                  onClick={() => setPendingAction({ kind: 'reject', emp })}
                                 >
                                   Reject
                                 </Button>
@@ -731,11 +738,17 @@ export const HospitalEmployeesPage: React.FC = () => {
                               <select
                                 aria-label={`Employment status for ${emp.employee_id}`}
                                 value={emp.employment_status}
-                                disabled={isBusy}
-                                onChange={(e) =>
-                                  void handleStatusChange(emp, e.target.value as EmploymentStatus)
-                                }
-                                className="h-[28px] px-2 rounded-[6px] border border-[#dad7e8] bg-white text-[11px] text-[#202033] focus:outline-none focus:border-[#6d4aff]"
+                                disabled={isBusy || isSelf}
+                                onChange={(e) => {
+                                  const nextStatus = e.target.value as EmploymentStatus;
+                                  if (nextStatus === emp.employment_status) return;
+                                  if (nextStatus !== 'active') {
+                                    setPendingAction({ kind: 'status', emp, nextStatus });
+                                  } else {
+                                    void handleStatusChange(emp, nextStatus);
+                                  }
+                                }}
+                                className="h-[28px] px-2 rounded-[6px] border border-[#dad7e8] bg-white text-[11px] text-[#202033] focus:outline-none focus:border-[#6d4aff] disabled:opacity-50 disabled:cursor-not-allowed"
                               >
                                 {EMPLOYMENT_STATUS_OPTIONS.map((opt) => (
                                   <option key={opt.value} value={opt.value}>
@@ -831,6 +844,39 @@ export const HospitalEmployeesPage: React.FC = () => {
           </div>
         )}
       </div>
+      <ConfirmDialog
+        open={Boolean(pendingAction)}
+        title={
+          pendingAction?.kind === 'reject'
+            ? 'Reject Staff Application'
+            : 'Change Employment Status'
+        }
+        description={
+          pendingAction?.kind === 'reject'
+            ? `Are you sure you want to reject ${pendingAction.emp.user_details?.full_name || pendingAction.emp.employee_id} (${pendingAction.emp.employee_id})? Any linked Doctor profile will be marked inactive.`
+            : pendingAction?.kind === 'status'
+              ? `Change employment status for ${pendingAction.emp.user_details?.full_name || pendingAction.emp.employee_id} (${pendingAction.emp.employee_id}) to "${pendingAction.nextStatus.replace(/_/g, ' ')}"? Any linked active Doctor profile will be updated to match.`
+              : ''
+        }
+        confirmLabel={pendingAction?.kind === 'reject' ? 'Reject Staff' : 'Confirm Status Change'}
+        variant="danger"
+        isLoading={Boolean(pendingAction && busyEmployeeId === pendingAction.emp.id)}
+        onConfirm={() => {
+          if (!pendingAction) return;
+          const action = pendingAction;
+          setPendingAction(null);
+          if (action.kind === 'reject') {
+            void handleReject(action.emp);
+          } else {
+            void handleStatusChange(action.emp, action.nextStatus);
+          }
+        }}
+        onCancel={() => {
+          if (!pendingAction || busyEmployeeId !== pendingAction.emp.id) {
+            setPendingAction(null);
+          }
+        }}
+      />
     </DashboardLayout>
   );
 };

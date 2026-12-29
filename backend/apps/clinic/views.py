@@ -85,6 +85,7 @@ class DoctorScheduleViewSet(viewsets.ModelViewSet):
                 return qs.none()
             user_hospitals = Employee.objects.filter(
                 user=user,
+                hospital__status="active",
                 approval_status=ApprovalStatus.APPROVED,
                 employment_status=EmploymentStatus.ACTIVE,
             ).values_list("hospital_id", flat=True)
@@ -160,11 +161,43 @@ class DoctorScheduleViewSet(viewsets.ModelViewSet):
             elif employee.role != "hospital_admin" and employee.role != "admin":
                 raise PermissionDenied("Only hospital administrators and the doctor themselves can delete schedules.")
 
+        appt_qs = Appointment.objects.filter(
+            hospital_id=instance.hospital_id,
+            doctor_id=instance.doctor_id,
+            status__in=[
+                Appointment.Status.PENDING,
+                Appointment.Status.CONFIRMED,
+                Appointment.Status.CHECKED_IN,
+            ],
+            appointment_date__gte=instance.valid_from,
+            appointment_time__gte=instance.start_time,
+            appointment_time__lt=instance.end_time,
+        )
+        if instance.valid_to:
+            appt_qs = appt_qs.filter(appointment_date__lte=instance.valid_to)
+        if any(
+            appt_date.weekday() == instance.weekday
+            for appt_date in appt_qs.values_list("appointment_date", flat=True)
+        ):
+            raise ValidationError(
+                {
+                    "detail": (
+                        "Cannot delete this schedule because active or upcoming appointments "
+                        "depend on it. Mark the schedule unavailable (is_available=False) instead."
+                    )
+                }
+            )
+
         try:
             instance.delete()
         except ProtectedError:
             raise ValidationError(
-                {"detail": "Cannot delete this doctor schedule because related records exist."}
+                {
+                    "detail": (
+                        "Cannot delete this doctor schedule because related records exist. "
+                        "Mark the schedule unavailable (is_available=False) instead."
+                    )
+                }
             )
 
 
@@ -197,6 +230,7 @@ class AppointmentViewSet(viewsets.ModelViewSet):
                 return qs.none()
             user_hospitals = Employee.objects.filter(
                 user=user,
+                hospital__status="active",
                 approval_status=ApprovalStatus.APPROVED,
                 employment_status=EmploymentStatus.ACTIVE,
             ).values_list("hospital_id", flat=True)
@@ -644,6 +678,7 @@ class ConsultationViewSet(viewsets.ModelViewSet):
     - Doctors can only create consultations for their assigned patient visits and view/manage their own consultations.
     - Hospital Admins and Nurses have view-only access across the hospital.
     - Supports custom action 'complete' to finalize clinical documentation.
+    - Delete: Disabled (HTTP 405) to preserve clinical consultation history.
     """
     serializer_class = ConsultationSerializer
     authentication_classes = [SessionAuthentication]
@@ -762,12 +797,6 @@ class ConsultationViewSet(viewsets.ModelViewSet):
                 raise PermissionDenied("Doctors can only modify their own consultations.")
 
         serializer.save()
-
-    def perform_destroy(self, instance):
-        user = self.request.user
-        if not user.is_superuser:
-            raise PermissionDenied("Clinical consultations cannot be deleted by hospital staff.")
-        instance.delete()
 
     @action(detail=True, methods=["post"], url_path="complete")
     def complete(self, request, pk=None):
@@ -946,12 +975,13 @@ class DiagnosisViewSet(viewsets.ModelViewSet):
 class PrescriptionViewSet(viewsets.ModelViewSet):
     """
     Prescription Management API:
-    - Lists, retrieves, creates, updates, and deletes prescriptions.
+    - Lists, retrieves, creates, and updates prescriptions.
     - Tenant-scoped to the active hospital.
     - Doctors can only create/manage prescriptions for their own consultations.
     - Receptionists are strictly forbidden.
     - Nurses, Admins, and Pharmacists have read-only access within their hospital.
-    - Completed consultations cannot have prescriptions added, modified, or deleted.
+    - Completed consultations cannot have prescriptions added or modified.
+    - Delete: Disabled (HTTP 405) to preserve clinical prescription history.
     """
     serializer_class = PrescriptionSerializer
     authentication_classes = [SessionAuthentication]
@@ -1054,27 +1084,6 @@ class PrescriptionViewSet(viewsets.ModelViewSet):
                 raise PermissionDenied("Doctors can only modify their own prescriptions.")
 
         serializer.save()
-
-    def perform_destroy(self, instance):
-        user = self.request.user
-        consultation = instance.consultation
-
-        # Completed consultation check
-        if consultation.is_completed:
-            raise PermissionDenied("Cannot delete prescriptions from a completed consultation.")
-
-        if not user.is_superuser:
-            employee = get_active_employee_for_hospital(user, instance.hospital_id)
-            if not employee:
-                raise PermissionDenied("You are not authorized for this hospital.")
-
-            if employee.role != "doctor":
-                raise PermissionDenied("Only doctors can delete prescriptions.")
-
-            if not hasattr(consultation.doctor, "employee") or consultation.doctor.employee_id != employee.id:
-                raise PermissionDenied("Doctors can only delete their own prescriptions.")
-
-        instance.delete()
 
 
 class PrescriptionItemViewSet(viewsets.ModelViewSet):

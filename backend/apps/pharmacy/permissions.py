@@ -111,6 +111,38 @@ class IsPharmacyStaff(BasePharmacyPermission):
             self.allowed_roles = {"hospital_admin", "pharmacist"}
 
 
+class IsPharmacyCatalogPermission(IsPharmacyStaff):
+    """
+    Pharmacy catalog permission:
+    - GET/HEAD/OPTIONS/POST/PUT/PATCH: Pharmacists and Hospital Admins.
+    - DELETE: Strictly Hospital Admins (and superusers).
+    """
+
+    def _is_delete_allowed(self, request):
+        if request.user.is_superuser:
+            return True
+        employee = getattr(request, "active_employee", None)
+        Employee, EmployeeRole, _, _ = get_employee_model_and_enums()
+        admin_role = EmployeeRole.HOSPITAL_ADMIN if EmployeeRole else "hospital_admin"
+        return employee is not None and employee.role == admin_role
+
+    def has_permission(self, request, view):
+        if not super().has_permission(request, view):
+            return False
+        if request.method == "DELETE" and not self._is_delete_allowed(request):
+            self.message = "Only a Hospital Administrator can delete pharmacy catalog records."
+            return False
+        return True
+
+    def has_object_permission(self, request, view, obj):
+        if not super().has_object_permission(request, view, obj):
+            return False
+        if request.method == "DELETE" and not self._is_delete_allowed(request):
+            self.message = "Only a Hospital Administrator can delete pharmacy catalog records."
+            return False
+        return True
+
+
 class IsPharmacistOrAdmin(BasePharmacyPermission):
     """
     Grants dispensing and stock manipulation access strictly to Pharmacists and Hospital Admins.

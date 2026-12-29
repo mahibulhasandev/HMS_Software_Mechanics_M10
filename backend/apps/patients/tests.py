@@ -434,7 +434,7 @@ class PatientSecurityAndRBACTests(APITestCase):
             HTTP_X_HOSPITAL_ID=str(self.hospital_a.id),
         )
         self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn("visit records exist", str(res.data))
+        self.assertIn("historical visit, appointment, or pharmacy records exist", str(res.data))
         self.assertTrue(Patient.objects.filter(id=self.patient_a.id).exists())
 
     def test_patient_registration_cannot_assign_unauthorized_hospital(self):
@@ -1557,3 +1557,54 @@ class PatientSecurityAndRBACTests(APITestCase):
             url = reverse(url_name)
             r_su = self.client.get(url, HTTP_X_HOSPITAL_ID="not-a-uuid")
             self.assertEqual(r_su.status_code, status.HTTP_400_BAD_REQUEST, r_su.data)
+
+    def test_p0_2_patient_delete_blocked_by_accounting_invoice(self):
+        """P0.2: Deleting a patient with accounting invoices (even without visits) returns 400."""
+        from decimal import Decimal
+        from django.db import transaction
+        from apps.accounting.models import Invoice, InvoiceStatus
+        from apps.accounting.rls import accounting_rls_context
+
+        inv_patient = Patient.objects.create(
+            hospital=self.hospital_a,
+            patient_number="PAT-P02-INV",
+            first_name="Invoiced",
+            last_name="Only",
+            phone="01711119901",
+            gender=Patient.Gender.MALE,
+        )
+        free_patient = Patient.objects.create(
+            hospital=self.hospital_a,
+            patient_number="PAT-P02-FREE",
+            first_name="Free",
+            last_name="Patient",
+            phone="01711119902",
+            gender=Patient.Gender.FEMALE,
+        )
+
+        with transaction.atomic():
+            with accounting_rls_context(self.hospital_a.id):
+                Invoice.objects.create(
+                    hospital_id=self.hospital_a.id,
+                    patient_id=inv_patient.id,
+                    created_by_hospital_user_id=uuid.uuid4(),
+                    invoice_number="INV-P02-PAT",
+                    subtotal=Decimal("250.00"),
+                    discount=Decimal("0.00"),
+                    total=Decimal("250.00"),
+                    amount_paid=Decimal("0.00"),
+                    status=InvoiceStatus.ISSUED,
+                    issued_at=timezone.now(),
+                )
+
+        self.client.force_authenticate(user=self.admin_a_user)
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital_a.id)}
+
+        blocked = self.client.delete(reverse("patient-detail", args=[inv_patient.id]), **headers)
+        self.assertEqual(blocked.status_code, status.HTTP_400_BAD_REQUEST, blocked.data)
+        self.assertIn("invoices", str(blocked.data).lower())
+        self.assertTrue(Patient.objects.filter(id=inv_patient.id).exists())
+
+        ok = self.client.delete(reverse("patient-detail", args=[free_patient.id]), **headers)
+        self.assertEqual(ok.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(Patient.objects.filter(id=free_patient.id).exists())

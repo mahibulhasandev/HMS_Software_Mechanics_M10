@@ -1005,6 +1005,16 @@ class PharmacyCatalogAndStockReceivingTests(TestCase):
             approval_status=ApprovalStatus.APPROVED,
             employment_status=EmploymentStatus.ACTIVE,
         )
+        self.admin_user = User.objects.create_user(email="admin.cat@a.org", password="Password123!")
+        Employee.objects.create(
+            user=self.admin_user,
+            hospital=self.hosp_a,
+            employee_id="ADM-CAT-1",
+            designation="Hospital Admin",
+            role=EmployeeRole.HOSPITAL_ADMIN,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        )
         self.doc_user = User.objects.create_user(email="doc.cat@a.org", password="Password123!")
         Employee.objects.create(
             user=self.doc_user,
@@ -1081,7 +1091,12 @@ class PharmacyCatalogAndStockReceivingTests(TestCase):
         )
         self.assertEqual(res_patch.status_code, status.HTTP_200_OK)
 
-        # Delete unreferenced category succeeds
+        # Pharmacist cannot delete catalog categories -> 403
+        res_pharm_del = self.client.delete(f"/api/pharmacy/categories/{new_cat_id}/", **self.headers_a)
+        self.assertEqual(res_pharm_del.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Hospital Admin can delete unreferenced category
+        self.client.force_login(self.admin_user)
         res_del = self.client.delete(f"/api/pharmacy/categories/{new_cat_id}/", **self.headers_a)
         self.assertEqual(res_del.status_code, status.HTTP_204_NO_CONTENT)
 
@@ -1238,7 +1253,13 @@ class PharmacyCatalogAndStockReceivingTests(TestCase):
         self.assertTrue(MedicineBatch.objects.filter(id=batch.id).exists())
         self.assertTrue(StockTransaction.objects.filter(batch=batch).exists())
 
-        # DELETE on Medicine referenced by MedicineBatch returns 400 (ProtectedError handled)
+        # Pharmacist cannot delete Medicine -> 403
+        res_pharm_med_del = self.client.delete(f"/api/pharmacy/medicines/{self.med_a.id}/", **self.headers_a)
+        self.assertEqual(res_pharm_med_del.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertTrue(Medicine.objects.filter(id=self.med_a.id).exists())
+
+        # Hospital Admin DELETE on Medicine referenced by MedicineBatch returns 400 (ProtectedError handled)
+        self.client.force_login(self.admin_user)
         res_med_del = self.client.delete(f"/api/pharmacy/medicines/{self.med_a.id}/", **self.headers_a)
         self.assertEqual(res_med_del.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertTrue(Medicine.objects.filter(id=self.med_a.id).exists())
@@ -1657,3 +1678,155 @@ class PharmacyCatalogAndStockReceivingTests(TestCase):
                 self.client.get("/api/pharmacy/prescribing-catalog/", **self.headers_a).status_code,
                 status.HTTP_403_FORBIDDEN,
             )
+
+    def test_p0_2_medicine_delete_blocked_by_prescription_item_and_admin_only(self):
+        """P0.2: Pharmacists cannot delete catalog items; Admin cannot delete medicine in prescriptions."""
+        from apps.clinic.models import Consultation, Prescription, PrescriptionItem
+        from apps.doctors.models import Doctor, DoctorDepartment
+        from apps.patients.models import Patient, PatientVisit
+
+        rx_med = Medicine.objects.create(
+            hospital=self.hosp_a,
+            category=self.cat_a,
+            medicine_code="MED-P02-RX",
+            name="Prescribed Only Med",
+            generic_name="POM",
+            strength="100mg",
+            selling_price="10.00",
+        )
+        free_med = Medicine.objects.create(
+            hospital=self.hosp_a,
+            category=self.cat_a,
+            medicine_code="MED-P02-FREE",
+            name="Free Unreferenced Med",
+            generic_name="FUM",
+            strength="100mg",
+            selling_price="10.00",
+        )
+        sup_free = Supplier.objects.create(
+            hospital=self.hosp_a,
+            name="Free Supplier P02",
+            phone="+8801700009999",
+        )
+
+        patient = Patient.objects.create(
+            hospital=self.hosp_a,
+            patient_number="PAT-P02-RX",
+            first_name="Rx",
+            last_name="Patient",
+            phone="+8801700009998",
+            gender=Patient.Gender.MALE,
+        )
+        visit = PatientVisit.objects.create(
+            hospital=self.hosp_a,
+            patient=patient,
+            visit_number="VIS-P02-RX",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        dd = DoctorDepartment.objects.create(hospital=self.hosp_a, name="P02 Pharm Dept")
+        doc = Doctor.objects.create(
+            hospital=self.hosp_a,
+            department=dd,
+            doctor_code="DOC-P02-RX",
+            first_name="Rx",
+            last_name="Doc",
+            phone="+8801700009997",
+        )
+        cons = Consultation.objects.create(hospital=self.hosp_a, patient_visit=visit, doctor=doc)
+        rx = Prescription.objects.create(hospital=self.hosp_a, consultation=cons)
+        PrescriptionItem.objects.create(
+            hospital=self.hosp_a,
+            prescription=rx,
+            medicine_id=rx_med.id,
+            dosage="1 tab",
+            frequency="BD",
+            duration_days=5,
+            quantity=10,
+        )
+
+        # Pharmacist denied DELETE on medicine, category, and supplier
+        self.client.force_login(self.pharm_user)
+        for path in (
+            f"/api/pharmacy/medicines/{free_med.id}/",
+            f"/api/pharmacy/categories/{self.cat_a.id}/",
+            f"/api/pharmacy/suppliers/{sup_free.id}/",
+        ):
+            self.assertEqual(
+                self.client.delete(path, **self.headers_a).status_code,
+                status.HTTP_403_FORBIDDEN,
+                path,
+            )
+
+        # Admin blocked when medicine is referenced by PrescriptionItem
+        self.client.force_login(self.admin_user)
+        blocked = self.client.delete(f"/api/pharmacy/medicines/{rx_med.id}/", **self.headers_a)
+        self.assertEqual(blocked.status_code, status.HTTP_400_BAD_REQUEST, blocked.data)
+        self.assertIn("is_active=False", str(blocked.data))
+        self.assertTrue(Medicine.objects.filter(id=rx_med.id).exists())
+
+        # Admin can delete unreferenced medicine & supplier
+        self.assertEqual(
+            self.client.delete(f"/api/pharmacy/medicines/{free_med.id}/", **self.headers_a).status_code,
+            status.HTTP_204_NO_CONTENT,
+        )
+        self.assertEqual(
+            self.client.delete(f"/api/pharmacy/suppliers/{sup_free.id}/", **self.headers_a).status_code,
+            status.HTTP_204_NO_CONTENT,
+        )
+
+    def test_p0_3_purchase_and_sale_items_protected_from_parent_delete(self):
+        """P0.3: Deleting a Purchase or MedicineSale with child items raises ProtectedError."""
+        from django.db.models import ProtectedError
+        from apps.pharmacy.models import Purchase, PurchaseItem
+
+        purchase = Purchase.objects.create(
+            hospital=self.hosp_a,
+            supplier=self.sup_a,
+            purchase_number="PUR-P03-PROT",
+            purchase_date=timezone.localdate(),
+            total_amount=Decimal("100.00"),
+        )
+        PurchaseItem.objects.create(
+            hospital=self.hosp_a,
+            purchase=purchase,
+            medicine=self.med_a,
+            batch_number="PUR-B-P03",
+            expiry_date=timezone.localdate() + timezone.timedelta(days=365),
+            quantity=10,
+            unit_price=Decimal("10.00"),
+            total_price=Decimal("100.00"),
+        )
+        with self.assertRaises(ProtectedError):
+            purchase.delete()
+
+        batch = MedicineBatch.objects.create(
+            hospital=self.hosp_a,
+            medicine=self.med_a,
+            supplier=self.sup_a,
+            batch_number="SALE-B-P03",
+            expiry_date=timezone.localdate() + timezone.timedelta(days=365),
+            quantity_received=10,
+            quantity_available=10,
+            purchase_price=Decimal("10.00"),
+            selling_price=Decimal("15.00"),
+        )
+        sale = MedicineSale.objects.create(
+            hospital=self.hosp_a,
+            sale_number="SALE-P03-PROT",
+            sale_date=timezone.now(),
+            subtotal=Decimal("15.00"),
+            discount=Decimal("0.00"),
+            total_amount=Decimal("15.00"),
+        )
+        MedicineSaleItem.objects.create(
+            hospital=self.hosp_a,
+            sale=sale,
+            batch=batch,
+            quantity=1,
+            unit_price=Decimal("15.00"),
+            total_price=Decimal("15.00"),
+        )
+        with self.assertRaises(ProtectedError):
+            sale.delete()

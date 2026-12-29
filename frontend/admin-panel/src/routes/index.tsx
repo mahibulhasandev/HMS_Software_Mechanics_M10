@@ -76,20 +76,27 @@ const HomeRedirect: React.FC = () => {
 };
 
 const UnauthorizedPage: React.FC = () => {
-  const { logout, user, employments, isPlatformSuperAdmin } = useAuth();
-  const isPendingApproval = !isPlatformSuperAdmin && employments.length === 0;
+  const { logout, user, employments, isPlatformSuperAdmin, hospitalAccessMessage } = useAuth();
+  const isHospitalSuspended = !isPlatformSuperAdmin && Boolean(hospitalAccessMessage);
+  const isPendingApproval = !isPlatformSuperAdmin && !isHospitalSuspended && employments.length === 0;
   return (
     <div className="min-h-screen bg-[#f6f5fa] flex items-center justify-center p-4">
       <div className="max-w-md w-full bg-white border border-[#eae8f1] rounded-[14px] p-7 text-center shadow-sm">
         <h1 className="text-[18px] font-bold text-[#202033] mb-2">
-          {isPendingApproval ? 'Account Pending Approval' : 'Portal Access Unavailable'}
+          {isHospitalSuspended
+            ? 'Hospital Access Suspended'
+            : isPendingApproval
+              ? 'Account Pending Approval'
+              : 'Portal Access Unavailable'}
         </h1>
         <p className="text-[13px] text-[#77778b] mb-5">
-          {isPendingApproval
-            ? `Your account (${user?.email ?? 'staff'}) is authenticated, but you do not currently have an approved active hospital employment. Please contact your Hospital Administrator to approve or activate your employment.`
-            : user?.email
-              ? `Your account (${user.email}) does not currently have an authorized portal role for this phase.`
-              : 'You do not have permission to view this portal.'}
+          {isHospitalSuspended
+            ? hospitalAccessMessage
+            : isPendingApproval
+              ? `Your account (${user?.email ?? 'staff'}) is authenticated, but you do not currently have an approved active hospital employment. Please contact your Hospital Administrator to approve or activate your employment.`
+              : user?.email
+                ? `Your account (${user.email}) does not currently have an authorized portal role for this phase.`
+                : 'You do not have permission to view this portal.'}
         </p>
         <Button onClick={() => void logout()} className="justify-center w-full">
           Sign Out

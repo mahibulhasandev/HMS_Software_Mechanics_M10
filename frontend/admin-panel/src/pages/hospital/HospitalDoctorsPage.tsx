@@ -11,6 +11,7 @@ import {
 import { DashboardLayout } from '../../components/layout/DashboardLayout';
 import { Button } from '../../components/common/Button';
 import { Badge } from '../../components/common/Badge';
+import { ConfirmDialog } from '../../components/common/ConfirmDialog';
 import { useAuth } from '../../context/AuthContext';
 import { apiFetch, unwrapList } from '../../services/apiClient';
 import { canManageDoctorsForRole } from '../../services/rbacFlow.js';
@@ -117,6 +118,8 @@ export const HospitalDoctorsPage: React.FC = () => {
 
   // Schedule Create / Edit state
   const [editingSchedule, setEditingSchedule] = useState<DoctorScheduleItem | null>(null);
+  const [pendingDeleteSchedule, setPendingDeleteSchedule] = useState<{ id: string; label: string } | null>(null);
+  const [deletingSchedule, setDeletingSchedule] = useState(false);
   const [schedDoctorId, setSchedDoctorId] = useState('');
   const [weekday, setWeekday] = useState<number>(0);
   const [startTime, setStartTime] = useState('09:00');
@@ -476,6 +479,7 @@ export const HospitalDoctorsPage: React.FC = () => {
 
   const handleDeleteSchedule = async (scheduleId: string) => {
     if (!activeHospitalId) return;
+    setDeletingSchedule(true);
     setError(null);
     setSuccess(null);
     try {
@@ -489,6 +493,9 @@ export const HospitalDoctorsPage: React.FC = () => {
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete doctor schedule.');
+    } finally {
+      setDeletingSchedule(false);
+      setPendingDeleteSchedule(null);
     }
   };
 
@@ -815,7 +822,17 @@ export const HospitalDoctorsPage: React.FC = () => {
                         <Button size="sm" variant="outline" icon={<Pencil className="w-3 h-3" />} onClick={() => handleStartEditSchedule(s)}>
                           Edit
                         </Button>
-                        <Button size="sm" variant="outline" icon={<Trash2 className="w-3 h-3" />} onClick={() => void handleDeleteSchedule(s.id)}>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          icon={<Trash2 className="w-3 h-3" />}
+                          onClick={() =>
+                            setPendingDeleteSchedule({
+                              id: s.id,
+                              label: `${s.doctor_name} (${s.weekday_display} ${s.start_time.slice(0, 5)}–${s.end_time.slice(0, 5)})`,
+                            })
+                          }
+                        >
                           Delete
                         </Button>
                       </td>
@@ -828,6 +845,24 @@ export const HospitalDoctorsPage: React.FC = () => {
           )}
         </div>
       </div>
+      <ConfirmDialog
+        open={Boolean(pendingDeleteSchedule)}
+        title="Delete Doctor Schedule"
+        description={`Are you sure you want to delete the schedule for ${pendingDeleteSchedule?.label ?? 'this doctor'}? Schedules with active or upcoming appointments cannot be deleted and should be paused instead.`}
+        confirmLabel="Delete Schedule"
+        variant="danger"
+        isLoading={deletingSchedule}
+        onConfirm={() => {
+          if (pendingDeleteSchedule) {
+            void handleDeleteSchedule(pendingDeleteSchedule.id);
+          }
+        }}
+        onCancel={() => {
+          if (!deletingSchedule) {
+            setPendingDeleteSchedule(null);
+          }
+        }}
+      />
     </DashboardLayout>
   );
 };

@@ -21,6 +21,7 @@ from apps.pharmacy.models import (
     StockTransaction,
 )
 from apps.pharmacy.permissions import (
+    IsPharmacyCatalogPermission,
     IsPharmacyStaff,
     IsPharmacistOrAdmin,
     IsPrescribingCatalogReader,
@@ -51,7 +52,7 @@ from apps.patients.permissions import get_active_employee_for_hospital, get_empl
 class BasePharmacyCatalogViewSet(viewsets.ModelViewSet):
     """Shared hospital-scoped CRUD base for pharmacy catalog entities."""
     authentication_classes = [SessionAuthentication]
-    permission_classes = [IsAuthenticated, IsPharmacyStaff]
+    permission_classes = [IsAuthenticated, IsPharmacyCatalogPermission]
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -83,7 +84,7 @@ class BasePharmacyCatalogViewSet(viewsets.ModelViewSet):
             instance.delete()
         except ProtectedError:
             raise ValidationError({
-                "detail": "Cannot delete this record because related pharmacy records exist."
+                "detail": "Cannot delete this record because related pharmacy records exist. Deactivate it (is_active=False) instead."
             })
 
 
@@ -103,7 +104,7 @@ class MedicineViewSet(viewsets.ModelViewSet):
     """
     serializer_class = MedicineSerializer
     authentication_classes = [SessionAuthentication]
-    permission_classes = [IsAuthenticated, IsPharmacyStaff]
+    permission_classes = [IsAuthenticated, IsPharmacyCatalogPermission]
 
     def get_queryset(self):
         user = self.request.user
@@ -158,11 +159,28 @@ class MedicineViewSet(viewsets.ModelViewSet):
         serializer.save(hospital_id=instance.hospital_id)
 
     def perform_destroy(self, instance):
+        if PrescriptionItem.objects.filter(
+            hospital_id=instance.hospital_id,
+            medicine_id=instance.id,
+        ).exists():
+            raise ValidationError(
+                {
+                    "detail": (
+                        "Cannot delete this medicine because it is referenced by prescriptions. "
+                        "Deactivate the medicine (is_active=False) instead."
+                    )
+                }
+            )
         try:
             instance.delete()
         except ProtectedError:
             raise ValidationError(
-                {"detail": "Cannot delete this medicine because related batches or inventory records exist."}
+                {
+                    "detail": (
+                        "Cannot delete this medicine because related batches or inventory records exist. "
+                        "Deactivate the medicine (is_active=False) instead."
+                    )
+                }
             )
 
 

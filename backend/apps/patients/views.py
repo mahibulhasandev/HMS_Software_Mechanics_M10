@@ -87,6 +87,7 @@ class PatientViewSet(viewsets.ModelViewSet):
 
         user_hospitals = Employee.objects.filter(
             user=user,
+            hospital__status="active",
             role__in=patient_read_roles,
             approval_status=ApprovalStatus.APPROVED,
             employment_status=EmploymentStatus.ACTIVE,
@@ -157,11 +158,32 @@ class PatientViewSet(viewsets.ModelViewSet):
                 if not emp or emp.role != EmployeeRole.HOSPITAL_ADMIN:
                     raise PermissionDenied("Only a Hospital Administrator can delete patient records.")
 
+        if apps.is_installed("apps.accounting") or apps.is_installed("accounting"):
+            from apps.accounting.models import Invoice
+            from apps.accounting.rls import accounting_rls_context
+
+            with transaction.atomic():
+                with accounting_rls_context(instance.hospital_id):
+                    has_invoices = Invoice.objects.filter(
+                        hospital_id=instance.hospital_id,
+                        patient_id=instance.id,
+                    ).exists()
+            if has_invoices:
+                raise ValidationError({
+                    "detail": (
+                        "Cannot delete this patient because accounting invoices exist. "
+                        "Archive or deactivate the patient instead."
+                    )
+                })
+
         try:
             instance.delete()
         except ProtectedError:
             raise ValidationError({
-                "detail": "Cannot delete this patient because visit records exist."
+                "detail": (
+                    "Cannot delete this patient because historical visit, appointment, "
+                    "or pharmacy records exist. Archive or deactivate the patient instead."
+                )
             })
 
     @staticmethod
@@ -339,7 +361,7 @@ class PatientVisitViewSet(viewsets.ModelViewSet):
     - List/Retrieve: Hospital Admin, Doctor, Nurse, Receptionist.
     - Create: Hospital Admin, Doctor, Nurse, Receptionist.
     - Update: Hospital Admin, Doctor, Nurse.
-    - Delete: Strictly Hospital Admin.
+    - Delete: Disabled (HTTP 405) to preserve clinical visit history.
     """
     serializer_class = PatientVisitSerializer
     authentication_classes = [SessionAuthentication]
@@ -396,6 +418,7 @@ class PatientVisitViewSet(viewsets.ModelViewSet):
 
         if Employee.objects.filter(
             user=user,
+            hospital__status="active",
             role=EmployeeRole.ACCOUNTANT,
             approval_status=ApprovalStatus.APPROVED,
             employment_status=EmploymentStatus.ACTIVE,
@@ -404,6 +427,7 @@ class PatientVisitViewSet(viewsets.ModelViewSet):
 
         if Employee.objects.filter(
             user=user,
+            hospital__status="active",
             role__in=full_roles,
             approval_status=ApprovalStatus.APPROVED,
             employment_status=EmploymentStatus.ACTIVE,
@@ -460,6 +484,7 @@ class PatientVisitViewSet(viewsets.ModelViewSet):
 
         user_hospitals = Employee.objects.filter(
             user=user,
+            hospital__status="active",
             role__in=patient_read_roles,
             approval_status=ApprovalStatus.APPROVED,
             employment_status=EmploymentStatus.ACTIVE,
@@ -530,17 +555,6 @@ class PatientVisitViewSet(viewsets.ModelViewSet):
             })
 
         serializer.save(hospital=instance.hospital)
-
-    def perform_destroy(self, instance):
-        user = self.request.user
-        if not user.is_superuser:
-            Employee, EmployeeRole, _, _ = get_employee_model_and_enums()
-            if Employee:
-                emp = get_active_employee_for_hospital(user, instance.hospital_id)
-                if not emp or emp.role != EmployeeRole.HOSPITAL_ADMIN:
-                    raise PermissionDenied("Only a Hospital Administrator can delete patient visit records.")
-
-        instance.delete()
 
     @action(
         detail=True,

@@ -1022,3 +1022,124 @@ class AppointmentEmptySlotConcurrencyTests(TransactionTestCase):
             ).count(),
             1,
         )
+
+
+class ClinicP0IntegrityTests(TestCase):
+    """P0.2 schedule deletion guard and P0.3 PROTECT constraints for clinic records."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.hospital = Hospital.objects.create(
+            name="Clinic P0 Hospital",
+            address="Dhaka",
+            phone="01712340010",
+            email="p0@clinic.test",
+        )
+        self.admin_user = User.objects.create_user(
+            email="admin@p0clinic.test",
+            password="AdminPassword123!",
+            first_name="Admin",
+            last_name="P0",
+        )
+        Employee.objects.create(
+            user=self.admin_user,
+            hospital=self.hospital,
+            employee_id="ADM-P0-CL",
+            designation="Hospital Admin",
+            role=EmployeeRole.HOSPITAL_ADMIN,
+            approval_status=ApprovalStatus.APPROVED,
+            employment_status=EmploymentStatus.ACTIVE,
+        )
+        self.dept = DoctorDepartment.objects.create(hospital=self.hospital, name="General P0")
+        self.doctor = Doctor.objects.create(
+            hospital=self.hospital,
+            department=self.dept,
+            doctor_code="DOC-P0-CL",
+            first_name="Clinic",
+            last_name="Doc",
+            gender="male",
+            phone="01712340011",
+        )
+        self.patient = Patient.objects.create(
+            hospital=self.hospital,
+            patient_number="PAT-P0-CL",
+            first_name="Test",
+            last_name="Patient",
+            gender="female",
+            phone="01712340012",
+        )
+
+    def test_p0_2_schedule_delete_blocked_by_active_upcoming_appointments(self):
+        target_date = timezone.localdate() + datetime.timedelta(days=3)
+        schedule = DoctorSchedule.objects.create(
+            hospital=self.hospital,
+            doctor=self.doctor,
+            weekday=target_date.weekday(),
+            start_time=datetime.time(9, 0),
+            end_time=datetime.time(12, 0),
+            slot_minutes=30,
+            max_patients=2,
+            valid_from=timezone.localdate(),
+        )
+        appt = Appointment.objects.create(
+            hospital=self.hospital,
+            doctor=self.doctor,
+            patient=self.patient,
+            appointment_date=target_date,
+            appointment_time=datetime.time(10, 0),
+            status=Appointment.Status.CONFIRMED,
+        )
+
+        self.client.force_authenticate(user=self.admin_user)
+        headers = {"HTTP_X_HOSPITAL_ID": str(self.hospital.id)}
+        blocked = self.client.delete(f"/api/clinic/schedules/{schedule.id}/", **headers)
+        self.assertEqual(blocked.status_code, status.HTTP_400_BAD_REQUEST, blocked.data)
+        self.assertIn("is_available=False", str(blocked.data))
+        self.assertTrue(DoctorSchedule.objects.filter(id=schedule.id).exists())
+
+        # Once appointment is cancelled, deleting the schedule succeeds
+        appt.status = Appointment.Status.CANCELLED
+        appt.cancellation_reason = "Rescheduled"
+        appt.save(update_fields=["status", "cancellation_reason"])
+        ok = self.client.delete(f"/api/clinic/schedules/{schedule.id}/", **headers)
+        self.assertEqual(ok.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(DoctorSchedule.objects.filter(id=schedule.id).exists())
+
+    def test_p0_3_diagnosis_and_prescription_item_protected_from_parent_delete(self):
+        from django.db.models import ProtectedError
+        from apps.clinic.models import Consultation, Diagnosis, Prescription, PrescriptionItem
+        from apps.patients.models import PatientVisit
+
+        visit = PatientVisit.objects.create(
+            hospital=self.hospital,
+            patient=self.patient,
+            visit_number="VIS-P03-CL",
+            visit_type=PatientVisit.VisitType.OPD,
+            visit_date=timezone.now(),
+            status=PatientVisit.Status.IN_PROGRESS,
+        )
+        cons = Consultation.objects.create(
+            hospital=self.hospital,
+            patient_visit=visit,
+            doctor=self.doctor,
+        )
+        Diagnosis.objects.create(
+            hospital=self.hospital,
+            consultation=cons,
+            diagnosis_name="Protected Diagnosis",
+        )
+        with self.assertRaises(ProtectedError):
+            cons.delete()
+
+        rx = Prescription.objects.create(hospital=self.hospital, consultation=cons)
+        PrescriptionItem.objects.create(
+            hospital=self.hospital,
+            prescription=rx,
+            manual_medicine_name="Test Med",
+            dosage="500mg",
+            frequency="OD",
+            duration_days=3,
+            quantity=3,
+        )
+        with self.assertRaises(ProtectedError):
+            rx.delete()

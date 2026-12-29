@@ -857,7 +857,7 @@ class PrescriptionAndItemAPITests(TestCase):
         schedule = DoctorSchedule.objects.create(
             hospital=self.hospital_a,
             doctor=self.consultation1.doctor,
-            weekday=0,
+            weekday=(timezone.localdate().weekday() + 1) % 7,
             start_time=datetime.time(9, 0),
             end_time=datetime.time(12, 0),
             slot_minutes=15,
