@@ -10,10 +10,10 @@
     "test": "node --test tests/doctorProfileFlow.test.mjs tests/diagnosticFlow.test.mjs tests/accountingReportsFlow.test.mjs tests/rbacFlow.test.mjs"
   },
   "dependencies": {
-    "lucide-react": "^1.16.0",
+    "lucide-react": "^1.97.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "react-router-dom": "^6.28.0"
+    "react-router-dom": "^6.30.6"
   },
   "devDependencies": {
     "@types/node": "^22.10.1",
