@@ -21,11 +21,18 @@ FROM pg_roles
 WHERE rolname IN ('hms_app', current_user)
 ORDER BY rolname;
 
--- 3. Verify connected user has membership to execute SET LOCAL ROLE hms_app
+-- 3. Verify connected user has membership/SET privilege to execute SET LOCAL ROLE hms_app
+--    and verify hms_app is NOT a member of neon_superuser (PostgreSQL 16+/18).
 SELECT
     current_user AS connected_role,
     pg_has_role(current_user, 'hms_app', 'MEMBER') AS is_member_of_hms_app,
-    pg_has_role(current_user, 'hms_app', 'USAGE') AS has_usage_of_hms_app;
+    pg_has_role(current_user, 'hms_app', 'USAGE') AS has_usage_of_hms_app,
+    pg_has_role(current_user, 'hms_app', 'SET') AS can_set_role_hms_app,
+    CASE
+        WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'neon_superuser')
+        THEN pg_has_role('hms_app', 'neon_superuser', 'MEMBER')
+        ELSE false
+    END AS hms_app_is_neon_superuser;
 
 -- 4. Verify RLS and FORCE ROW LEVEL SECURITY are enabled on all 8 Accounting tables
 SELECT
@@ -109,8 +116,61 @@ WHERE table_schema = 'public'
 GROUP BY table_name
 ORDER BY table_name;
 
--- 8. Check applied django_migrations for the 3 apps with pending P0 migrations
-SELECT app, name, applied
-FROM django_migrations
-WHERE app IN ('clinic', 'diagnostic', 'pharmacy', 'accounting')
-ORDER BY app, name;
+-- 8a. Safely report django_migrations existence and applied count
+--     (Uses to_regclass + CASE/query_to_xml so this stays pure read-only SQL
+--      and never fails when public.django_migrations does not exist yet.)
+SELECT
+    (to_regclass('public.django_migrations') IS NOT NULL) AS django_migrations_exists,
+    CASE
+        WHEN to_regclass('public.django_migrations') IS NULL THEN 0::bigint
+        ELSE (
+            (xpath(
+                '/table/row/cnt/text()',
+                query_to_xml(
+                    'SELECT count(*)::bigint AS cnt FROM public.django_migrations',
+                    false,
+                    false,
+                    ''
+                )
+            ))[1]::text::bigint
+        )
+    END AS applied_migration_count,
+    CASE
+        WHEN to_regclass('public.django_migrations') IS NULL
+            THEN 'No Django migrations have been applied yet (public.django_migrations does not exist).'
+        ELSE 'Django migrations table present'
+    END AS migration_status;
+
+-- 8b. Check applied django_migrations rows for key HMS apps (safe when table is absent)
+SELECT
+    'not_applied_yet' AS status,
+    NULL::text AS app,
+    'No Django migrations have been applied yet (public.django_migrations does not exist).' AS name,
+    NULL::timestamptz AS applied
+WHERE to_regclass('public.django_migrations') IS NULL
+UNION ALL
+SELECT
+    'applied' AS status,
+    (xpath('/row/app/text()', r))[1]::text AS app,
+    (xpath('/row/name/text()', r))[1]::text AS name,
+    (xpath('/row/applied/text()', r))[1]::text::timestamptz AS applied
+FROM unnest(
+    CASE
+        WHEN to_regclass('public.django_migrations') IS NULL THEN ARRAY[]::xml[]
+        ELSE xpath(
+            '/table/row',
+            query_to_xml(
+                $q$
+                SELECT app, name, applied
+                FROM public.django_migrations
+                WHERE app IN ('clinic', 'diagnostic', 'pharmacy', 'accounting')
+                ORDER BY app, name
+                $q$,
+                false,
+                false,
+                ''
+            )
+        )
+    END
+) AS r
+ORDER BY app NULLS FIRST, name;
