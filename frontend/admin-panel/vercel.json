@@ -2,7 +2,7 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://REPLACE_WITH_KOYEB_BACKEND_HOST/api/:path*"
+      "destination": "https://hms-software-mechanics-m10.onrender.com/api/:path*"
     },
     {
       "source": "/((?!api(?:/|$)).*)",
